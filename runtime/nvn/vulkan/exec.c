@@ -2617,6 +2617,9 @@ static void translate_program(void *arg) {
     if (trace_tr < 0) trace_tr = getenv("XCDE_TRACE_TRANSLATE") != NULL;
     if (trace_tr) LOG("[xlat] begin vs=%llx fs=%llx""%c", (unsigned long long)p->code[0], (unsigned long long)p->code[1], 10);
     p->vi = maxwell_translate((const uint8_t *)(uintptr_t)p->src[0], p->cmax[0], STAGE_VERTEX, &p->vkey);
+    if (p->vi->uses_gmem_store && getenv("XCDE_VSTORE_DEBUG"))  // [XCDE] T-STG-RENAME (translate.c vstore_analyze)
+        LOG("[vstore] vs %llx cmax %llu insts %u: k %u slot %d %u-%u\n", (unsigned long long)p->code[0], (unsigned long long)p->cmax[0],
+            p->vi->num_insts, p->vi->vstore_k, p->vi->vstore_slot, p->vi->vstore_lo, p->vi->vstore_hi);
     if (p->vi->msl && p->gcode) {  // [XCDE] geometry stage: fed by the vertex outputs, feeds the fragment inputs
         p->gkey.vs_out_mask = p->vi->out_mask;
         p->gi = maxwell_translate((const uint8_t *)(uintptr_t)p->gsrc, p->gcmax, STAGE_GEOMETRY, &p->gkey);
@@ -8305,13 +8308,14 @@ static void draw_(CmdRec *r, bool indexed) {
         bool gm = pr->vi->uses_gmem_load || pr->fi->uses_gmem_load || (pr->gi && pr->gi->uses_gmem_load);  // (reads it)
         char line[1600];
         int o = snprintf(line, sizeof line,
-                         "[hoist] f %llu seq %llu in %d vs %llx fs %llx wst %llx w %d rd %d gm %d st %d%d%d tex %d rt %p/%p/%d ix %d first %u count %u bv %d inst %u binst %u idx %u-%u",
+                         "[hoist] f %llu seq %llu in %d vs %llx fs %llx wst %llx w %d rd %d gm %d st %d%d%d tex %d rt %p/%p/%d ix %d first %u count %u bv %d inst %u binst %u idx %u-%u vk %u/%d/%u-%u",
                          (unsigned long long)renderer_present_count(), (unsigned long long)pass_seq_no, (int)in_pass,
                          (unsigned long long)st.program->stages[0].code_addr, (unsigned long long)st.program->stages[1].code_addr,
                          (unsigned long long)wst, (int)stg_writer, (int)st.raster_discard, (int)gm,
                          (int)pr->vi->uses_gmem_store, (int)pr->fi->uses_gmem_store, (int)(pr->gi && pr->gi->uses_gmem_store),
                          pr->vi->ntex + pr->fi->ntex, (void *)st.rt.color[0], (void *)st.rt.depth, st.rt.ncolor, (int)indexed,
-                         first, count, base_vertex, inst, base_inst, ilo, ihi);
+                         first, count, base_vertex, inst, base_inst, ilo, ihi, pr->vi->vstore_k, pr->vi->vstore_slot,
+                         pr->vi->vstore_lo, pr->vi->vstore_hi);
         for (int sg = 0; sg < 2 && o < (int)sizeof line - 64; sg++) {
             if (!(sg ? pr->fi : pr->vi)->uses_gmem) continue;
             for (int i = 0; i < 16 && o < (int)sizeof line - 64; i++)
