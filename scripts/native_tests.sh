@@ -59,6 +59,8 @@ $Z -std=c11 -Wall -Wextra -Werror -o build/test/test_render_policy.exe tests/nat
 build/test/test_render_policy.exe
 $Z -std=c11 -Iruntime -o build/test/test_output_scale.exe tests/native/test_output_scale.c runtime/nvn/output_scale.c
 build/test/test_output_scale.exe
+$Z -std=c11 -Wall -Wextra -Werror -o build/test/test_code_copy.exe tests/native/test_code_copy.c
+build/test/test_code_copy.exe
 $Z -O1 -ffunction-sections -fdata-sections -Wl,--gc-sections -Iruntime -Ithird_party -o build/test/test_texture_index.exe tests/native/test_texture_index.c
 build/test/test_texture_index.exe
 $Z -O1 -ffunction-sections -fdata-sections -Wl,--gc-sections -Iruntime -o build/test/test_romfs_cache.exe tests/native/test_romfs_cache.c $M/lib/libwinpthread.dll.a
