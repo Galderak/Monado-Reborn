@@ -43,6 +43,17 @@ uint32_t xcde_scene_aspect(uint32_t original, uint32_t camera) {
 #endif
 }
 
+// [XCDE] T283: the camera's vertical field of view, stored right after xcde_scene_aspect (games/xcde/patches.py).
+uint32_t xcde_scene_fov(uint32_t stored, uint32_t half) {
+#if defined(XCDE_GFX)
+    extern uint32_t vk_scene_fov(uint32_t stored, uint32_t half);
+    return vk_scene_fov(stored, half);
+#else
+    (void)half;
+    return stored;
+#endif
+}
+
 // [XCDE] GitHub #182: the targeting reticle clamps its projected screen position to the 16:9 UI bounds
 // ([0, 1280] x [0, 720]), pinning it to the 16:9 edge once the target leaves the central 16:9 area on wider
 // (or taller) windows. Widen the clamp to the active scene aspect ratio so the reticle stays on the enemy.

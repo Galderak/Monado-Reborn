@@ -139,17 +139,49 @@ static inline bool ui_scale_group_anchor(UiScaleGroup *g, const float box[4], fl
 //  - The rest groups within the margin, transitively; only a group on the frame's edge is scaled (ui_scale_hud_group_).
 //    An element changes an established anchor, or whether it is scaled, only once its group has disagreed for
 //    UI_SCALE_SETTLE frames: an element that joins a group for a frame or two no longer moves it.
+//  - An effect (ui_scale_is_fx_) - one draw the size of a window on its own that is not still, or was shown less than
+//    UI_SCALE_SETTLE ago: a ring zooming in at a battle's start, the glow it leaves for a moment - joins no group.
+//    Grouped, it made the HUD it passed over one "window" for its length, and that HUD dropped its edge anchor
+//    (16:10: the battle's bottom row and the arts palette jumped up by the band and back).
+//  - A still element (or one that just appeared) whose edge anchor (top or bottom) its group stops agreeing with keeps
+//    it for UI_SCALE_EDGE_HOLD, even when young: whatever passes over the HUD for a moment must not move it.
+// The holds are game time, counted in frames of 30 fps (ui_scale_frame_begin_dt; exec.c passes 1000 / the FPS option
+// per frame): the game runs its UI at that rate (60, 120), and counted in frames they were 2-4 times shorter there - a
+// glow that outlasted them moved the HUD.
 #define UI_SCALE_MAX_ITEMS 768
-#define UI_SCALE_SETTLE 12
+#define UI_SCALE_SETTLE 12     // (30 fps frames: 400 ms)
+#define UI_SCALE_EDGE_HOLD 45  // (30 fps frames: 1.5 s)
+#define UI_SCALE_FRAME_MS (1000.0f / 30.0f)
 #define UI_SCALE_MOVES 3  // (moves in the last 6 frames that make a marker)
+// an effect: a box that is a window on its own (across the middle, half the height or more), not still or just shown
+static inline bool ui_scale_is_fx_(const float b[4], bool still, bool young, float w, float h) {
+    return (!still || young) && b[0] < w * 0.5f && b[2] > w * 0.5f && b[3] - b[1] >= h * 0.5f;
+}
+// A banner over the arts palette: a wide piece across the middle of the width in the lower half, above the bottom edge
+// band (the battle's "Chance" popup, 392..762 x 445..517 of 1280x720, about 40 px over the palette's slots). It belongs
+// to the bottom HUD below it (ui_scale_stacked_) and is never a marker: it slides in by a few pixels, which made it one,
+// and it was 40 px over the palette, more than a piece away from the edges may be from its group - drawn at its 16:9
+// place for its first frame, and whenever sparks around it made the bottom group a "window" (16:10: it jumped up by
+// the band and back, many times a fight). XCDE_UI_EDGE_LOG traces.
+static inline bool ui_scale_banner_(const float b[4], float w, float h) {
+    return b[0] < w * 0.5f && b[2] > w * 0.5f && b[2] - b[0] >= w * 0.2f && b[1] >= h * 0.5f && b[3] <= h * (1 - UI_SCALE_EDGE);
+}
+// one box a banner, the other a piece on the bottom edge band under it (overlapping across, at most 47 px of 720 below)
+static inline bool ui_scale_stacked_(const float *a, const float *b, float w, float h) {
+    if (!ui_scale_banner_(a, w, h)) { const float *t = a; a = b; b = t; }
+    if (!ui_scale_banner_(a, w, h) || !(b[3] > h * (1 - UI_SCALE_EDGE))) return false;
+    return a[0] < b[2] && a[2] > b[0] && a[1] < b[1] && b[1] - a[3] <= h * 0.065f;
+}
 typedef struct {
     float box[4];
     int match;       // the last frame's element it continues (-1: new)
     bool still;      // the same box as that one
+    bool fx;         // an effect (ui_scale_is_fx_): in no group, not scaled
     bool world;      // a marker in the world (it or an element it continues kept moving without changing size)
     bool was_world;  // (the element it continues was one)
     uint8_t moves;   // its moves over the last frames (bit 0: this one)
     float dx, dy;    // its move since the last frame
+    float org[2];    // its centre when it appeared (a marker travels from there; a wobbling badge stays)
     bool scaled;     // this frame's decision (for later draws in the same frame)
     float ax, ay;
 } UiScaleItem;
@@ -159,11 +191,19 @@ typedef struct {
     bool inx, iny;   // that anchor is the element's group centre (it follows a moving element)
     bool scaled;     // its group is scaled (the HUD on the frame's edges)
     bool world;
+    bool fx;         // an effect (ui_scale_is_fx_)
     uint8_t moves;
-    float cx, cy;    // the group's anchor when it differs from the one held, and for how many frames it has
-    int settle;
-    int age;         // frames the anchor has been in use (a young one - an element just shown - is not held)
-} UiScalePrev;
+    float edge_hold; // how long its edge anchor has been held against its group (UI_SCALE_EDGE_HOLD)
+    float cx, cy;    // the group's anchor when it differs from the one held, and for how long it has
+    float settle;
+    float age;       // how long the anchor has been in use (a young one - an element just shown - is not held)
+    float life;      // how long the element has been shown
+    float gb[4];     // its group's box (diagnostics: XCDE_UI_EDGE_LOG)
+    bool edge_life;  // drawn on the top or bottom edge (edge_ay) every frame since it appeared
+    float org[2];    // (UiScaleItem.org)
+    float edge_ay;
+    float edge_t;    // how long it has been on that edge without a break
+} UiScalePrev;      // (times in 30 fps frames)
 typedef struct {
     UiScaleItem cur[UI_SCALE_MAX_ITEMS];  // this frame's elements so far
     int ncur;
@@ -208,8 +248,10 @@ static inline float ui_scale_overlap_(const float *a, const float *b) {
 static inline bool ui_scale_same_(const float *a, const float *b) {
     return fabsf(a[0] - b[0]) < 0.25f && fabsf(a[1] - b[1]) < 0.25f && fabsf(a[2] - b[2]) < 0.25f && fabsf(a[3] - b[3]) < 0.25f;
 }
-// a new frame (or target) begins: group the elements of the one before
-static inline void ui_scale_frame_begin(UiScaleFrame *f, float w, float h) {
+// a new frame (or target) begins: group the elements of the one before, which was shown for dt_ms
+static inline void ui_scale_frame_begin_dt(UiScaleFrame *f, float w, float h, float dt_ms) {
+    // (the frame's length in 30 fps frames: 1 at 30 fps, 0.25 at 120; a hitch counts as at most 4)
+    float u = dt_ms > 0 ? fminf(dt_ms / UI_SCALE_FRAME_MS, 4.0f) : 1.0f;
     static int parent[UI_SCALE_MAX_ITEMS], owner[UI_SCALE_MAX_ITEMS];
     static float gb[UI_SCALE_MAX_ITEMS][4];
     static UiScalePrev next[UI_SCALE_MAX_ITEMS];
@@ -227,6 +269,14 @@ static inline void ui_scale_frame_begin(UiScaleFrame *f, float w, float h) {
                 fabsf(it[i].dx - it[j].dx) < 0.5f && fabsf(it[i].dy - it[j].dy) < 0.5f)
                 wf[i] = false;
     }
+    // ...and one inside a banner (ui_scale_banner_: the "Chance" text, sliding in with its plate) is the banner's
+    for (int i = 0; i < n; i++) {
+        if (!wf[i]) continue;
+        float a = (it[i].box[2] - it[i].box[0]) * (it[i].box[3] - it[i].box[1]);
+        for (int j = 0; j < n && wf[i]; j++)
+            if (j != i && !it[j].world && ui_scale_banner_(it[j].box, w, h) && ui_scale_overlap_(it[i].box, it[j].box) >= 0.6f * a)
+                wf[i] = false;
+    }
     for (int i = 0; i < n; i++) parent[i] = i;
     // (the HUD's elements: within the margin when both are in the frame's edge band, else nearly touching - the target
     // reticle is 22 px under the enemy's name bar, and that would pull it to the top when the camera rests)
@@ -237,7 +287,8 @@ static inline void ui_scale_frame_begin(UiScaleFrame *f, float w, float h) {
     float m_mid = h * 0.017f;  // (12 px: the arts palette's slots are 8 px apart)
     for (int i = 0; i < n; i++)
         for (int j = i + 1; j < n; j++) {
-            if (wf[i] || wf[j] || !ui_scale_near_(it[i].box, it[j].box, band[i] && band[j] ? m : m_mid)) continue;
+            if (wf[i] || wf[j] || it[i].fx || it[j].fx) continue;
+            if (!ui_scale_near_(it[i].box, it[j].box, band[i] && band[j] ? m : m_mid) && !ui_scale_stacked_(it[i].box, it[j].box, w, h)) continue;
             int a = ui_scale_find_(parent, i), b = ui_scale_find_(parent, j);
             if (a != b) parent[b] = a;
         }
@@ -259,28 +310,66 @@ static inline void ui_scale_frame_begin(UiScaleFrame *f, float w, float h) {
             best = aj; owner[i] = ui_scale_find_(parent, j);
         }
     }
+    // the groups with a piece in the bottom (1) or top (2) edge band drawn on that edge this frame
+    static uint8_t root_edge[UI_SCALE_MAX_ITEMS];
+    for (int i = 0; i < n; i++) root_edge[i] = 0;
+    for (int i = 0; i < n; i++) {
+        if (!it[i].scaled || wf[i] || it[i].fx) continue;
+        int g = ui_scale_find_(parent, i);
+        if (it[i].ay == h && it[i].box[3] > h * (1 - UI_SCALE_EDGE)) root_edge[g] |= 1;
+        if (it[i].ay == 0 && it[i].box[1] < h * UI_SCALE_EDGE) root_edge[g] |= 2;
+    }
     for (int i = 0; i < n; i++) {
         int g = owner[i];
         bool inx, iny;
         float ax, ay;
         ui_scale_hud_anchor(gb[g], w, h, &ax, &ay, &inx, &iny);
-        bool scaled = !wf[g] && ui_scale_hud_group_(gb[g], w, h);  // (markers and what is away from the edges: as drawn)
+        bool scaled = !wf[g] && !it[g].fx && ui_scale_hud_group_(gb[g], w, h);  // (markers, effects and what is away from the edges: as drawn)
         UiScalePrev *o = &next[i];
         for (int k = 0; k < 4; k++) o->box[k] = it[i].box[k];
-        o->inx = inx; o->iny = iny; o->scaled = scaled; o->world = wf[i]; o->moves = it[i].moves;
-        o->ax = ax; o->ay = ay; o->cx = ax; o->cy = ay; o->settle = 0; o->age = 0;
+        o->inx = inx; o->iny = iny; o->scaled = scaled; o->world = wf[i]; o->fx = it[i].fx; o->moves = it[i].moves;
+        o->ax = ax; o->ay = ay; o->cx = ax; o->cy = ay; o->settle = 0; o->age = 0; o->edge_hold = 0;
+        for (int k = 0; k < 4; k++) o->gb[k] = gb[g][k];
         const UiScalePrev *p = it[i].match >= 0 && it[i].match < f->nprev ? &f->prev[it[i].match] : NULL;
+        o->life = p ? p->life + u : 0;
+        o->org[0] = it[i].org[0]; o->org[1] = it[i].org[1];
         if (p) {
             bool same = p->scaled == scaled && (!scaled || (fabsf(p->ax - ax) <= 0.5f && fabsf(p->ay - ay) <= 0.5f));
-            if (same) o->age = p->age + 1;
+            if (same) o->age = p->age + u;
             else if (p->age >= UI_SCALE_SETTLE) {
                 // an element keeps an established anchor (or size) until its group has disagreed with it for a while
                 // (then takes the latest: a group whose own centre wobbles by a pixel must not hold an old one forever)
-                int k = p->settle + 1;
+                float k = p->settle + u;
                 if (k < UI_SCALE_SETTLE) {
                     o->ax = p->ax; o->ay = p->ay; o->inx = p->inx; o->iny = p->iny; o->scaled = p->scaled;
                     o->settle = k; o->age = p->age;
                 }
+            }
+        }
+        // the edge hold: the anchor this element was drawn with this frame was the top or bottom edge and the grouping
+        // now says otherwise -> keep that edge for up to UI_SCALE_EDGE_HOLD. Held: a piece in that edge's band (moving
+        // too: the slot selector sliding along the palette - a marker is never in the band); and a piece above the band
+        // that has been on that edge since it appeared, while its group still has a band piece drawn there, unless it
+        // moved by 4 px or more (the "!" badges over the arts, the slots as the palette is rebuilt, the "Chance" banner:
+        // new pieces, so no settle time, and the group a "window" for a few frames from sparks over them). Not a corner
+        // anchor of a piece mid-height on a side, nor the title screen's menu (drawn as is at first, then pulled to the
+        // edge for a frame by the hints under it).
+        bool used_edge = it[i].scaled && ((it[i].ay == 0 && it[i].box[1] < h * UI_SCALE_EDGE) ||
+                                          (it[i].ay == h && it[i].box[3] > h * (1 - UI_SCALE_EDGE)));
+        bool on_edge = it[i].scaled && (it[i].ay == 0 || it[i].ay == h);
+        o->edge_life = on_edge && (!p || (p->edge_life && p->edge_ay == it[i].ay));
+        o->edge_t = on_edge && p && p->edge_ay == it[i].ay ? p->edge_t + u : 0;
+        o->edge_ay = it[i].ay;
+        bool small = fabsf(it[i].dx) < 4.0f && fabsf(it[i].dy) < 4.0f;
+        // (or for UI_SCALE_SETTLE without a break: the ring at the palette's centre, shown all battle long)
+        bool kept = !used_edge && on_edge && (!p || p->edge_life || p->edge_t >= UI_SCALE_SETTLE) && (root_edge[ui_scale_find_(parent, i)] & (it[i].ay == h ? 1 : 2)) &&
+                    (it[i].still || it[i].match < 0 || small);
+        bool agrees = o->scaled && o->ay == it[i].ay;  // (the same edge: a new anchor across it is taken at once)
+        if ((used_edge || kept) && !agrees && !wf[i] && !it[i].fx) {
+            float k = (p ? p->edge_hold : 0) + u;
+            if (k <= UI_SCALE_EDGE_HOLD) {
+                o->ax = it[i].ax; o->ay = it[i].ay; o->inx = o->iny = false; o->scaled = true;
+                o->edge_hold = k;
             }
         }
     }
@@ -292,6 +381,8 @@ static inline void ui_scale_frame_begin(UiScaleFrame *f, float w, float h) {
     f->dlg_prev = f->dlg;
     f->dlg = false;
 }
+// (a frame of 30 fps: the unit tests, and callers without a clock)
+static inline void ui_scale_frame_begin(UiScaleFrame *f, float w, float h) { ui_scale_frame_begin_dt(f, w, h, UI_SCALE_FRAME_MS); }
 
 // this draw's anchor; false: not scaled (away from the frame's edges, a marker, a window, or it covers the frame)
 static inline bool ui_scale_frame_anchor(UiScaleFrame *f, const float box[4], float w, float h, float *ax, float *ay) {
@@ -358,12 +449,15 @@ static inline bool ui_scale_frame_anchor(UiScaleFrame *f, const float box[4], fl
     const UiScalePrev *p = best >= 0 ? &f->prev[best] : NULL;
     float dx = p ? cx - 0.5f * (p->box[0] + p->box[2]) : 0, dy = p ? cy - 0.5f * (p->box[1] + p->box[3]) : 0;
     bool band = ui_scale_in_band_(box, w, h);
+    // (shown for less than UI_SCALE_SETTLE: a window-sized one is still an effect - a glow held for a moment)
+    bool fx = ui_scale_is_fx_(box, still, !p || p->life < UI_SCALE_SETTLE, w, h);
     int cur_idx = -1;
     if (f->ncur < UI_SCALE_MAX_ITEMS) {
         cur_idx = f->ncur++;
         UiScaleItem *c = &f->cur[cur_idx];
         for (int k = 0; k < 4; k++) c->box[k] = box[k];
         c->match = best; c->still = still; c->dx = dx; c->dy = dy;
+        c->fx = fx;
         // moved, same size: a marker in the world
         bool moved = p && !still && fabsf((box[2] - box[0]) - (p->box[2] - p->box[0])) < 0.5f &&
                      fabsf((box[3] - box[1]) - (p->box[3] - p->box[1])) < 0.5f && (fabsf(dx) > 0.2f || fabsf(dy) > 0.2f);
@@ -372,9 +466,15 @@ static inline bool ui_scale_frame_anchor(UiScaleFrame *f, const float box[4], fl
         int nm = 0;
         for (int k = 0; k < 6; k++) nm += (c->moves >> k) & 1;
         c->was_world = p && p->world;
-        c->world = (c->was_world || nm >= UI_SCALE_MOVES) && !band;
+        // (and it has gone more than 6 px of 720 from where it appeared: the "!" badges over the arts wobble by half a
+        // pixel every other frame, and two draws of a slot's glow 4 px apart matched each other - "markers", dropped
+        // from the palette's group to their 16:9 place, many times a fight; a marker following the camera travels)
+        c->org[0] = p ? p->org[0] : cx; c->org[1] = p ? p->org[1] : cy;
+        bool travelled = fabsf(cx - c->org[0]) > h * (6.0f / 720) || fabsf(cy - c->org[1]) > h * (6.0f / 720);
+        c->world = (c->was_world || (nm >= UI_SCALE_MOVES && travelled)) && !band && !ui_scale_banner_(box, w, h);
         c->scaled = false; c->ax = 0; c->ay = 0;
     }
+    if (fx) return false;  // (an effect: as drawn, and kept out of the draw-order chain)
     bool res = false;
     if (p) {  // (an anchor in the element's own place moves with it)
         if (p->scaled) {
@@ -388,7 +488,7 @@ static inline bool ui_scale_frame_anchor(UiScaleFrame *f, const float box[4], fl
         float bestin = 0.6f * box_area;
         int in = -1;
         for (int i = 0; i < f->nprev; i++) {
-            if (f->prev[i].world) continue;
+            if (f->prev[i].world || f->prev[i].fx) continue;  // (not inside an effect passing over it)
             float ov = ui_scale_overlap_(box, f->prev[i].box);
             if (ov > bestin) { bestin = ov; in = i; }
         }
@@ -401,7 +501,7 @@ static inline bool ui_scale_frame_anchor(UiScaleFrame *f, const float box[4], fl
             float best_cur = 0.6f * box_area;
             int in_cur = -1;
             for (int i = 0; i < prev_cur; i++) {
-                if (f->cur[i].world) continue;
+                if (f->cur[i].world || f->cur[i].fx) continue;
                 float ov = ui_scale_overlap_(box, f->cur[i].box);
                 if (ov > best_cur) { best_cur = ov; in_cur = i; }
             }
@@ -416,7 +516,7 @@ static inline bool ui_scale_frame_anchor(UiScaleFrame *f, const float box[4], fl
                     if (f->prev[i].world || !f->prev[i].scaled) continue;
                     const float *pb = f->prev[i].box;
                     float mg = (band && ui_scale_in_band_(pb, w, h)) ? m_edge : m_mid;
-                    if (!ui_scale_near_(box, pb, mg)) continue;
+                    if (!ui_scale_near_(box, pb, mg) && !ui_scale_stacked_(box, pb, w, h)) continue;
                     float u[4] = {fminf(box[0], pb[0]), fminf(box[1], pb[1]), fmaxf(box[2], pb[2]), fmaxf(box[3], pb[3])};
                     if (!ui_scale_hud_group_(u, w, h)) continue;
                     near_p = i; break;
@@ -429,7 +529,7 @@ static inline bool ui_scale_frame_anchor(UiScaleFrame *f, const float box[4], fl
                         if (f->cur[i].world || !f->cur[i].scaled) continue;
                         const float *cb = f->cur[i].box;
                         float mg = (band && ui_scale_in_band_(cb, w, h)) ? m_edge : m_mid;
-                        if (!ui_scale_near_(box, cb, mg)) continue;
+                        if (!ui_scale_near_(box, cb, mg) && !ui_scale_stacked_(box, cb, w, h)) continue;
                         float u[4] = {fminf(box[0], cb[0]), fminf(box[1], cb[1]), fmaxf(box[2], cb[2]), fmaxf(box[3], cb[3])};
                         if (!ui_scale_hud_group_(u, w, h)) continue;
                         near_c = i; break;
@@ -456,3 +556,20 @@ static inline void ui_scale_fold(float s, float ax, float ay, float *sx, float *
     *ox = s * *ox + (1 - s) * ax;
     *oy = s * *oy + (1 - s) * ay;
 }
+
+// [XCDE] HUD at the screen edges (frames taller than 16:9, e.g. 16:10). The HUD is laid out in a centred 16:9 box,
+// which on a 16:10 window leaves a band of pad window pixels above and below it. A HUD group anchored to the top edge
+// (the minimap, the party list, the hints under the minimap) moves up by pad, one anchored to the bottom edge (the arts
+// palette, the dialogue bar, the bottom corners) down by pad; everything else (centred, markers, popups) stays.
+// ay: the group's anchor in guest pixels on a frame h high (ui_scale_frame_anchor); the shift is in window pixels.
+static inline float ui_scale_edge_shift(float ay, float h, float pad) {
+    if (!(pad > 0)) return 0;
+    if (ay <= 0.5f) return -pad;
+    if (ay >= h - 0.5f) return pad;
+    return 0;
+}
+
+// The scene under a moved HUD piece (shifted by t, then scaled by s around a, both in window pixels, a after the
+// shift): the piece samples the window texture at its unmoved place p, and must see what is now under it,
+// window(s * p + origin). Per axis; t = 0 is the HUD-size-only case, (1 - s) * a.
+static inline float ui_scale_backdrop_origin(float s, float a, float t) { return (1 - s) * a + s * t; }

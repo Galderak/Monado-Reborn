@@ -1077,6 +1077,9 @@ static NvnTexture *g_last_presented;
 // T265: the guest confirms a perspective camera before subsequent frames use reshaped targets.
 static atomic_bool aspect_probe, aspect_camera_seen;
 static _Atomic float aspect_for_render;
+// [XCDE] T283: the aspect vk_scene_aspect gave the camera this thread set up last (0: left as the game's). The game
+// stores the camera's field of view right after its aspect (games/xcde/patches.py), on the same thread.
+static _Thread_local float aspect_widened_tls;
 
 // [XCDE] GitHub #24: camera slot 0 is the field camera, but the character menus render their 3D previews into other
 // slots (1..): with slot-0-only widening their 16:9 projection drew into the widened targets and the model was
@@ -1085,6 +1088,7 @@ static _Atomic float aspect_for_render;
 uint32_t vk_scene_aspect(uint32_t original, uint32_t camera) {
     float guest_aspect;
     memcpy(&guest_aspect, &original, sizeof guest_aspect);
+    aspect_widened_tls = 0;
     bool pers169 = fabsf(guest_aspect - 16.0f / 9.0f) < 0.01f;
     if (atomic_load(&aspect_probe) && !pers169) {
         // [XCDE] V9 diagnostic: a 16:9-aspect hook reached with an aspect that is not 16:9 (a cutscene or view camera) -
@@ -1113,7 +1117,29 @@ uint32_t vk_scene_aspect(uint32_t original, uint32_t camera) {
     atomic_store(&aspect_camera_seen, true);
     float aspect = atomic_load(&aspect_for_render);
     if (aspect > 0) memcpy(&original, &aspect, sizeof original);
+    if (aspect > 0) aspect_widened_tls = aspect;
     return original;
+}
+
+// [XCDE] T283: the field of view the camera stores after vk_scene_aspect (float bits in and out; half: the factor that
+// makes it the tanf half angle). Under 16:9 (16:10) the vertical angle grows so the 16:9 horizontal view is kept
+// (output_scale_tall_fov). XCDE_TALL_VIEW=0: the old behaviour (vertical angle kept, the sides cut off).
+uint32_t vk_scene_fov(uint32_t stored, uint32_t half) {
+    float a = aspect_widened_tls;
+    aspect_widened_tls = 0;
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("XCDE_TALL_VIEW"); on = !(e && atoi(e) == 0); }
+    if (!on || !(a > 0)) return stored;
+    float s, h;
+    memcpy(&s, &stored, sizeof s);
+    memcpy(&h, &half, sizeof h);
+    float r = output_scale_tall_fov(s, h, a);
+    if (r != s) {
+        static int logged;
+        if (!logged++) LOG("[aspect] tall view: vertical field of view %.4f -> %.4f (x%.4f half angle, aspect %.4f)\n", s, r, h, a);
+    }
+    memcpy(&stored, &r, sizeof stored);
+    return stored;
 }
 
 float vk_scene_aspect_ratio(void) {
@@ -1477,6 +1503,21 @@ void backend_present(NvnTexture *t) {
         uint64_t tnow = SDL_GetTicksNS();
         bool cam_seen = atomic_exchange(&aspect_camera_seen, false);
         if (cam_seen) scene_seen_ns = tnow;
+        {   // [XCDE] 16:10 area switch: while the field loads, the game draws its load-screen fade (black) and no field
+            // camera, so the hold ran out and the window went back to a 16:9 box (bars, the load screen's icons in the
+            // box, the targets rebuilt when the field came back). On windows taller than 16:9 a shape that is already
+            // held is kept while that fade draws (exec.c vk_load_fade_seen_ns): the black screen fills the window and its
+            // pieces sit at the edges like the HUD. Only extends a hold (not at boot). XCDE_LOAD_HOLD=0 turns it off.
+            static int load_hold = -1;
+            if (load_hold < 0) { const char *e = getenv("XCDE_LOAD_HOLD"); load_hold = !e || atoi(e) != 0; }
+            extern uint64_t vk_load_fade_seen_ns(void);
+            uint64_t lf = vk_load_fade_seen_ns();
+            if (load_hold && !cam_seen && scene_seen_ns && ratio < 16.0 / 9.0 - 0.005 && lf && (lf >= tnow || tnow - lf < 200000000ull)) {
+                static int logged;
+                if (!logged++) LOG("[aspect] load screen keeps the %.0fx%.0f shape (16:10 area switch)\n", dw, dh);
+                scene_seen_ns = tnow;
+            }
+        }
         bool movie = xcde_movie_playing();
         if (movie || !(probe || was_probing)) scene_seen_ns = 0;
         bool scene = (probe || was_probing) && (cam_seen || (scene_seen_ns && tnow - scene_seen_ns < SCENE_HOLD_NS));

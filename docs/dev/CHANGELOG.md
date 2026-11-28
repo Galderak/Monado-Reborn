@@ -524,3 +524,42 @@ Review follow-ups on the two commits above (the Windows runtime is still not exe
 - Validation: 258 unit tests, the Linux native suite, focused Clang/GCC signature and sparse-file tests,
   targeted Clang syntax checks for `precompile.c`/`exec.c`, and the Linux launcher syntax check pass. Windows execution is
   still pending; the sparse-file test is included in the Windows validation suite.
+
+## 2026-11-26 — HUD at the screen edges on 16:10 (T283)
+
+- At 16:10 the HUD sat in the centred 16:9 box, with a gap above and below it. HUD groups on the top or bottom edge
+  now move to the window's edge. This reuses the HUD-size grouping (`runtime/ui_scale.h`), so HUD size and edge
+  placement work together. Menus, markers, speech bubbles and popups away from the edges stay where they are.
+  There is no setting: it follows the window shape (`XCDE_UI_EDGES=0` turns it off, for comparison captures).
+- Frosted / scene-sampling HUD pieces read a copy of the window moved the same way (scale plus offset). The copy's
+  blit is clipped, because a shifted source goes past the window texture.
+- Area switches: the load-screen fade (#183 programs) now keeps the 16:10 shape held, so the black screen fills the
+  window instead of dropping to a 16:9 box for the length of the load.
+- Prior art: xcx-recomp `8b528f4` solves the same problem by grouping on the game's UI node and moving menus too.
+  Recorded in the shared catalog (TECHNIQUES.md §11) and in [RECOMP_KNOWLEDGE.md](../reference/RECOMP_KNOWLEDGE.md) §17.
+- 16:10 camera: the scene now keeps the 16:9 horizontal view and shows more at the top and bottom (vertical field of
+  view 40.0 -> 44.0 degrees at 16:10). Before, it kept the vertical view and cut the sides, so the target reticle and
+  the bars over heads, placed with the game's 16:9 projection, drifted off what they mark (25 px at mid-screen at
+  1280x800). Game-code patch at `0x70006f822c` -> `xcde_scene_fov`; `XCDE_TALL_VIEW=0` restores the old view. This
+  changes GAMELIB_ID, so the launcher rebuilds the game code once.
+- Battle: the bottom HUD (the arts palette's help line, the palette) no longer jumps up and back at a battle's start.
+  The game's zooming ring effect, one window-sized draw, was grouped with the HUD and turned it into a "window" that is
+  left as drawn. Effects (window-sized, changing size) now join no group, and a piece on the top or bottom edge keeps
+  its edge for up to 45 frames while its group disagrees. Also fixes the same pop at HUD sizes under 100 %.
+- At 60 / 120 fps (the FPS option) the arts palette still flicked up and back after the battle-start ring: the HUD's
+  holds counted frames and were 2-4x shorter there. They are now game time (each frame weighs 30 / the FPS option, so
+  30 fps is unchanged), a window-sized glow shown for less than 400 ms counts as an effect, and the "menu open" check
+  is 4 frames of 30 fps (16 at 120).
+- Battle: the "Chance" banner over the arts palette no longer jumps up and back (many times a fight at 16:10). It sits
+  40 px over the palette, slides in by a few pixels, and sparks around it made the bottom HUD a "window" for a moment;
+  each of those left it at its 16:9 place. A wide banner centred just over the bottom HUD now belongs to it, is never
+  taken for a marker, and keeps its edge like the palette does. Found in real play with a new log,
+  `XCDE_UI_EDGE_LOG=1` (off by default).
+- Battle: the "!" badges on the arts, the art slots as the palette changes, and the slot selector no longer drop to
+  their 16:9 place for a few frames. A HUD piece that has been on the bottom (or top) edge since it appeared keeps it
+  while the rest of its group is there, even through a moment when an effect over it makes the group look like a window.
+  The "!" badges themselves wobble by half a pixel, which made them count as markers in the world (never moved); a
+  marker must now have travelled more than 6 px from where it appeared.
+- Verified in hidden scripted runs at 1280x800 (and 1280x720 as control): field, battle (reticle on the enemy), main
+  menu (unchanged, in the 16:9 box), an area switch (the load screen is black across the whole window). Unit tests:
+  `test_ui_scale`, `test_settings_roundtrip`, `test_output_scale`, `tests/unit/test_patches.py`.

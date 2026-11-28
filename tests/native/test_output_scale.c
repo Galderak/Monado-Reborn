@@ -9,7 +9,23 @@ Settings g_settings;
 int xcde_present_fps(void) { return g_settings.fps; }
 // [XCDE] T275: output_scale's LOG and the direct diagnostics use rt_logf.
 void rt_logf(const char *fmt, ...) { (void)fmt; }
+// [XCDE] T283: 16:10 keeps the 16:9 horizontal view (the vertical angle grows); 16:9 and wider are left alone.
+static void tall_fov(void) {
+    float fov = 0.6981317f, half = 0.5f;  // the field camera: 40 degrees, halved for tanf
+    float r = output_scale_tall_fov(fov, half, 1.6f);
+    assert(fabsf(tanf(r * half) - tanf(fov * half) * (16.0f / 9.0f) / 1.6f) < 1e-5f);
+    assert(fabsf(r - 0.7686f) < 1e-3f);
+    // the horizontal half angle at 16:10 with the new vertical one equals 16:9's
+    assert(fabsf(tanf(r * half) * 1.6f - tanf(fov * half) * (16.0f / 9.0f)) < 1e-5f);
+    assert(output_scale_tall_fov(fov, half, 16.0f / 9.0f) == fov);
+    assert(output_scale_tall_fov(fov, half, 2.37f) == fov);
+    assert(output_scale_tall_fov(fov, 0.0f, 1.6f) == fov && output_scale_tall_fov(0.0f, half, 1.6f) == 0.0f);
+    // degrees with a degrees-to-half-radians factor give the same angle
+    float d = output_scale_tall_fov(40.0f, 0.00872665f, 1.6f);
+    assert(fabsf(d * 0.0174533f - 0.7686f) < 1e-3f);
+}
 int main(void) {
+    tall_fov();
     OutScale o; output_scale_set_base(1280,720);
     g_settings.fps=30; xcde_quality_apply(&g_settings,QUALITY_POTATO);
     for (int i=1;i<=200;i++) output_scale(3840,2160,false,i*.055,50,&o);

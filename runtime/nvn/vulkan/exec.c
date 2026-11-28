@@ -6928,13 +6928,33 @@ static void draw(CmdRec *r, bool indexed) {
 static uint64_t prof_tp_;
 static VkCliffBatch cliff_batch_try(CmdRec *r, Prog *pr);
 // [XCDE] GitHub #121: HUD scale (runtime/ui_scale.h). XCDE_UI_SCALE=<0.5..1> overrides the setting.
-static uint64_t ui_scale_menu_frame = ~0ull;  // (the last frame a menu's blurred backdrop was drawn)
+static uint64_t ui_scale_menu_frame = ~0ull, ui_scale_menu_ns;  // (the last frame a menu's blurred backdrop was drawn, and when)
+// [XCDE] the game's time per frame, for the UI's holds (ui_scale.h) and the "menu open" checks: the game steps its
+// world and UI by a fixed amount per frame, set by the FPS option (framepace.c: 30 = its own, 60, 120; 30 while a
+// cutscene is held at 30), so a frame is 1000 / fps ms of game time whatever the machine does (a hitch, a traced run).
+// Unlimited (0): the clock's elapsed_ns (0: a frame of 30 fps).
+extern int xcde_present_fps(void);
+static float ui_frame_ms(uint64_t elapsed_ns) {
+    int fps = xcde_present_fps();
+    if (fps > 0) return 1000.0f / (float)fps;
+    return elapsed_ns ? (float)(elapsed_ns / 1e6) : 1000.0f / 30.0f;
+}
 static float ui_scale_factor(void) {
     static float env = -2;
     if (env == -2) { const char *e = getenv("XCDE_UI_SCALE"); env = e && *e ? (float)atof(e) : -1; }
     if (env > 0) return env < UI_SCALE_MIN / 100.0f ? UI_SCALE_MIN / 100.0f : env > 1.0f ? 1.0f : env;
     return ui_scale_percent(g_settings.ui_scale) / 100.0f;
 }
+// [XCDE] UI at the screen edges on frames taller than 16:9 (runtime/ui_scale.h ui_scale_edge_shift): automatic, no
+// setting (callers also need box_oy > 0, so 16:9 and wider never move). XCDE_UI_EDGES=0 turns it off for A/B captures.
+static bool ui_edges_on(void) {
+    static int env = -2;
+    if (env == -2) { const char *e = getenv("XCDE_UI_EDGES"); env = e && *e ? atoi(e) != 0 : 1; }
+    return env != 0;
+}
+// [XCDE] 16:10 area switch: when the game last drew its load-screen fade (the #183 programs), SDL ticks in ns
+static _Atomic uint64_t g_load_fade_ns;
+uint64_t vk_load_fade_seen_ns(void) { return atomic_load(&g_load_fade_ns); }
 // [XCDE] GitHub #243: screen-space bounding box (guest pixels) of a single-instance 2D UI quad from vertex cbuf 3
 // and attribute 0 float positions (RG32F/RGB32F/RGBA32F). false when the draw is not a 2D cbuf-3 quad.
 static bool ui_draw_quad_box(CmdRec *r, bool indexed, float box[4]) {
@@ -7032,9 +7052,51 @@ static bool ui_scale_element(CmdRec *r, bool indexed, int ntex, float *ax, float
     }
     static UiScaleFrame uf;  // (~60 KB)
     static uint64_t uf_frame = ~0ull;
+    // XCDE_UI_EDGE_LOG=1 (real play, cheap): a line whenever a HUD piece in the lower half switches between the bottom
+    // edge anchor and none, with the state that decided it (by element: this frame's cur[i] is next frame's prev[i])
+    static int edge_log = -1;
+    static int8_t el_last[UI_SCALE_MAX_ITEMS], el_cur[UI_SCALE_MAX_ITEMS];
+    static int el_lines;
+    if (edge_log < 0) {
+        const char *e = getenv("XCDE_UI_EDGE_LOG");
+        edge_log = e && *e && atoi(e) != 0;
+        if (edge_log) LOG("[ui-edge] log on (fps option %d)\n", xcde_present_fps());
+    }
     float fw = (float)st.rt.color[0]->width, fh = (float)st.rt.color[0]->height;
-    if (uf_frame != renderer_present_count()) { uf_frame = renderer_present_count(); ui_scale_frame_begin(&uf, fw, fh); }
+    if (uf_frame != renderer_present_count()) {  // (the holds are times: the frame's length, the FPS option's 60 / 120)
+        static uint64_t uf_ns;
+        uint64_t ns = SDL_GetTicksNS();
+        float dt_ms = ui_frame_ms(uf_ns ? ns - uf_ns : 0);
+        uf_frame = renderer_present_count(); uf_ns = ns;
+        if (edge_log) {
+            int nc = uf.ncur < UI_SCALE_MAX_ITEMS ? uf.ncur : UI_SCALE_MAX_ITEMS;
+            memcpy(el_last, el_cur, sizeof el_last);
+            for (int i = nc; i < UI_SCALE_MAX_ITEMS; i++) el_last[i] = -1;
+            memset(el_cur, -1, sizeof el_cur);
+        }
+        ui_scale_frame_begin_dt(&uf, fw, fh, dt_ms);
+    }
+    int el_n0 = uf.ncur;
     bool ok = ui_scale_frame_anchor(&uf, box, fw, fh, ax, ay);
+    if (edge_log && uf.ncur > el_n0) {
+        int ci = uf.ncur - 1;
+        bool bot = ok && *ay >= fh - 0.5f;
+        el_cur[ci] = (int8_t)bot;
+        const UiScaleItem *c = &uf.cur[ci];
+        int m = c->match;
+        if (m >= 0 && m < uf.nprev && el_last[m] >= 0 && el_last[m] != (int8_t)bot && box[3] > fh * 0.5f && el_lines < 20000) {
+            el_lines++;
+            const UiScalePrev *p = &uf.prev[m];
+            LOG("[ui-edge] f %llu fs %016llx inst %u box %.0f %.0f %.0f %.0f %s -> %s %.0f %.0f | still %d fx %d world %d "
+                "moves %02x d %.1f %.1f | prev scaled %d a %.0f %.0f age %.1f settle %.1f hold %.1f life %.1f fx %d world %d "
+                "group %.0f %.0f %.0f %.0f\n",
+                (unsigned long long)renderer_present_count(), (unsigned long long)st.program->stages[1].code_hash,
+                (unsigned)(indexed ? r->x[6] : r->x[4]), box[0], box[1], box[2], box[3], bot ? "off" : "bottom",
+                ok ? "anchor" : "none", ok ? *ax : 0, ok ? *ay : 0, c->still, c->fx, c->world, c->moves, c->dx, c->dy,
+                p->scaled, p->ax, p->ay, p->age, p->settle, p->edge_hold, p->life, p->fx, p->world,
+                p->gb[0], p->gb[1], p->gb[2], p->gb[3]);
+        }
+    }
     // XCDE_UI_SCALE_TRACE=<frame>[,<n>]: the anchors of n frames (default 120) from that frame, without the debug dumps
     static long tr_at = -1, tr_n = 120;
     if (tr_at < 0) { const char *e = getenv("XCDE_UI_SCALE_TRACE"); tr_at = e ? atol(e) : 0; if (e && strchr(e, ',')) tr_n = atol(strchr(e, ',') + 1); }
@@ -7055,17 +7117,18 @@ static bool ui_scale_element(CmdRec *r, bool indexed, int ntex, float *ax, float
 // and frosted pieces sample the window texture under themselves. Their sample positions come from the game's full-size
 // layout, so a shrunk piece showed the scene of its old, larger place (a magnified, shifted slab of the scene). Those
 // draws read a copy of the window texture moved the same way: copy(p) = window(s * p + (1 - s) * A), A the piece's
-// anchor in window pixels - what is now under each point of the piece.
-typedef struct { NvnTexture *t; float ax, ay, s; uint64_t frame; } UiBackdropUse;
-static UiBackdropUse ui_bd_use[16];  // render targets a shrunk HUD draw showed (their anchors), last frames
-static void ui_backdrop_note(NvnTexture *t, float ax, float ay, float s) {
+// anchor in window pixels - what is now under each point of the piece. A HUD piece moved to the screen edge (16:10)
+// adds its shift t: copy(p) = window(s * p + o), o = ui_scale_backdrop_origin(s, A, t) per axis.
+typedef struct { NvnTexture *t; float ox, oy, s; uint64_t frame; } UiBackdropUse;
+static UiBackdropUse ui_bd_use[16];  // render targets a moved HUD draw showed (their origins), last frames
+static void ui_backdrop_note(NvnTexture *t, float ox, float oy, float s) {
     uint64_t now = renderer_present_count();
     int k = 0;
     for (int i = 0; i < 16; i++) {
         if (ui_bd_use[i].t == t) { k = i; break; }
         if (ui_bd_use[i].frame < ui_bd_use[k].frame) k = i;
     }
-    ui_bd_use[k] = (UiBackdropUse){t, ax, ay, s, now};
+    ui_bd_use[k] = (UiBackdropUse){t, ox, oy, s, now};
 }
 static const UiBackdropUse *ui_backdrop_find(NvnTexture *t) {
     uint64_t now = renderer_present_count();
@@ -7073,7 +7136,7 @@ static const UiBackdropUse *ui_backdrop_find(NvnTexture *t) {
         if (t && ui_bd_use[i].t == t && now - ui_bd_use[i].frame <= 2) return &ui_bd_use[i];
     return NULL;
 }
-static VkImageView ui_backdrop_view(NvnTexture *win, float s, float ax, float ay) {
+static VkImageView ui_backdrop_view(NvnTexture *win, float s, float ox, float oy) {
     static TexBackend d;
     static VkImageView view;
     static uint32_t view_gen;
@@ -7099,14 +7162,26 @@ static VkImageView ui_backdrop_view(NvnTexture *win, float s, float ax, float ay
         vk_image_init_layout(cb, d.image, d.aspect);
     }
     vk_full_barrier(cb);
-    float w = (float)src->width, h = (float)src->height, x0 = (1 - s) * ax, y0 = (1 - s) * ay;
+    // copy(p) = window(s * p + o): the source rectangle [o, o + s * size] fills the copy. A shifted piece's source
+    // reaches past the window texture (above its top, below its bottom), which a blit may not read: the source is
+    // clipped to the texture and the copy's rectangle with it (copy texels outside stay as they were: nothing moved
+    // there samples them).
+    float w = (float)src->width, h = (float)src->height;
+    float sx0 = ox, sy0 = oy, sx1 = ox + s * w, sy1 = oy + s * h;
+    float dx0 = 0, dy0 = 0, dx1 = w, dy1 = h;
+    if (sx0 < 0) { dx0 = -sx0 / s; sx0 = 0; }
+    if (sy0 < 0) { dy0 = -sy0 / s; sy0 = 0; }
+    if (sx1 > w) { dx1 = w - (sx1 - w) / s; sx1 = w; }
+    if (sy1 > h) { dy1 = h - (sy1 - h) / s; sy1 = h; }
     VkImageBlit bl = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                      .srcOffsets = {{(int32_t)lroundf(x0), (int32_t)lroundf(y0), 0}, {(int32_t)lroundf(x0 + s * w), (int32_t)lroundf(y0 + s * h), 1}},
+                      .srcOffsets = {{(int32_t)lroundf(sx0), (int32_t)lroundf(sy0), 0}, {(int32_t)lroundf(sx1), (int32_t)lroundf(sy1), 1}},
                       .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                      .dstOffsets = {{0, 0, 0}, {(int32_t)src->width, (int32_t)src->height, 1}}};
+                      .dstOffsets = {{(int32_t)lroundf(dx0), (int32_t)lroundf(dy0), 0}, {(int32_t)lroundf(dx1), (int32_t)lroundf(dy1), 1}}};
     gp_mark(cb, "hud scale backdrop %ux%u", src->width, src->height);
     vk_watch(d.image, "ui_backdrop_view vkCmdBlitImage");
-    vkCmdBlitImage(cb, src->image, VK_IMAGE_LAYOUT_GENERAL, d.image, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_LINEAR);
+    if (bl.srcOffsets[1].x > bl.srcOffsets[0].x && bl.srcOffsets[1].y > bl.srcOffsets[0].y &&
+        bl.dstOffsets[1].x > bl.dstOffsets[0].x && bl.dstOffsets[1].y > bl.dstOffsets[0].y)
+        vkCmdBlitImage(cb, src->image, VK_IMAGE_LAYOUT_GENERAL, d.image, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_LINEAR);
     vk_full_barrier(cb);
     if (!view || view_gen != vk_view_gen) {
         static const VkComponentMapping id = {0};
@@ -7516,6 +7591,7 @@ static void draw_(CmdRec *r, bool indexed) {
     float ui_s = ui_scale_factor();  // [XCDE] GitHub #121: HUD scale (1 = the game's own size)
     bool ui_s_draw = false;
     float ui_s_ax = 0, ui_s_ay = 0;  // (this draw's anchor, guest pixels)
+    float ui_e_dy = 0;               // [XCDE] HUD at the screen edges: this draw's vertical shift (window pixels)
     {   // static: [XCDE] test toggle - the old behaviour with XCDE_UI_STRETCH=1 (every draw fills the window, UI stretches)
         static int ui_stretch = -1;
         if (ui_stretch < 0) ui_stretch = getenv("XCDE_UI_STRETCH") != NULL;
@@ -7575,9 +7651,12 @@ static void draw_(CmdRec *r, bool indexed) {
             // (fs 6a43f4c27a13b6e7). XCDE_LOAD_FADE_WIDE=0 turns it off (the box, as before).
             static int load_fade = -1;
             if (load_fade < 0) { const char *e = getenv("XCDE_LOAD_FADE_WIDE"); load_fade = !e || atoi(e) != 0; }
-            if (load_fade && fullscreen_fill) {
+            if (fullscreen_fill) {
                 uint64_t vh = st.program->stages[0].code_hash, fh = st.program->stages[1].code_hash;
-                if ((vh == 0xa685500922f4ead7ull && fh == 0xa7e0523761a10e91ull) || fh == 0x6a43f4c27a13b6e7ull) {
+                bool is_load_fade = (vh == 0xa685500922f4ead7ull && fh == 0xa7e0523761a10e91ull) || fh == 0x6a43f4c27a13b6e7ull;
+                // [XCDE] 16:10 area switch: device.c keeps the window's shape while this draws (vk_load_fade_seen)
+                if (is_load_fade) atomic_store(&g_load_fade_ns, SDL_GetTicksNS());
+                if (load_fade && is_load_fade) {
                     composite = true;
                     static int logged;
                     if (!logged++) LOG("[wide] load screen fade fills the window (#183)\n");
@@ -7590,17 +7669,35 @@ static void draw_(CmdRec *r, bool indexed) {
         // sides. A menu is open while its blurred scene backdrop (that shader as a composite) or its frame
         // (ccc3653e158b51c9, from the first frame of the opening until the menu is gone) was drawn in the last few
         // frames; neither is drawn in the field (XCDE_WIDE_FS_TRACE, Colony 9 / main menu / load screen).
-        static uint64_t menu_frame = ~0ull;
+        static uint64_t menu_frame = ~0ull, menu_ns;
         {
             uint64_t h = st.program->stages[1].code_hash;
             if ((composite && h == 0xb46dac89bce794eaull) || (!composite && h == 0xccc3653e158b51c9ull))
                 menu_frame = renderer_present_count();
             // [XCDE] GitHub #121: the HUD scale keys on the blurred backdrop alone - the "frame" shader is a styled-text
             // shader the battle HUD draws too (arts names, the enemy bar): with it the battle HUD counted as a menu
-            if (composite && h == 0xb46dac89bce794eaull) ui_scale_menu_frame = renderer_present_count();
+            if (composite && h == 0xb46dac89bce794eaull) { ui_scale_menu_frame = renderer_present_count(); ui_scale_menu_ns = SDL_GetTicksNS(); }
+            if ((composite && h == 0xb46dac89bce794eaull) || (!composite && h == 0xccc3653e158b51c9ull)) menu_ns = SDL_GetTicksNS();
         }
-        bool menu_open = menu_frame != ~0ull && renderer_present_count() - menu_frame <= 4;
-        bool ui_menu = ui_scale_menu_frame != ~0ull && renderer_present_count() - ui_scale_menu_frame <= 4;
+        // (the last 4 frames of 30 fps - 133 ms of game time: at the FPS option's 120, 16 frames; 4 frames were 33 ms.
+        // Unlimited: 4 frames or 133 ms on the clock)
+        int menu_fps = xcde_present_fps();
+        uint64_t menu_win = menu_fps > 30 ? (uint64_t)((menu_fps * 4 + 29) / 30) : 4, menu_now_ns = SDL_GetTicksNS();
+        bool menu_open = menu_frame != ~0ull && (renderer_present_count() - menu_frame <= menu_win ||
+                                                 (menu_fps == 0 && menu_now_ns - menu_ns <= 133333333ull));
+        bool ui_menu = ui_scale_menu_frame != ~0ull && (renderer_present_count() - ui_scale_menu_frame <= menu_win ||
+                                                        (menu_fps == 0 && menu_now_ns - ui_scale_menu_ns <= 133333333ull));
+        {   // XCDE_UI_EDGE_LOG=1: when the menu checks turn on or off (ui_menu leaves the whole HUD as drawn)
+            static int el = -1, last_ui_menu = -1, last_menu_open = -1, n_menu;
+            if (el < 0) { const char *e = getenv("XCDE_UI_EDGE_LOG"); el = e && *e && atoi(e) != 0; }
+            if (el && ((int)ui_menu != last_ui_menu || (int)menu_open != last_menu_open) && n_menu < 4000) {
+                n_menu++;
+                LOG("[ui-edge] f %llu menu check: ui_menu %d menu_open %d (fs %016llx %s)\n",
+                    (unsigned long long)renderer_present_count(), ui_menu, menu_open,
+                    (unsigned long long)st.program->stages[1].code_hash, composite ? "composite" : "ui");
+                last_ui_menu = ui_menu; last_menu_open = menu_open;
+            }
+        }
         {   // [XCDE] #97 diagnostic (XCDE_WIDE_FS_TRACE=1): per frame, the window draws' fragment shaders (C composite,
             // U UI), logged when the frame's set changes - which draws exist only while a menu is open
             static int tr = -1;
@@ -7672,10 +7769,30 @@ static void draw_(CmdRec *r, bool indexed) {
                 if (n <= 127) wide_ui = (uint8_t)(n | (along_y ? 0x80 : 0));
             }
             // [XCDE] #121: the HUD only - menus are whole-screen layouts and stay as the game draws them
-            if ((ui_s != 1.0f || g_settings.hide_hud) && !ui_menu) ui_s_draw = ui_scale_element(r, indexed, pr->fi->ntex, &ui_s_ax, &ui_s_ay);
+            // [XCDE] HUD at the screen edges: on a frame taller than 16:9 (16:10) the box leaves box_oy above and below;
+            // the HUD groups on the top / bottom edge move out to the window's edge (the same groups and anchors as the
+            // HUD size). Only vertically for now: on wider frames box_oy is 0 and the HUD stays in the box.
+            float edge_pad = ui_edges_on() && box_oy > 0.5f ? box_oy : 0.0f;
+            {   // XCDE_UI_EDGE_LOG=1: when the 16:10 band changes
+                static int el = -1;
+                static float last_pad = -1;
+                static int n_pad;
+                if (el < 0) { const char *e = getenv("XCDE_UI_EDGE_LOG"); el = e && *e && atoi(e) != 0; }
+                if (el && fabsf(edge_pad - last_pad) > 0.5f && n_pad < 400) {
+                    n_pad++;
+                    LOG("[ui-edge] f %llu edge band %.1f px (pass %dx%d, frame %ux%u)\n",
+                        (unsigned long long)renderer_present_count(), edge_pad, pw, ph,
+                        (unsigned)st.rt.color[0]->width, (unsigned)st.rt.color[0]->height);
+                    last_pad = edge_pad;
+                }
+            }
+            if ((ui_s != 1.0f || g_settings.hide_hud || edge_pad > 0) && !ui_menu)
+                ui_s_draw = ui_scale_element(r, indexed, pr->fi->ntex, &ui_s_ax, &ui_s_ay);
             if (g_settings.hide_hud && !ui_menu && ui_s_draw) return;
             else if (ui_s != 1.0f && g_debug_frame && getenv("XCDE_UI_SCALE_LOG"))
                 LOG("[ui-scale] vs %llx: menu open (not scaled)\n", (unsigned long long)st.program->stages[0].code_addr);
+            if (ui_s_draw) ui_e_dy = ui_scale_edge_shift(ui_s_ay, (float)st.rt.color[0]->height, edge_pad);
+            if (ui_s_draw && ui_s == 1.0f && ui_e_dy == 0) ui_s_draw = false;  // (centred: nothing moves)
         }
         }  // (if !ui_stretch ...)
     }
@@ -7914,8 +8031,10 @@ static void draw_(CmdRec *r, bool indexed) {
         vp_wide = wide_ui;
     }
     if (ui_s_draw) {  // [XCDE] GitHub #121: the element shrunk around its anchor (window pixels; scissor follows)
+        vp_oy += ui_e_dy;  // [XCDE] HUD at the screen edges: moved to the window's top / bottom edge first
         float wax = ui_s_ax * vp_sx + vp_ox, way = ui_s_ay * vp_sy + vp_oy;
         ui_scale_fold(ui_s, wax, way, &vp_sx, &vp_sy, &vp_ox, &vp_oy);
+        float bdx = ui_scale_backdrop_origin(ui_s, wax, 0), bdy = ui_scale_backdrop_origin(ui_s, way, ui_e_dy);
         // the scene under it: its own samples of the window texture, and textures it shows that sample the window
         static int nobd = -1;
         if (nobd < 0) nobd = getenv("XCDE_UI_SCALE_NO_BACKDROP") != NULL;
@@ -7923,18 +8042,18 @@ static void draw_(CmdRec *r, bool indexed) {
             NvnTexture *t = shader_texture_object(1, &pr->fi->tex[i]);
             if (!t || pr->fi->tex[i].is_image || pr->fi->tex[i].type != TEXTYPE_2D) continue;
             if (!tex_presented[1][i]) {  // (one the game renders: it may sample the window - the popup's panel)
-                if (t->backend && ((TexBackend *)t->backend)->gpu_owned) ui_backdrop_note(t, wax, way, ui_s);
+                if (t->backend && ((TexBackend *)t->backend)->gpu_owned) ui_backdrop_note(t, bdx, bdy, ui_s);
                 continue;
             }
-            VkImageView v = ui_backdrop_view(t, ui_s, wax, way);
+            VkImageView v = ui_backdrop_view(t, ui_s, bdx, bdy);
             if (v) fii[i].imageView = v;
         }
-    } else if (ui_s != 1.0f && st.rt.ncolor && st.rt.color[0] && !renderer_texture_presented(st.rt.color[0])) {
-        const UiBackdropUse *u = ui_backdrop_find(st.rt.color[0]);  // (a texture a shrunk HUD draw shows)
+    } else if ((ui_s != 1.0f || ui_edges_on()) && st.rt.ncolor && st.rt.color[0] && !renderer_texture_presented(st.rt.color[0])) {
+        const UiBackdropUse *u = ui_backdrop_find(st.rt.color[0]);  // (a texture a moved HUD draw shows)
         for (int i = 0; u && i < pr->fi->ntex && i < 64; i++) {
             if (!tex_presented[1][i] || pr->fi->tex[i].is_image || pr->fi->tex[i].type != TEXTYPE_2D) continue;
             NvnTexture *t = shader_texture_object(1, &pr->fi->tex[i]);
-            VkImageView v = t ? ui_backdrop_view(t, u->s, u->ax, u->ay) : VK_NULL_HANDLE;
+            VkImageView v = t ? ui_backdrop_view(t, u->s, u->ox, u->oy) : VK_NULL_HANDLE;
             if (v) fii[i].imageView = v;
         }
     }
