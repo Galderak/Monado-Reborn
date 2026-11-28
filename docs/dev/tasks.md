@@ -1976,3 +1976,16 @@ Detalle: `docs/PERFORMANCE_UI.md`. Evidencia: `docs/evidence/2026-11-04-performa
   as 0x80 bytes - read past its end, off the heap when it ended at a page. The copy is now at least 0x230 bytes, zeros
   after the code (`runtime/nvn/code_copy.h`): a short shader hashes the same every run and matches no replacement.
   Unit test: `test_code_copy`.
+  **Backdrops: the quest screen and the title screen (2026-11-28).** Real play (1920x1200, `XCDE_UI_EDGE_LOG`): on a
+  quest screen the button bar dropped from the bottom edge to its 16:9 place 1.5 s after opening, every time; on the
+  title screen the version, the copyright, Event Theatre and Extra Story did the same 1.5 s after the menu appeared,
+  and the menu itself was pulled to the edge for one frame. Both were a big layer grouped with the edge pieces, which
+  made the group a "window": held on the edge for `UI_SCALE_EDGE_HOLD`, then dropped. The backdrop rule
+  (`ui_scale_backdrop_`, was `ui_scale_menu_backdrop_`) now covers them: in a menu, a piece spanning the whole width
+  and reaching out of the band (the quest screen's lower panel, 0..1290 x 338..720) as well as the whole height; on
+  HUD frames, one piece that is a window on its own (the title's logo, 184..1096 x -1..463). A backdrop joins no
+  group. The title screen now keeps one layout from the menu's second frame: the version at the top edge; the menu
+  with the lines under it and the copyright at the bottom edge (40 px of 720 lower than 16:9). Checked at 1280x800:
+  `title_idle` (the 658 / 703 switches gone), `battle_a` 2600..4000 (the same switches as before, minus the title's),
+  `menu_all` to 8460 (8 shots pixel-identical, Quest Log included). Unit tests: the quest panel, the title screen;
+  the edge-hold timing case now uses a window of two halves (a one-piece window is a backdrop).

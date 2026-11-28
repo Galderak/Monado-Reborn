@@ -231,8 +231,10 @@ typedef struct {
 // alone and the switch came apart), never by being stacked: the panels touch the bars over and under them (the stats
 // panel ends at 682, the button bar starts at 680; the title bar meets the first panel), and grouped by nearness
 // nothing moved. A new piece inside nothing decides alone, unless a piece beside it reaches out of the band. A piece
-// spanning the whole height (ui_scale_menu_backdrop_: the layer behind the main menu, its left half's dark panel) is
-// a backdrop: in no group, not moved - the button bar and the description line lie inside them.
+// spanning the whole height (the layer behind the main menu, its left half's dark panel), or the whole width and
+// reaching out of the band (a quest screen's lower panel, 0..1290 x 338..720), is a backdrop (ui_scale_backdrop_): in
+// no group, not moved - the button bar and the description line lie inside them. Grouped, the bar was that panel's,
+// held at the edge for UI_SCALE_EDGE_HOLD and then dropped to its 16:9 place (the user's log: a jump 1.5 s in).
 // (Measured at 1280x800 in the main menu's screens, the System menu and the Load list, menu_all / load_a.)
 #define UI_SCALE_MENU_TOP 0.13f     // (94 px of 720: the title bar reaches 82, its icon's glow 87; the stat tabs 105)
 #define UI_SCALE_MENU_BOTTOM 0.11f  // (641 px: the description line over the button bar starts at 648)
@@ -240,8 +242,14 @@ static inline bool ui_scale_menu_group_(const float b[4], float w, float h) {
     (void)w;
     return b[3] <= h * UI_SCALE_MENU_TOP || b[1] >= h * (1 - UI_SCALE_MENU_BOTTOM);
 }
-static inline bool ui_scale_menu_backdrop_(const float b[4], float h) {
-    return b[1] < h * UI_SCALE_EDGE && b[3] > h * (1 - UI_SCALE_EDGE);
+// The HUD's backdrop: one piece that is a window on its own (across the middle, half the height or more - the title
+// screen's logo, 184..1096 x -1..463) joins no group either. Linked by nearness it chained its menu (New Game ...,
+// Event Theatre, Extra Story) and the corners (the version, the copyright) into one "window": shown on the edges for
+// their first frames, then held there 1.5 s and dropped to their 16:9 place (16:10: everything jumped back at once).
+static inline bool ui_scale_backdrop_(const UiScaleFrame *f, const float b[4], float w, float h) {
+    if (!f->menu) return b[0] < w * 0.5f && b[2] > w * 0.5f && b[3] - b[1] >= h * 0.5f;
+    if (b[1] < h * UI_SCALE_EDGE && b[3] > h * (1 - UI_SCALE_EDGE)) return true;
+    return b[0] < w * UI_SCALE_EDGE && b[2] > w * (1 - UI_SCALE_EDGE) && !ui_scale_menu_group_(b, w, h);
 }
 static inline bool ui_scale_group_ok_(const UiScaleFrame *f, const float b[4], float w, float h) {
     return f->menu ? ui_scale_menu_group_(b, w, h) : ui_scale_hud_group_(b, w, h);
@@ -324,7 +332,7 @@ static inline void ui_scale_frame_begin_dt(UiScaleFrame *f, float w, float h, fl
     for (int i = 0; i < n; i++)
         for (int j = i + 1; j < n; j++) {
             if (wf[i] || wf[j] || it[i].fx || it[j].fx) continue;
-            if (f->menu && (ui_scale_menu_backdrop_(it[i].box, h) || ui_scale_menu_backdrop_(it[j].box, h))) continue;
+            if (ui_scale_backdrop_(f, it[i].box, w, h) || ui_scale_backdrop_(f, it[j].box, w, h)) continue;
             if (f->menu ? !ui_scale_inside_(it[i].box, it[j].box) && !ui_scale_side_(it[i].box, it[j].box, m_mid) :
                           !ui_scale_near_(it[i].box, it[j].box, band[i] && band[j] ? m : m_mid) && !ui_scale_stacked_(it[i].box, it[j].box, w, h)) continue;
             int a = ui_scale_find_(parent, i), b = ui_scale_find_(parent, j);
@@ -528,7 +536,7 @@ static inline bool ui_scale_frame_anchor(UiScaleFrame *f, const float box[4], fl
         int in = -1;
         for (int i = 0; i < f->nprev; i++) {
             if (f->prev[i].world || f->prev[i].fx) continue;  // (not inside an effect passing over it)
-            if (f->menu && ui_scale_menu_backdrop_(f->prev[i].box, h)) continue;  // (nor a menu's backdrop)
+            if (ui_scale_backdrop_(f, f->prev[i].box, w, h)) continue;  // (nor a backdrop)
             float ov = ui_scale_overlap_(box, f->prev[i].box);
             if (ov > bestin) { bestin = ov; in = i; }
         }
@@ -542,7 +550,7 @@ static inline bool ui_scale_frame_anchor(UiScaleFrame *f, const float box[4], fl
             int in_cur = -1;
             for (int i = 0; i < prev_cur; i++) {
                 if (f->cur[i].world || f->cur[i].fx) continue;
-                if (f->menu && ui_scale_menu_backdrop_(f->cur[i].box, h)) continue;
+                if (ui_scale_backdrop_(f, f->cur[i].box, w, h)) continue;
                 float ov = ui_scale_overlap_(box, f->cur[i].box);
                 if (ov > best_cur) { best_cur = ov; in_cur = i; }
             }

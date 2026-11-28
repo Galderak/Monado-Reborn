@@ -334,17 +334,25 @@ int main(void) {
     }
     frame(rb, 2, rgx, rgy);
     assert(sc[0] && sc[1] && rgy[0] == H && rgy[1] == H);
-    // the edge hold: a still window that does join the row leaves it on the bottom edge for a while (the window is an
-    // effect while young, then the row's anchor settles, then the edge hold), then the window wins (as drawn); the
-    // window itself is never scaled
+    // a still window over the row (one piece, a window on its own) is a backdrop: the row keeps the bottom edge for
+    // good (it used to be held there UI_SCALE_EDGE_HOLD and then dropped - the title screen's jump); the window itself
+    // is never scaled
     const float win[][4] = {{334.6f, 680.6f, 946.4f, 711.4f}, {300, 100, 980, 700}};
     float wx[2], wy[2];
     frame(edge_hud, 0, eax, eay); frame(edge_hud, 0, eax, eay);
     frame(win, 1, wx, wy); frame(win, 1, wx, wy);  // (the row, young)
     assert(sc[0] && wy[0] == H);
-    for (int k = 0; k < UI_SCALE_EDGE_HOLD; k++) { frame(win, 2, wx, wy); assert(sc[0] && wy[0] == H && !sc[1]); }
-    for (int k = 0; k < 2 * UI_SCALE_SETTLE + 4; k++) frame(win, 2, wx, wy);
-    assert(!sc[0] && !sc[1]);
+    for (int k = 0; k < 2 * UI_SCALE_EDGE_HOLD; k++) { frame(win, 2, wx, wy); assert(sc[0] && wy[0] == H && !sc[1]); }
+    // the edge hold: a still window of two halves (neither a window alone) that joins the row leaves it on the bottom
+    // edge for a while (the row's anchor settles, then the edge hold), then the window wins (as drawn)
+    const float win_halves[][4] = {{334.6f, 680.6f, 946.4f, 711.4f}, {300, 100, 639, 700}, {641, 100, 980, 700}};
+    float whx[3], why[3];
+    frame(edge_hud, 0, eax, eay); frame(edge_hud, 0, eax, eay);
+    frame(win_halves, 1, whx, why); frame(win_halves, 1, whx, why);
+    assert(sc[0] && why[0] == H);
+    for (int k = 0; k < UI_SCALE_EDGE_HOLD; k++) { frame(win_halves, 3, whx, why); assert(sc[0] && why[0] == H); }
+    for (int k = 0; k < 2 * UI_SCALE_SETTLE + 4; k++) frame(win_halves, 3, whx, why);
+    assert(!sc[0] && !sc[1] && !sc[2]);
 
     // 120 fps (the FPS option): the holds are times, not frames. Traced at 1280x800 / 120 fps (battle_a, frames
     // 10930-10943): after the ring the game holds a still glow over the middle for 12 frames (100 ms). Grouped with
@@ -369,10 +377,10 @@ int main(void) {
     assert(all_(0, 6, true) && ply[0] == H);
     // ...and a window that stays is still left as drawn, after the same time as at 30 fps (4x the frames)
     frame(edge_hud, 0, eax, eay); frame(edge_hud, 0, eax, eay);
-    frame_dt(win, 1, wx, wy, dt120); frame_dt(win, 1, wx, wy, dt120);
-    for (int k = 0; k < 4 * UI_SCALE_EDGE_HOLD; k++) { frame_dt(win, 2, wx, wy, dt120); assert(sc[0] && wy[0] == H && !sc[1]); }
-    for (int k = 0; k < 4 * (2 * UI_SCALE_SETTLE + 4); k++) frame_dt(win, 2, wx, wy, dt120);
-    assert(!sc[0] && !sc[1]);
+    frame_dt(win_halves, 1, whx, why, dt120); frame_dt(win_halves, 1, whx, why, dt120);
+    for (int k = 0; k < 4 * UI_SCALE_EDGE_HOLD; k++) { frame_dt(win_halves, 3, whx, why, dt120); assert(sc[0] && why[0] == H); }
+    for (int k = 0; k < 4 * (2 * UI_SCALE_SETTLE + 4); k++) frame_dt(win_halves, 3, whx, why, dt120);
+    assert(!sc[0] && !sc[1] && !sc[2]);
 
     // the battle's "Chance" banner over the arts palette (XCDE_UI_EDGE_LOG, real play at 1920x1200 / 30 fps): 40 px
     // over the slots, it was drawn at its 16:9 place on its first frame, while it slid in by a few pixels (a "marker"),
@@ -515,6 +523,51 @@ int main(void) {
     assert(sc[0] && my[0] == 0 && sc[8] && my[8] == H && !sc[5] && !sc[7] && !sc[13] && !sc[2] && !sc[14]);
     // ...and the HUD's grouping is untouched by it (the menu's frames are its own)
     assert(!f.menu);
+
+    // a quest screen (the user's log at 1920x1200, XCDE_UI_EDGE_LOG): a full-width panel over the lower half shown
+    // after the button bar is a backdrop - the bar keeps the bottom edge (it was the panel's, held 1.5 s, then dropped)
+    const float quest[][4] = {
+        {0, 0, 490, 82},                                                        // the title bar
+        {0, 680, 1280, 720}, {817, 688, 917, 716}, {911, 683, 947, 719}, {961, 688, 1087, 716},  // the button bar
+        {0, 338, 1290, 720},                                                    // the panel
+    };
+    float qsx[6], qsy[6];
+    fm = fresh;
+    for (int k = 0; k < 4; k++) frame_menu(quest, 5, qsx, qsy);
+    assert(all_(0, 5, true) && qsy[0] == 0 && qsy[1] == H && qsy[4] == H);
+    for (int k = 0; k < 3 * UI_SCALE_EDGE_HOLD; k++) {
+        frame_menu(quest, 6, qsx, qsy);
+        assert(all_(0, 5, true) && !sc[5] && qsy[0] == 0 && qsy[1] == H && qsy[2] == H && qsy[3] == H && qsy[4] == H);
+    }
+
+    // the title screen (title_idle, 1280x800, frames 650-654): the logo (a window on its own) shows first, then the
+    // version and the copyright in the corners and the lines over them, then the menu. The logo is a backdrop: with it
+    // in the group every piece was left as drawn after the edge hold (the corners and the lower lines jumped back 1.5 s
+    // in) and the menu was pulled to the edge for a frame. Now the version keeps the top edge, and the menu goes with
+    // the lines under it and the copyright to the bottom edge, for good.
+    const float title_scr[][4] = {
+        {183.6f, -0.8f, 1096.3f, 462.8f},                                       // 0 the logo
+        {994, 0, 1280, 108}, {1158, 13, 1201, 41}, {1204, 9, 1267, 43},        // 1-3 the version's plate, its text
+        {680, 640, 1280, 720}, {904, 683, 1267, 711}, {891, 688, 907, 706},    // 4-6 the copyright's plate, its text
+        {546, 584, 734, 622}, {492, 622, 788, 650}, {569, 651, 711, 689},      // 7-9 Event Theatre, the line, Extra Story
+        {354, 423, 926, 517}, {571, 408, 709, 446}, {566, 452, 714, 490},      // 10-15 the menu (its glow, the items)
+        {587, 496, 693, 534}, {541, 540, 739, 578}, {566, 450, 606, 490},
+    };
+    float tsx[16], tsy[16];
+    bool t_sc[16];
+    float t_y[16];
+    f = fresh;
+    frame(title_scr, 1, tsx, tsy);   // (the logo)
+    frame(title_scr, 10, tsx, tsy);  // (the corners and the lines)
+    assert(!sc[0] && sc[1] && tsy[1] == 0 && sc[4] && tsy[4] == H && sc[9] && tsy[9] == H);
+    frame(title_scr, 16, tsx, tsy);  // (the menu: grouped from its second frame, while it fades in)
+    frame(title_scr, 16, tsx, tsy);
+    for (int i = 0; i < 16; i++) { t_sc[i] = sc[i]; t_y[i] = tsy[i]; }
+    assert(!t_sc[0] && t_sc[1] && t_y[1] == 0 && t_sc[4] && t_y[4] == H && t_sc[9] && t_y[9] == H && t_sc[11] && t_y[11] == H);
+    for (int k = 0; k < 3 * UI_SCALE_EDGE_HOLD; k++) {
+        frame(title_scr, 16, tsx, tsy);
+        for (int i = 0; i < 16; i++) assert(sc[i] == t_sc[i] && (!sc[i] || tsy[i] == t_y[i]));
+    }
 
     puts("test_ui_scale: ok");
     return 0;

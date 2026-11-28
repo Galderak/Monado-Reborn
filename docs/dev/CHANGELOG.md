@@ -565,6 +565,8 @@ Review follow-ups on the two commits above (the Windows runtime is still not exe
   list checked; nothing to set (`XCDE_UI_EDGES=0` turns both off).
 - Fixed a rare crash at boot: the checks that swap in the improved bloom / GTAO / lighting shaders read past the end of
   a small shader's copy.
+- 16:10 (2026-11-28): a quest screen's button bar and the title screen's corners and lower lines no longer jump back
+  to their 16:9 place 1.5 s in. A big layer behind them (the quest panel, the title's logo) no longer groups with them.
 - Verified in hidden scripted runs at 1280x800 (and 1280x720 as control): field, battle (reticle on the enemy), main
   menu (unchanged, in the 16:9 box), an area switch (the load screen is black across the whole window). Unit tests:
   `test_ui_scale`, `test_settings_roundtrip`, `test_output_scale`, `tests/unit/test_patches.py`.
