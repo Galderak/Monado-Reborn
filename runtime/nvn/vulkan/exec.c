@@ -104,7 +104,9 @@ void vk_collect_dead(void);
 #define SUBS 8
 typedef struct {
     VkCommandBuffer main, upload;
+    VkCommandBuffer pre;  // [XCDE] T-STG-HOIST: writer draws hoisted ahead of the main buffer (submitted upload, pre, main)
     bool main_begun, upload_begun, ts, upload_ts;  // ts: GPU timestamps written (profiling)
+    bool pre_begun;
     uint64_t seq;
     uint64_t gpu_frame; // T260: native frame owning this timestamp pair
     VkDescriptorPool pools[16];
@@ -506,7 +508,7 @@ static Sub *sub(void) {
         for (int i = 0; i < s->npools; i++) vkResetDescriptorPool(g_vk.dev, s->pools[i], 0);
         s->cur_pool = 0;
         s->seq = submit_seq + 1;
-        s->main_begun = s->upload_begun = s->upload_ts = false;
+        s->main_begun = s->upload_begun = s->upload_ts = s->pre_begun = false;
     }
     return s;
 }
@@ -527,7 +529,9 @@ static void begin_cb(VkCommandBuffer *cb, bool *begun) {
 void vk_external_state_changed(void) { ss_forget(); dyn_defaults(vk_cmd()); }
 
 #define gp_mark vk_gp_mark
+static VkCommandBuffer rn_rec_cb;  // [XCDE] T-STG-HOIST: while a hoisted writer is recorded, its command buffer (the pre one)
 VkCommandBuffer vk_cmd(void) {
+    if (rn_rec_cb) return rn_rec_cb;
     Sub *s = sub();
     if (!s->main_begun) {
         begin_cb(&s->main, &s->main_begun);
@@ -679,15 +683,17 @@ void vk_gpuprof_report(void) {
 }
 
 static void rn_flush(void);  // [XCDE] T-STG-RENAME
+static void rn_pre_close(void);  // [XCDE] T-STG-HOIST
 // Submit the pending work (if any). wait/signal: binary semaphores for presentation (may be null).
 void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra) {
     (void)extra;
     flush_pending_clear();
     vk_end_pass();
     rn_flush();  // [XCDE] T-STG-RENAME: renamed writers' slices back to their buffers before the submission ends
+    rn_pre_close();  // [XCDE] T-STG-HOIST
     Sub *s = sub();
     if (!s->main_begun && !s->upload_begun && !wait && !signal) return;
-    VkCommandBufferSubmitInfo cbs[2];
+    VkCommandBufferSubmitInfo cbs[3];
     int n = 0;
     vc_flush();
     ring_flush(submit_seq + 1);
@@ -697,6 +703,8 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
         VK_CHECK(vkEndCommandBuffer(s->upload));
         cbs[n++] = (VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = s->upload};
     }
+    if (s->pre_begun)  // [XCDE] T-STG-HOIST (ended by rn_pre_close)
+        cbs[n++] = (VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = s->pre};
     vk_cmd();  // (an empty main buffer still carries the semaphores)
     if (s->ts) vkCmdWriteTimestamp2(s->main, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, prof_qp, (uint32_t)cur_sub * 4 + 1);
     // T252: make shader/transfer writes visible to the host after the timeline wait.
@@ -7045,8 +7053,16 @@ static uint64_t rn_alloc(uint64_t len, uint64_t span) {  // len bytes written, s
     len = (len + 255) & ~255ull;
     const uint64_t chunk = RN_RING_SIZE / RN_CHUNKS;
     if (len > chunk || span > RN_RING_SIZE / 2) return 0;
-    if (rn_head + (span > len ? span : len) > RN_RING_SIZE) rn_head = 0;
     uint64_t seq = vk_pending_seq();
+    static uint64_t sub_seq, sub_start;  // (this submission's first slice: a wrap must not reach it again)
+    static bool sub_wrapped;
+    if (sub_seq != seq) { sub_seq = seq; sub_start = rn_head; sub_wrapped = false; }
+    if (rn_head + (span > len ? span : len) > RN_RING_SIZE) {
+        if (sub_wrapped) return 0;
+        rn_head = 0;
+        sub_wrapped = true;
+    }
+    if (sub_wrapped && rn_head + len > sub_start) return 0;  // (more than the ring in one submission: not renamed)
     for (uint64_t c = rn_head / chunk; c <= (rn_head + len - 1) / chunk; c++)
         if (rn_chunk_seq[c] != seq) {  // a chunk last used by an earlier submission: that one must be done
             if (rn_chunk_seq[c] > vk_completed_seq()) { wait_why = "rename ring"; vk_wait_seq(rn_chunk_seq[c]); }
@@ -7057,6 +7073,9 @@ static uint64_t rn_alloc(uint64_t len, uint64_t span) {  // len bytes written, s
     return a;
 }
 
+static bool rn_can_hoist(void);  // [XCDE] T-STG-HOIST (below)
+static void rn_pre_enter(void);
+static bool rn_cur_hoist;
 // draw_, once the program is known: write back what this draw could see otherwise, redirect its loads, and give a
 // proven writer its slice. rn_draw_end (draw) undoes the binding changes and records the writer's slice.
 static void rn_draw_begin(Prog *pr, CmdRec *r, bool indexed, bool xfb) {
@@ -7077,6 +7096,8 @@ static void rn_draw_begin(Prog *pr, CmdRec *r, bool indexed, bool xfb) {
             b.size > RN_RING_SIZE / 4)
             writer = false;  // (outside the heap, too large, or into the ring itself)
     }
+    uint64_t slice = writer ? rn_alloc(whi - wlo, b.size - (wlo - b.addr)) : 0;
+    if (!slice) writer = false;  // (no slice: an ordinary storing draw, checked against the pending ones below)
     if (rn_npend) {
         bool need = false;
         for (int s = 0; s < st.nstream && s < 16 && !need; s++)
@@ -7122,18 +7143,159 @@ static void rn_draw_begin(Prog *pr, CmdRec *r, bool indexed, bool xfb) {
         }
     }
     if (writer) {
-        uint64_t slice = rn_alloc(whi - wlo, b.size - (wlo - b.addr));
-        if (!slice) return;
         rn_cur.writer = true;
         rn_cur.w = (RnPend){b.addr, b.size, wlo, whi, slice};
         Range *sb = &st.sbuf[0][vi->vstore_slot];
         rn_cur.stage[rn_cur.n] = 0; rn_cur.slot[rn_cur.n] = vi->vstore_slot; rn_cur.orig[rn_cur.n++] = *sb;
         sb->addr = slice - (wlo - b.addr);  // (the shader adds VertexIndex * k + o to it: wlo lands on the slice)
         sb->size = whi - b.addr;
+        if (rn_can_hoist()) { rn_cur_hoist = true; rn_pre_enter(); }  // [XCDE] T-STG-HOIST (rn_draw_end leaves)
     }
 }
 
+// ================================================================== T-STG-HOIST
+// [XCDE] With renaming, a renamed writer writes memory nothing earlier reads; the one order left is writer before
+// its readers. A renamed writer whose vertex streams sit on pages the GPU has never written (its constant buffers
+// are copied when recorded; it samples no textures and loads no global memory - the translator's proof) needs
+// nothing produced in this submission, so it is recorded into the submission's "pre" command buffer, which runs
+// after the upload buffer and before the main one (vk_submit_extra), in a pass of its own without attachments. The
+// scene pass in the main buffer does not end for it, and the game's barrier after it (0x21: order primitives,
+// invalidate shader caches) ends no pass when nothing in the main buffer wrote memory since the last barrier (the
+// writes it orders already ran ahead). The draw goes through draw_ as any other: the pass state (render pass,
+// targets, viewport scale, T162 barrier tracking, pending clears, the open occlusion query) is swapped between the
+// main buffer's and the pre buffer's around it, and vk_cmd() returns the pre buffer meanwhile.
+// XCDE_STG_HOIST=1 (with XCDE_STG_RENAME=1): on.
+typedef struct {
+    bool in_pass, rt_dirty, pass_dirty, pass_hazard, pass_untracked, split_pending, oq_counting;
+    RtState rt;
+    VkFormat pass_color[8], pass_depth, pass_stencil, pass_tb_fmt[8];
+    uint32_t pass_ncolor, pass_samples, pass_w, pass_h, pass_nfeedback, pass_epoch, att_epoch;
+    float pass_sx, pass_sy, vp_sx, vp_sy, vp_ox, vp_oy;
+    uint8_t vp_wide, pass_dont_care_mask;
+    TexBackend *pass_tb[8], *pass_feedback[8], *pass_dbg_rt;
+    VkPipelineStageFlags2 mem_rd, mem_wr, pre_wr;
+    PendingClear pending_clear;
+    int oq_open;
+    bool gpuprof;
+    uint64_t pass_seq_no;  // (the pre buffer's passes count from 1 << 62: T-STG-WRITERS' "same pass" never matches across)
+} RnCtx;
+static RnCtx rn_main_ctx, rn_pre_ctx;
+static bool rn_hoisted;  // a writer went to the pre buffer since the last barrier
+
+static void rn_ctx_save(RnCtx *c) {
+    c->in_pass = in_pass; c->rt_dirty = st.rt_dirty; c->pass_dirty = pass_dirty; c->pass_hazard = pass_hazard;
+    c->pass_untracked = pass_untracked; c->split_pending = split_pending; c->oq_counting = oq_counting;
+    c->rt = st.rt;
+    memcpy(c->pass_color, pass_color, sizeof pass_color); c->pass_depth = pass_depth; c->pass_stencil = pass_stencil;
+    memcpy(c->pass_tb_fmt, pass_tb_fmt, sizeof pass_tb_fmt);
+    c->pass_ncolor = pass_ncolor; c->pass_samples = pass_samples; c->pass_w = pass_w; c->pass_h = pass_h;
+    c->pass_nfeedback = pass_nfeedback; c->pass_epoch = pass_epoch; c->att_epoch = att_epoch;
+    c->pass_sx = pass_sx; c->pass_sy = pass_sy; c->vp_sx = vp_sx; c->vp_sy = vp_sy; c->vp_ox = vp_ox; c->vp_oy = vp_oy;
+    c->vp_wide = vp_wide; c->pass_dont_care_mask = pass_dont_care_mask;
+    memcpy(c->pass_tb, pass_tb, sizeof pass_tb); memcpy(c->pass_feedback, pass_feedback, sizeof pass_feedback);
+    c->pass_dbg_rt = pass_dbg_rt;
+    c->mem_rd = mem_rd; c->mem_wr = mem_wr; c->pre_wr = pre_wr;
+    c->pending_clear = pending_clear;
+    c->oq_open = oq_open;
+    c->gpuprof = g_gpuprof_frame;
+    c->pass_seq_no = pass_seq_no;
+}
+static void rn_ctx_load(const RnCtx *c) {
+    in_pass = c->in_pass; st.rt_dirty = c->rt_dirty; pass_dirty = c->pass_dirty; pass_hazard = c->pass_hazard;
+    pass_untracked = c->pass_untracked; split_pending = c->split_pending; oq_counting = c->oq_counting;
+    st.rt = c->rt;
+    memcpy(pass_color, c->pass_color, sizeof pass_color); pass_depth = c->pass_depth; pass_stencil = c->pass_stencil;
+    memcpy(pass_tb_fmt, c->pass_tb_fmt, sizeof pass_tb_fmt);
+    pass_ncolor = c->pass_ncolor; pass_samples = c->pass_samples; pass_w = c->pass_w; pass_h = c->pass_h;
+    pass_nfeedback = c->pass_nfeedback; pass_epoch = c->pass_epoch; att_epoch = c->att_epoch;
+    pass_sx = c->pass_sx; pass_sy = c->pass_sy; vp_sx = c->vp_sx; vp_sy = c->vp_sy; vp_ox = c->vp_ox; vp_oy = c->vp_oy;
+    vp_wide = c->vp_wide; pass_dont_care_mask = c->pass_dont_care_mask;
+    memcpy(pass_tb, c->pass_tb, sizeof pass_tb); memcpy(pass_feedback, c->pass_feedback, sizeof pass_feedback);
+    pass_dbg_rt = c->pass_dbg_rt;
+    mem_rd = c->mem_rd; mem_wr = c->mem_wr; pre_wr = c->pre_wr;
+    pending_clear = c->pending_clear;
+    oq_open = c->oq_open;
+    g_gpuprof_frame = c->gpuprof;
+    pass_seq_no = c->pass_seq_no;
+}
+
+static int rn_hoist_mode(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("XCDE_STG_HOIST"); on = e ? atoi(e) : 0; }
+    return on && rn_mode() > 0;
+}
+
+// into the pre buffer (begun on first use, with the state of a fresh command buffer)
+static void rn_pre_enter(void) {
+    Sub *s = sub();
+    rn_ctx_save(&rn_main_ctx);
+    if (!s->pre_begun) {
+        begin_cb(&s->pre, &s->pre_begun);
+        dyn_defaults(s->pre);
+        memset(&rn_pre_ctx, 0, sizeof rn_pre_ctx);
+        rn_pre_ctx.pass_dirty = true;      // (the first pass in it starts with a full barrier)
+        rn_pre_ctx.pass_untracked = true;
+        rn_pre_ctx.pass_samples = 1;
+        rn_pre_ctx.pass_sx = rn_pre_ctx.pass_sy = rn_pre_ctx.vp_sx = rn_pre_ctx.vp_sy = 1;
+        rn_pre_ctx.oq_open = -1;
+        static uint64_t pre_seq = 1ull << 62;
+        if (rn_pre_ctx.pass_seq_no < pre_seq) rn_pre_ctx.pass_seq_no = pre_seq;
+    }
+    rn_pre_ctx.pass_epoch = pass_epoch;  // (global clocks: kept running)
+    rn_pre_ctx.att_epoch = att_epoch;
+    rn_pre_ctx.rt_dirty = !rn_pre_ctx.in_pass;
+    memset(&rn_pre_ctx.rt, 0, sizeof rn_pre_ctx.rt);  // (no attachments)
+    rn_ctx_load(&rn_pre_ctx);
+    rn_rec_cb = s->pre;
+    ss_forget();
+}
+static void rn_pre_leave(void) {
+    rn_ctx_save(&rn_pre_ctx);
+    uint32_t pe = pass_epoch, ae = att_epoch;
+    rn_ctx_load(&rn_main_ctx);
+    if (pe > pass_epoch) pass_epoch = pe;  // (global clocks: never back)
+    if (ae > att_epoch) att_epoch = ae;
+    rn_rec_cb = VK_NULL_HANDLE;
+    ss_forget();
+}
+
+// (vk_submit_extra) the pre buffer's open pass ended, a full barrier before the main buffer, the buffer ended
+static void rn_pre_close(void) {
+    Sub *s = sub();
+    if (!s->pre_begun || rn_rec_cb) return;
+    rn_pre_enter();
+    vk_end_pass();
+    vk_full_barrier(s->pre);
+    rn_pre_leave();
+    VK_CHECK(vkEndCommandBuffer(s->pre));
+    uint64_t seq = rn_pre_ctx.pass_seq_no;
+    memset(&rn_pre_ctx, 0, sizeof rn_pre_ctx);
+    rn_pre_ctx.pass_seq_no = seq;
+}
+
+static bool rn_cur_hoist;
+static uint64_t rn_n_hoisted;
+
+// (rn_draw_begin, for a renamed writer) may it run ahead of everything in this submission?
+static bool rn_can_hoist(void) {
+    if (!rn_hoist_mode() || !pt_init()) return false;
+    if (g_debug_frame) return false;  // (debug dumps submit in the middle of a draw)
+    for (int s = 0; s < st.nstream && s < 16; s++) {
+        uint64_t a = st.vbuf[s].addr, n = st.vbuf[s].size;
+        if (!a || !n) continue;
+        if (a < HEAP_BASE || a + n > HEAP_BASE + HEAP_MAX) return false;
+        for (uint64_t p = (a - HEAP_BASE) / VC_PAGE; p <= (a + n - 1 - HEAP_BASE) / VC_PAGE; p++)
+            if (vc_page_gpu[p]) return false;  // (an input the GPU may have produced earlier in this submission)
+    }
+    return true;
+}
+
 static void rn_draw_end(void) {
+    if (rn_cur_hoist) {
+        rn_pre_leave();
+        rn_cur_hoist = false;
+        if (rn_drawn) { rn_hoisted = true; rn_n_hoisted++; }
+    }
     for (int i = rn_cur.n - 1; i >= 0; i--) st.sbuf[rn_cur.stage[i]][rn_cur.slot[i]] = rn_cur.orig[i];
     rn_cur.n = 0;
     if (!rn_cur.writer || !rn_drawn) { rn_cur.writer = false; return; }
@@ -7149,9 +7311,9 @@ static void rn_draw_end(void) {
     rn_pend[rn_npend++] = *w;
     rn_n_writers++;
     if ((rn_n_writers & (rn_n_writers - 1)) == 0)
-        LOG("[rename] %llu writers renamed (%llu load bindings redirected, %llu write-backs, %llu copies)\n",
-            (unsigned long long)rn_n_writers, (unsigned long long)rn_n_redirects, (unsigned long long)rn_n_flushes,
-            (unsigned long long)rn_n_copies);
+        LOG("[rename] %llu writers renamed, %llu hoisted (%llu load bindings redirected, %llu write-backs, %llu copies)\n",
+            (unsigned long long)rn_n_writers, (unsigned long long)rn_n_hoisted, (unsigned long long)rn_n_redirects,
+            (unsigned long long)rn_n_flushes, (unsigned long long)rn_n_copies);
 }
 
 static void draw(CmdRec *r, bool indexed) {
@@ -9413,7 +9575,11 @@ static void exec_list(uint64_t handle, int depth) {
                 }
                 static int bar_filter = -1;
                 if (bar_filter < 0) { const char *e = getenv("XCDE_BARRIER_FILTER"); bar_filter = !e || atoi(e) != 0; }
-                if (!bar_filter || (bits & ~0x7u) != 0 || mem_wr != 0) {
+                // [XCDE] T-STG-HOIST: ordering / shader-cache invalidation after writers that all ran ahead in the pre
+                // buffer, with nothing in this buffer written since the last barrier: no pass break
+                bool hoisted_only = bar_filter && rn_hoisted && mem_wr == 0 && (bits & ~0x27u) == 0;
+                rn_hoisted = false;
+                if (!hoisted_only && (!bar_filter || (bits & ~0x7u) != 0 || mem_wr != 0)) {
                     flush_pending_clear();
                     if (in_pass) { vk_end_pass(); st.rt_dirty = true; pass_untracked = !(mem_track_mode() & 2); }  // (T162: tracked)
                 }

@@ -1,12 +1,49 @@
 # Handoff: camera-turn performance with Ultra grass (2026-11-28)
 
-Branch `perf/grass-camera-spin` (off `custom`), **no commits yet**. Goal (user): hold the FPS cap (60 or 120) while
-turning the camera with the grass draw distance at Ultra; a proper code fix, no quick hacks; headless test runs of
-about 1 minute each, no long runs.
+Branch `perf/grass-camera-spin` (off `custom`). Goal (user): hold the FPS cap (60 or 120) while turning the camera
+with the grass draw distance at Ultra; a proper code fix, no quick hacks; headless test runs of about 1 minute each,
+no long runs.
 
-**Status (second session, 2026-11-28):** the hoist measurement is done (section "Hoist measurement" below). A plain
-hoist is ruled out; hoisting *with renaming* fits the three costly segments. Next: step 2 of that section, starting
-with where the renaming scratch can live.
+**Status (second session, 2026-11-28): implemented, behind switches.** `XCDE_STG_RENAME=1 XCDE_STG_HOIST=1`: the
+skinning palette writers are renamed into a scratch ring and run ahead of the scene pass (section "Result" below).
+Gaur Plain 4K Ultra, camera turning: mean 113 -> 140-142 fps uncapped, 119 fps at the 120 cap. Deterministic captures
+pixel-identical to the switches off: `load_spin_slot2` frames 1800-2400 (grass, Shulk and Reyn) and `battle_b`
+3000-3800 (with this save it walks a canyon path: skinned characters, no combat). Not covered yet: a real battle and
+cutscenes - `new_game_h` does not work with the bench (with the portable's saves it ends in the Load menu, with an
+empty profile at an "XC2 Player Bonus" prompt the route does not expect). Next: the user plays with both switches in
+the portable's `xcde_env.ini` (battles, cutscenes), then on by default; the remaining frames over 8.3 ms (see "Left over").
+
+## Result (T-STG-RENAME / T-STG-HOIST)
+
+Three parts, each its own commit:
+1. **Translator proof** (`translate.c` `vstore_analyze`, `ShaderInfo.vstore_*`, `tests/native/test_translate_vstore.c`):
+   a vertex program whose straight-line code (to its first unconditional EXIT; the self-branch padding after it is
+   ignored) stores only through the IADD.CC / IADD.X pair over a storage buffer's driver-cbuf entry plus
+   `k * VertexIndex + c` gets slot, stride and byte range. Proves the eight palette writers (stride 48, slots 0 and
+   2) and nothing else in Gaur Plain. `XCDE_VSTORE_DEBUG=1` logs results and why a program fails.
+2. **Renaming** (`exec.c` "T-STG-RENAME", `XCDE_STG_RENAME=1`): 32 MB ring committed after the heap and imported with
+   it (`rn_ring_want` in `gmem_info`; off when there is no room, the import does not cover it, or the heap grows into
+   it). A proven writer stores into its own slice; later draws that only load that buffer (exact binding) read the
+   newest slice; anything else that could see the real range first gets the pending slices copied back in order
+   (`rn_flush`, mirrors refreshed), and every submit does. ~3 write-backs a frame.
+3. **Hoist** (`exec.c` "T-STG-HOIST", `XCDE_STG_HOIST=1`): a renamed writer whose vertex streams sit on pages the
+   GPU never wrote goes into a per-submission "pre" command buffer (submitted upload, pre, main), recorded through
+   `draw_` with the pass state swapped (`RnCtx`); the game's 0x21 barrier after it ends no pass when nothing in the
+   main buffer wrote memory since the last barrier. In Gaur Plain every renamed writer is hoisted.
+
+Measured (same exe, same session, 4K windowed, frames 1700-3500 of `load_spin_slot2`):
+
+| Run | mean | p50 | p90 | p99 | frames > 8.6 ms |
+|---|---|---|---|---|---|
+| switches off | 8.82 ms (113 fps) | 8.66 | 9.91 | 11.65 | 51.8 % |
+| rename + hoist, uncapped | 7.06 ms (142 fps) | 6.80 | 8.16 | 10.55 | 5.2 % |
+| rename + hoist, cap 120 | 8.42 ms (119 fps) | 8.33 | 8.80 | 10.84 | 14.9 % |
+
+Left over: the grass transform-feedback writers (`72c293a800`, `72c292a400`) still break passes (T136; their
+readers use the device-local T175 mirror, so host-memory renaming does not fit them); the GPU time of the pre buffer
+is not in the T260 frame timestamps (dynamic resolution sees a little less GPU time); the first hoisted writers
+compile attachment-free pipeline variants (one run of the title route desynced on those build waits, the rerun was
+fine).
 
 ## Uncommitted state
 
