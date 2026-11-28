@@ -1,0 +1,18 @@
+# xcde input v1
+# (60 fps: quest_field with doubled frames) load the save (as menu_all), then the quest list from the field: ZR, then d-pad down; B closes it
+2 0 0 0 0 0
+1200 1 0 0 0 0
+1212 0 0 0 0 0
+2000 1 0 0 0 0
+2012 0 0 0 0 0
+2800 1 0 0 0 0
+2812 0 0 0 0 0
+3600 1 0 0 0 0
+3612 0 0 0 0 0
+5200 200 0 0 0 0
+5212 0 0 0 0 0
+5320 8000 0 0 0 0
+5332 0 0 0 0 0
+5800 2 0 0 0 0
+5812 0 0 0 0 0
+6200 0 0 0 0 0

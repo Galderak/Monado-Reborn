@@ -6989,6 +6989,10 @@ static bool ui_draw_quad_box(CmdRec *r, bool indexed, float box[4]) {
 // The current UI draw's anchor (guest pixels) from its element box: the clip-space transform at the start of vertex
 // cbuf 3 applied to the vertex positions (attribute 0, two floats) of a small single-instance draw, or to its
 // origin alone (instanced text: the string's start). false: not a 2D UI element, or it covers the frame.
+// XCDE_UI_EDGE_LOG: for a while after each menu check turns on or off, the draws near the top and bottom edges are
+// traced as by XCDE_UI_SCALE_TRACE, with the rules they were drawn by (hud / menu): a menu's first frames drawn by the
+// HUD's rules (before its backdrop) switch no piece in either frame state, so the switch lines cannot show them
+static uint64_t ui_edge_trace_until;
 static bool ui_scale_element(CmdRec *r, bool indexed, int ntex, float *ax, float *ay, bool menu) {
     if (!st.ubuf[0][0].addr || st.ubuf[0][0].size < 32 || !st.rt.color[0]) return false;
     const float *m = (const float *)(uintptr_t)st.ubuf[0][0].addr;
@@ -7107,13 +7111,15 @@ static bool ui_scale_element(CmdRec *r, bool indexed, int ntex, float *ax, float
     static long tr_at = -1, tr_n = 120;
     if (tr_at < 0) { const char *e = getenv("XCDE_UI_SCALE_TRACE"); tr_at = e ? atol(e) : 0; if (e && strchr(e, ',')) tr_n = atol(strchr(e, ',') + 1); }
     uint64_t now = renderer_present_count();
-    if ((g_debug_frame && getenv("XCDE_UI_SCALE_LOG")) || (tr_at && now >= (uint64_t)tr_at && now < (uint64_t)(tr_at + tr_n))) {
+    bool edge_tr = now < ui_edge_trace_until && (box[1] < fh * 0.15f || box[3] > fh * 0.85f);
+    if ((g_debug_frame && getenv("XCDE_UI_SCALE_LOG")) || (tr_at && now >= (uint64_t)tr_at && now < (uint64_t)(tr_at + tr_n)) ||
+        edge_tr) {
         unsigned pres = 0;  // (the units that sample the window texture)
         for (int i = 0; i < ntex && i < 32; i++) pres |= (unsigned)tex_presented[1][i] << i;
-        LOG("[ui-scale] f %llu vs %llx fs %016llx inst %u count %u box %.1f %.1f %.1f %.1f -> %s %.0f %.0f window tex %x\n",
+        LOG("[ui-scale] f %llu vs %llx fs %016llx inst %u count %u box %.1f %.1f %.1f %.1f -> %s %.0f %.0f window tex %x %s\n",
             (unsigned long long)now, (unsigned long long)st.program->stages[0].code_addr,
             (unsigned long long)st.program->stages[1].code_hash, inst, count, box[0], box[1], box[2], box[3],
-            ok ? "anchor" : "full", ok ? *ax : 0, ok ? *ay : 0, pres);
+            ok ? "anchor" : "full", ok ? *ax : 0, ok ? *ay : 0, pres, menu ? "menu" : "hud");
     }
     return ok;
 }
@@ -7702,6 +7708,7 @@ static void draw_(CmdRec *r, bool indexed) {
                     (unsigned long long)renderer_present_count(), ui_menu, menu_open,
                     (unsigned long long)st.program->stages[1].code_hash, composite ? "composite" : "ui");
                 last_ui_menu = ui_menu; last_menu_open = menu_open;
+                ui_edge_trace_until = renderer_present_count() + 4 * menu_win + 120;  // (~4 s at 30 fps, ~2 s at 60)
             }
         }
         {   // [XCDE] #97 diagnostic (XCDE_WIDE_FS_TRACE=1): per frame, the window draws' fragment shaders (C composite,

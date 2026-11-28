@@ -2019,3 +2019,11 @@ Detalle: `docs/PERFORMANCE_UI.md`. Evidencia: `docs/evidence/2026-11-04-performa
   last frame now takes that piece's anchor and starts no bubble; otherwise as before (a party card's outline has a
   point on the title bar: grouped with it, it went up with the bar). `menu_all` to 8460: the same switches, every shot
   the same except the Quest Log's, now one row at the top edge. Unit test: the row as traced.
+  **The quest list from the field (2026-11-28, open).** Play (60 fps): the quest list opened from the field (ZR, then
+  d-pad down) showed its "Y Categories" row at its 16:9 place for about a second, then at the top edge; closing, back
+  to 16:9 - with no switch line in the edge log. Not reproduced: `tests/routes/quest_field.txt` (30 fps) and
+  `quest_field60.txt` (60 fps, `XCDE_INI` with `fps = 60`, frames doubled) put the row at the top edge from its first
+  frame (60 fps; the menu check turned on 6 frames before it) - at 30 fps it stayed at 16:9 throughout. Likely: in play
+  the row is drawn before the menu check turns on, by the HUD's rules, and the hand-over between the two frame states
+  switches no piece in either. `XCDE_UI_EDGE_LOG` now also traces the draws near the top and bottom edges for
+  `4 * menu_win + 120` frames after each menu check change (`[ui-scale]` lines ending in `hud` / `menu`).
