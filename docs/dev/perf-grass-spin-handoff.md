@@ -13,6 +13,13 @@ cutscenes - `new_game_h` does not work with the bench (with the portable's saves
 empty profile at an "XC2 Player Bonus" prompt the route does not expect). Next: the user plays with both switches in
 the portable's `xcde_env.ini` (battles, cutscenes), then on by default; the remaining frames over 8.3 ms (see "Left over").
 
+**Deployed for play testing (2026-11-28 15:44):** the build of `13b1a1a` is `D:\Recomps\monado-fix-portable\build\xcde.exe`
+(game id `e32f0707aebab9b5` matches the folder's `lasgame.dll.id`), and the folder's `xcde_env.ini` ends with
+`XCDE_STG_RENAME=1` / `XCDE_STG_HOIST=1` (the launcher's Diagnostics tab may rewrite that file). The previous exe and
+ini are in `D:\Recomps\monado-fix-portable\backup-before-stg-hoist\`. The user is testing with `Play Monado.bat`:
+ask what they saw (fps when turning in grass; characters stretched / exploding / flickering in fights and cutscenes;
+black grass flashes) before turning the switches on by default.
+
 ## Result (T-STG-RENAME / T-STG-HOIST)
 
 Three parts, each its own commit:
