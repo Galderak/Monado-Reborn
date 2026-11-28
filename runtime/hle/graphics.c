@@ -4,6 +4,8 @@
 #include <stdatomic.h>
 #include <pthread.h>
 #include "../prop_lod.h"
+#include "../settings.h"
+#include "foliage_distance.h"
 static _Atomic uint64_t request;
 void xcde_graphics_publish(const GraphicsOptions *o) { atomic_store_explicit(&request,gfx_pack(o),memory_order_release); }
 // Per-view configurations can be reused without another memcpy. Restore only
@@ -148,7 +150,14 @@ void xcde_graphics_debug_frame(uint64_t frame) {
         for (char *kv = colon + 1; kv && *kv; ) {
             char *next = strchr(kv, ';'); if (next) *next++ = 0;
             char *eq = strchr(kv, '=');
-            if (eq) { *eq = 0; gfx_load_key(&o, kv, eq + 1); }
+            if (eq) {
+                *eq = 0;
+                if (!strcmp(kv, "grass_lod")) {  // (the F1 grass distance: its own live path, xcde_foliage_set_preset)
+                    int preset = grass_lod_parse(eq + 1);
+                    g_settings.grass_lod = preset;
+                    xcde_foliage_set_preset(preset);
+                } else gfx_load_key(&o, kv, eq + 1);
+            }
             kv = next;
         }
         xcde_graphics_publish(&o);
