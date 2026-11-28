@@ -6011,6 +6011,20 @@ static void xsh_stored(int stage) {
     }
 }
 
+// [XCDE] T-STG-HOIST measurement: XCDE_HOIST_LOG=<from>-<to> (presented frames) logs every draw, barrier, inline
+// uniform update, buffer copy / clear and dispatch of those frames with the memory ranges they touch, so an offline
+// check (tools/diag/hoist_check.py) can tell whether the writer draws of a pass could run before the pass.
+static bool hoist_log_on(void) {
+    static long lo = -2, hi;
+    if (lo == -2) {
+        const char *e = getenv("XCDE_HOIST_LOG");
+        lo = -1;
+        if (e) { char *d; lo = strtol(e, &d, 10); hi = *d == '-' ? strtol(d + 1, NULL, 10) : lo; }
+    }
+    long f = (long)renderer_present_count();
+    return lo >= 0 && f >= lo && f <= hi;
+}
+
 // [XCDE] T-STG-WRITERS: would xsh_stored(stage) act for the current storage-buffer bindings? Only when one of them
 // overlaps a mirror or holds an address noted as an in-place read of GPU-written data (otherwise it skips them all).
 static bool xsh_stage_relevant(int stage) {
@@ -8274,6 +8288,44 @@ static void draw_(CmdRec *r, bool indexed) {
     }
 
     if (prof) prof_vtx += SDL_GetTicksNS() - prof_t2_;
+    if (hoist_log_on()) {  // [XCDE] T-STG-HOIST measurement (hoist_log_on)
+        uint32_t ilo = first, ihi = first + count;  // vertex index range [ilo, ihi) before base_vertex
+        if (indexed && r->x[3] && count) {
+            uint32_t itype = (uint32_t)r->x[1], rs = st.prim_restart ? st.restart_index : 0xFFFFFFFFu;
+            ilo = 0xFFFFFFFFu; ihi = 0;
+            for (uint32_t i = 0; i < count; i++) {
+                uint32_t v = itype == 0 ? ((const uint8_t *)(uintptr_t)r->x[3])[i]
+                           : itype == 1 ? ((const uint16_t *)(uintptr_t)r->x[3])[i] : ((const uint32_t *)(uintptr_t)r->x[3])[i];
+                if ((itype == 0 && v == 0xFF && st.prim_restart) || (itype == 1 && v == (uint16_t)rs) || (itype == 2 && v == rs)) continue;
+                if (v < ilo) ilo = v;
+                if (v + 1 > ihi) ihi = v + 1;
+            }
+            if (ilo > ihi) ilo = ihi = 0;
+        }
+        bool gm = pr->vi->uses_gmem_load || pr->fi->uses_gmem_load || (pr->gi && pr->gi->uses_gmem_load);  // (reads it)
+        char line[1600];
+        int o = snprintf(line, sizeof line,
+                         "[hoist] f %llu seq %llu in %d vs %llx fs %llx wst %llx w %d rd %d gm %d st %d%d%d tex %d rt %p/%p/%d ix %d first %u count %u bv %d inst %u binst %u idx %u-%u",
+                         (unsigned long long)renderer_present_count(), (unsigned long long)pass_seq_no, (int)in_pass,
+                         (unsigned long long)st.program->stages[0].code_addr, (unsigned long long)st.program->stages[1].code_addr,
+                         (unsigned long long)wst, (int)stg_writer, (int)st.raster_discard, (int)gm,
+                         (int)pr->vi->uses_gmem_store, (int)pr->fi->uses_gmem_store, (int)(pr->gi && pr->gi->uses_gmem_store),
+                         pr->vi->ntex + pr->fi->ntex, (void *)st.rt.color[0], (void *)st.rt.depth, st.rt.ncolor, (int)indexed,
+                         first, count, base_vertex, inst, base_inst, ilo, ihi);
+        for (int sg = 0; sg < 2 && o < (int)sizeof line - 64; sg++) {
+            if (!(sg ? pr->fi : pr->vi)->uses_gmem) continue;
+            for (int i = 0; i < 16 && o < (int)sizeof line - 64; i++)
+                if (st.sbuf[sg][i].addr && st.sbuf[sg][i].size)
+                    o += snprintf(line + o, sizeof line - o, " sb%d.%d %llx+%llu", sg, i, (unsigned long long)st.sbuf[sg][i].addr,
+                                  (unsigned long long)st.sbuf[sg][i].size);
+        }
+        for (int s = 0; s < 16 && o < (int)sizeof line - 64; s++)
+            if ((kp->used_streams & (1u << s)) && s != ZERO_BINDING && st.vbuf[s].addr)
+                o += snprintf(line + o, sizeof line - o, " vb%d %llx+%llu/%u/%u", s, (unsigned long long)st.vbuf[s].addr,
+                              (unsigned long long)st.vbuf[s].size, kp->stride[s], kp->divisor[s]);
+        if (xfb) o += snprintf(line + o, sizeof line - o, " xfb %llx+%llu", (unsigned long long)st.xfb_buf[0].addr, (unsigned long long)st.xfb_buf[0].size);
+        LOG("%s\n", line);
+    }
     // ---- draw
     // Instanced draws with item spots among their instances (bushsanity: bushes are drawn in batches, each instance's
     int ck_q = -1;  // [XCDE] T143: EQUAL-depth draw check (XCDE_CHECK_EQ)
@@ -9115,6 +9167,8 @@ static void exec_list(uint64_t handle, int depth) {
             // overlapped on the GPU: exploded hair and cloth, run-to-run differences (T124). The next draw starts a
             // new pass, which begins with a full barrier. (bits 0: the list-start marker of BeginRecording)
             if (g_debug_frame) LOG("[barrier] (pass %d) bits %#x in_pass %d\n", debug_pass_no, (unsigned)r->x[0], (int)in_pass);
+            if (hoist_log_on()) LOG("[hoist] f %llu BARRIER %#x in %d memwr %llx\n", (unsigned long long)renderer_present_count(),
+                                    (unsigned)r->x[0], (int)in_pass, (unsigned long long)mem_wr);
             if ((uint32_t)r->x[0]) {
                 uint32_t bits = (uint32_t)r->x[0];
                 if (prof) {
@@ -9251,7 +9305,9 @@ static void exec_list(uint64_t handle, int depth) {
                 clear(-1, 0, NULL, 0, r->x[0] != 0, r->f[0], has_stencil && r->x[2] != 0, (uint32_t)r->x[1], (uint32_t)r->x[2]);
             }
             break;
-        case CMD_DISPATCH: flush_pending_clear(); dispatch_compute((uint32_t)r->x[0], (uint32_t)r->x[1], (uint32_t)r->x[2]); break;
+        case CMD_DISPATCH:
+            if (hoist_log_on()) LOG("[hoist] f %llu DISPATCH in %d\n", (unsigned long long)renderer_present_count(), (int)in_pass);
+            flush_pending_clear(); dispatch_compute((uint32_t)r->x[0], (uint32_t)r->x[1], (uint32_t)r->x[2]); break;
         case CMD_DRAW_ARRAYS: draw(r, false); split_submit(); break;
         case CMD_DRAW_ELEMENTS:
             draw(r, true);
@@ -9272,6 +9328,8 @@ static void exec_list(uint64_t handle, int depth) {
             break;
         case CMD_UPDATE_UNIFORM_BUFFER:
             watch_mem_note("inline uniform update", r->x[0] + r->x[2], r->x[3]);
+            if (hoist_log_on()) LOG("[hoist] f %llu UBUPDATE %llx+%llu\n", (unsigned long long)renderer_present_count(),
+                                    (unsigned long long)(r->x[0] + r->x[2]), (unsigned long long)r->x[3]);
             xsh_retire_overlaps(r->x[0] + r->x[2], r->x[3]);
             memcpy((void *)(uintptr_t)(r->x[0] + r->x[2]), x, r->x[3]);
             guest_copy_flush();  // (cbuf copies shared within the submission are stale now)
@@ -9347,6 +9405,8 @@ static void exec_list(uint64_t handle, int depth) {
             wait_why = "buffer -> buffer copy";
             renderer_flush();
             watch_mem_note("buffer copy", r->x[1], r->x[2]);
+            if (hoist_log_on()) LOG("[hoist] f %llu COPY %llx -> %llx+%llu\n", (unsigned long long)renderer_present_count(),
+                                    (unsigned long long)r->x[0], (unsigned long long)r->x[1], (unsigned long long)r->x[2]);
             xsh_retire_overlaps(r->x[1], r->x[2]);
             plat_will_write(r->x[1], r->x[2]);
             memmove((void *)(uintptr_t)r->x[1], (void *)(uintptr_t)r->x[0], r->x[2]);
@@ -9358,6 +9418,8 @@ static void exec_list(uint64_t handle, int depth) {
             renderer_flush();
             uint64_t dst = r->x[0], sz = r->x[1];
             uint32_t val = (uint32_t)r->x[2];
+            if (hoist_log_on()) LOG("[hoist] f %llu CLEARBUF %llx+%llu\n", (unsigned long long)renderer_present_count(),
+                                    (unsigned long long)dst, (unsigned long long)sz);
             if (dst && sz) {
                 watch_mem_note("buffer clear", dst, sz);
                 xsh_retire_overlaps(dst, sz);

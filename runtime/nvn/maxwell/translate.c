@@ -1882,6 +1882,7 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         else if (type > 1 || op > 8 || op == 3 || op == 4 || (type == 1 && (op == 1 || op == 2))) fail(c, "atom op %d type %d", op, type);
         else {
             c->info->uses_gmem = true;
+            c->info->uses_gmem_load = true;
             c->uses_gmem_store = true;
             c->info->uses_gmem_store = true;  // (T134: later draws are ordered after this one)
             char addr[256];
@@ -1900,6 +1901,7 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         int size = (int)bits(w, 48, 3);
         int64_t off = sbits(w, 20, 24);
         c->info->uses_gmem = true;
+        if (!store) c->info->uses_gmem_load = true;
         char addr[256];
         if (a == RZ) sprintf(addr, "ulong(%lld)", (long long)off);
         else if (wide) sprintf(addr, "((ulong(%s) << 32 | ulong(%s)) + ulong(%lld))", R(a + 1), R(a), (long long)off);

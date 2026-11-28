@@ -1,0 +1,187 @@
+# Handoff: camera-turn performance with Ultra grass (2026-11-28)
+
+Branch `perf/grass-camera-spin` (off `custom`), **no commits yet**. Goal (user): hold the FPS cap (60 or 120) while
+turning the camera with the grass draw distance at Ultra; a proper code fix, no quick hacks; headless test runs of
+about 1 minute each, no long runs.
+
+**Status (second session, 2026-11-28):** the hoist measurement is done (section "Hoist measurement" below). A plain
+hoist is ruled out; hoisting *with renaming* fits the three costly segments. Next: step 2 of that section, starting
+with where the renaming scratch can live.
+
+## Uncommitted state
+
+| What | Where | Keep? |
+|---|---|---|
+| `XCDE_GRAPHICS_LIVE` accepts `grass_lod=<low..ultra>` (same path as F1: `xcde_foliage_set_preset`) | `runtime/hle/graphics.c` | yes, test hook |
+| Route: load the 2nd save slot (Gaur Plain), spin the camera right from frame 1600 | `tests/routes/load_spin_slot2.txt` | yes |
+| `XCDE_HOIST_LOG=<from>-<to>`: one `[hoist]` line per draw / barrier / inline uniform update / buffer copy / clear / dispatch in those frames, with the ranges each touches (`hoist_log_on`) | `runtime/nvn/vulkan/exec.c` | yes, diagnostic (off by default) |
+| `ShaderInfo.uses_gmem_load`: the shader reads global memory (LDG, ATOM); `uses_gmem` alone covers loads and stores. No GLSL change, shader cache stays valid | `runtime/nvn/maxwell/translate.c`, `shader.h` | yes |
+| Offline check: per writer "free" (plain hoist) / "WAR" (needs renaming) / "RAW" (no hoist), and its consumers | `tools/diag/hoist_check.py` | yes |
+| Bench runner, experiment diffs, writer shader GLSL, one-frame draw/barrier trace | `build/bench/handoff/` (gitignored) | reference |
+| Bench folder: copy of the portable's shader cache + DLSS DLLs, `base/xcde.exe` (= portable exe), `test/xcde.exe` | `build/bench/` (~2.4 GB) | delete when done |
+
+## How to run a measurement (headless, ~75 s)
+
+The portable's game files on D: cannot be reached through the repo's `targets` junction from the Claude Code
+environment (Windows: "untrusted mount point"), so `drive_env.sh` / `rt_run.sh` fail with `cannot load
+targets/exefs/main`. `build/bench/handoff/bench.sh` passes `D:/Recomps/monado-fix-portable/targets` to the exe
+directly, uses `build/bench` as cwd (its own cache copy), a fresh copy of the portable's save and an ini made from the
+user's `xcde.ini` (windowed 3840x2160) plus overrides. Run the Bash tool with the sandbox disabled (the game must read D:).
+
+```bash
+H=build/bench/handoff
+# baseline exe (build/bench/base), Ultra, uncapped once in the field (frame 1550), exit at frame 3600:
+XCDE_FPS_AFTER_FRAMES=1550 BENCH_END=3600 bash $H/bench.sh tests/routes/load_spin_slot2.txt 150 ultra_a "grass_lod=ultra;fps=unlimited"
+# a new build: cmake into build/xcde.exe, copy it (+ .pdb) to build/bench/test/, then BENCH_EXE=test
+# GPU time per pass: LARECOMP_GPUPROF_AT=2000,2300,2600,2900,3200 ; CPU sampler: XCDE_SAMPLE=2000:3400 XCDE_SAMPLE_OUT=<file>
+# frame-time summary:
+.venv/Scripts/python.exe tools/diag/rt_summary.py build/bench/runs/ultra_a/game.log 1700 3500
+```
+
+Pitfalls found on the way:
+- The exe must be named `xcde.exe` (lasgame.dll imports from it), hence the `base/` and `test/` folders.
+- `XCDE_SHOTS` splits on `:`, so shot paths must be relative (no `C:`). Max ~32 shots a run.
+- With `fps=120/unlimited` from the start, the title runs faster and the route's button presses come too early:
+  always use `XCDE_FPS_AFTER_FRAMES=1550`.
+- A changed shader source compiles fresh during the load and the load runs past frame 1550 (the run then measures the
+  loading screen: 500+ fps, 14 GPU marks a frame). Run once to warm the cache, then measure.
+- Skipping the writers from the start hangs the loading screen (the load needs them).
+- Build: `PATH=/c/msys64/ucrt64/bin:$PATH .venv/Lib/site-packages/cmake/data/bin/cmake.exe --build build/cmake/release`
+  (no cmake on PATH; the release build is `MONADO_RELEASE=ON`, game code from the portable's `gamebuild/lasgame.dll`).
+
+## Baseline (4K windowed, DLSS at native, the user's settings, Gaur Plain, camera turning)
+
+| Grass | median frame | p99 | avg FPS | frames > 40 ms |
+|---|---|---|---|---|
+| High (default) | 8.10 ms | 9.89 ms | ~120 | 0 |
+| Ultra | 8.40 ms | 11.54 ms | ~113 | 0 |
+| Ultra, switched live from High at frame 1800 | 8.45 ms | 11.97 ms | same | 0 |
+| Ultra, cap 120 | 8.49 ms | 11.86 ms | 101-119 | 0 |
+
+60 FPS is never at risk on this PC (RTX 4090); 120 is not held. The user's reported drops to ~40-50 FPS were in
+sessions that still had `XCDE_UI_EDGE_LOG=1` (100,000 trace lines in 57 s, 1920x1200, 60 cap); that setting is gone
+from the portable's `xcde_env.ini`. The user said not to pursue it further.
+
+## Where the time goes
+
+- **GPU-bound.** Game thread ~2 ms busy a frame (same at High and Ultra: the guest's grass patch selection is not the
+  cost); vk-render ~0.26 cores, vk-record ~0.15. GPU frame 7.4-9.1 ms (gpuprof first-to-last, no idle).
+- **~45 "writer" draws a frame cost ~2.5 ms of GPU time.** Vertex shaders `72c2920c00 / 72c2921000 / 72c2921600 /
+  72c2921c00` (fs 0, rasterizer discard, point lists of 3-475 points) store into the 384 KB buffer `7263f11400` (it
+  has a T197 store mirror). Correction from the hoist measurement: most readers are not grass but skinned-mesh draws
+  that load it as a storage buffer (48 bytes a point = a 3x4 bone matrix); a few fetch it as vertex streams. Each comes as a pair: a second draw of the same
+  program writes `7263f6f130 +384000` (a T-STG-WRITERS writer). They run in both the depth prepass (0 colour targets)
+  and the G-buffer pass (5 colour targets).
+- **The game brackets every pair with its own barriers** (trace: `build/bench/handoff/wlog2.txt`):
+  `BARRIER 0x1` (ORDER_PRIMITIVES) -> writer pair -> `BARRIER 0x21` (ORDER_PRIMITIVES | INVALIDATE_SHADER) -> readers.
+  Vulkan cannot express a shader-write -> vertex-fetch dependency inside a render pass (dynamic rendering, even with
+  local_read: framebuffer-space stages only), so each barrier ends the pass and the scene pass restarts.
+- **Store address** (`build/bench/handoff/writer_72c2921c00.glsl`): `cb0[17]` (64-bit, constant buffer 0 offset
+  0x110) + `gl_VertexIndex * 48`, three 16-byte stores per point. So each draw's write range is predictable:
+  `[cb0[0x110] + first*48, cb0[0x110] + (first+count)*48)`.
+
+## Experiments (all reverted; diffs in `build/bench/handoff/`)
+
+| Experiment | GPU frame | FPS | Verdict |
+|---|---|---|---|
+| Baseline | 7.4-9.1 ms | 104-125 | |
+| Grass transform-feedback writers (`72c293a800`, `72c292a400`) without pass breaks | 7.1-7.9 | ~same | small (~0.6 ms) |
+| Writers store straight into the device-local mirror (write-through: GMap/GFast for vertex STG), no 384 KB copy after each | 7.7-8.1 | same | copies were not the cost |
+| Writers store only to the mirror (no heap/PCIe stores) | 7.6-7.7 | same | heap stores not the cost |
+| **Skip the 72c2921 writers (test, wrong pictures)** | **4.9-5.8** | **145-170** | upper bound |
+| **Writers kept inside the scene pass, no breaks (test, races)** | **5.7-6.0** | **140-160** | the breaks are the cost |
+| No attachment barrier at those breaks | 7.6-7.8 | same | not it |
+| No memory barrier at those breaks (pass still restarts) | 7.1-7.7 | 113-133 | ~0.3 ms |
+| Writers in an attachment-free pass (one 4K scene restart per writer instead of two; worked: 305 empty passes) | 7.6-7.8 | same | not it |
+
+Conclusion: the cost is the scene render pass being interrupted ~90 times a frame (end + restart), not the copies,
+the barriers or which targets the writer pass opens.
+
+## Hoist measurement (option 1, step 1)
+
+Run (66 s, exits normally; build/bench `test/` exe with the log):
+
+```bash
+XCDE_HOIST_LOG=2400-2402 BENCH_EXE=test XCDE_FPS_AFTER_FRAMES=1550 BENCH_END=2500 \
+  bash build/bench/handoff/bench.sh tests/routes/load_spin_slot2.txt 120 hoist_log2 "grass_lod=ultra;fps=unlimited"
+R=build/bench/runs/hoist_log2; grep "\[hoist\]" $R/game.log | sed 's/^.*\[hoist\]/[hoist]/' > $R/hoist.txt
+.venv/Scripts/python.exe tools/diag/hoist_check.py $R/hoist.txt --verbose
+```
+
+The checker splits each frame into segments with the same colour 0 / depth targets (the pass the writers interrupt
+today) and asks, for every writer, what moving it to the start of its segment would break. Write range: the writer's
+`sb0.0` from `first*48` to `(first+count)*48` (`--stride`; 48 is verified only for `72c2921c00`). Reads: the storage
+buffers of draws with `uses_gmem_load`, and the vertex-stream ranges each draw fetches.
+
+Results (frames 2400-2402, same in all three; ~1110 draws and ~313 passes a frame):
+
+| Segment | Passes today | Writers | WAR (renaming) | free | RAW |
+|---|---|---|---|---|---|
+| G-buffer (8 colour targets) | 71-74 | 35-37 | 33-35 | 2 | 0 |
+| depth-only (the prepass) | 28 | 14 | 13 | 1 | 0 |
+| depth-only, earlier | 15 | 7 | 6 | 1 | 0 |
+| writers only, 8 targets (`72c2922800` -> `72c2923800`) | 20 | 20 | 0 | 2 | 18 |
+
+- **Every writer stores from index 0.** Each batch refills the same scratch (`7263f11400`, and `7263f6f130` for the
+  second draw of the pair) from the start, so the game's `BARRIER 0x1` before each writer is real: a plain hoist
+  would hand earlier draws the wrong data (T133 / T136 pattern).
+- **No writer in the three costly segments reads anything an earlier draw of its segment writes.** All conflicts are
+  WAR against the previous batch's readers. Renaming (a slice of its own per writer) removes them: ~114 of the ~313
+  passes a frame, matching the ~2 ms measured before. Scratch needed: ~230 KB a frame.
+- **The writer-only segment is a real chain.** `72c2923800` loads (`uses_gmem_load`) what `72c2922800` just wrote to
+  `7265f03e00`; leave it as today (20 restarts).
+- **How consumers read** (frame 2400): mostly as storage buffers (`gm`, `sb0.0`); `72c2921000`, `72c292a400` and
+  `72c293a800` output is also fetched as vertex streams (`vb1` stride 24, `vb2` stride 32), so those writers do not
+  all use a 48-byte stride. Some consumers sit in later segments under other targets (42 draws after `72c2921000`):
+  after the pass the real guest range must hold the last batch's values (copy back, or leave the last batch
+  un-renamed).
+- **The address is Monado's to redirect.** The writer's store base `cb0[0x110]` is `st.sbuf[0][0].addr`, written by
+  `cbuf_info` into the driver constant buffer (`exec.c` near "Constant buffer k of a stage"); consumers get their
+  storage addresses the same way. Shaders address the whole `HEAP_MAX` range (`maxwell_gmem_size`), so a renamed slice
+  inside the imported range needs no shader change; vertex-stream consumers just get another binding.
+- **Inputs are safe to record early:** constant buffers are copied when a draw is recorded (`cbuf_info` ->
+  `guest_copy`), so an inline `UpdateUniformBuffer` later in the pass cannot leak into a hoisted writer. No CPU
+  copy, buffer clear or dispatch appeared inside the costly segments.
+- Writer shader check: `72c2921c00` only stores (no gmem loads); `uses_gmem_load` now tells this per program.
+
+### Step 2 (proposed, not started)
+
+1. **Renaming:** each writer of a segment gets a slice of a scratch ring inside the GPU-visible guest range; the
+   writer and its consumers in that pass are pointed there (sbuf address in the driver cbuf, vertex-stream bindings);
+   after the pass the last slice is copied back to the real address. Must work with the T197 store mirror (the first
+   writer of each pair is mirror-relevant, `xsh_stage_relevant`).
+2. **Hoisting:** record a segment's writers into a command buffer that runs before the segment (one attachment-free
+   pass with all writers, then one barrier). Needs a submission to hold a list of command buffers instead of today's
+   `upload` + `main` (`Sub`, `vk_cmd()`), with the cached state (`ss_*`, dynamic state, query pools) per buffer.
+3. **Fallback to today's behaviour** for anything outside the measured pattern: a writer with `uses_gmem_load`, an
+   unknown layout, a CPU copy / clear / dispatch in the segment. Behind `XCDE_STG_HOIST` (off until verified).
+4. Verify: Ultra bench (FPS, `LARECOMP_GPUPROF_AT`), grass / character captures against the baseline exe, battle_b
+   and new_game_h (T133 / T124 skinning, T136 black grass), native tests.
+
+First open question: where the scratch ring lives. Check whether host memory just past the game's heap can be
+reserved and included in the GPU import (`gmem_info`, `gmem_size`). If not, the fallback is the device-local
+address-table path compute uses (GMap / GFast, `gfind`), at the cost of a lookup per load in the skinned-mesh shaders.
+
+Considered and set aside: moving the scene pass to a classic `VkRenderPass` with a subpass self-dependency
+(vertex-shader write -> vertex-shader read is legal there, not under dynamic rendering). Readers already load in the
+shader, but it means two pass paths in `begin_pass`, and an in-pass barrier still costs a drain.
+
+## Next step options
+
+1. **Hoist the writers ahead of the scene pass (big, risky, the real win: ~2 ms of 7.7 ms at 4K, ~+30 % FPS here).**
+   Step 1 (measurement) done: see "Hoist measurement" above.
+   Record the writer pairs of a pass before that pass begins (or into a command buffer that runs before it), with one
+   barrier after them, so the scene pass never restarts. Safe only when no writer's output overlaps data that an
+   earlier draw in the same pass still reads (the game's `BARRIER 0x1` before each writer asks for exactly that
+   ordering), and when nothing earlier in the pass writes a writer's inputs. Needs each writer's write range: either
+   derived in the translator (store address = cbuf 64-bit value + vertex index x stride + constant; mark such
+   programs) or measured on the GPU (atomic min/max of written addresses) and checked every frame, with a fallback to
+   today's behaviour whenever a range is unknown or overlaps. Regression risk: the black-grass flashes of T136 and the
+   skinning explosions of T133/T124; check grass captures against the current build and battle_b / new_game_h.
+2. **DLSS log spam (small, not started).** Streamline logs `vulkan.cpp:3077[isFormatSupported] Cannot have undefined
+   format` ~16 times every frame (36,000 lines in a 75 s run) through `sl_log` (`runtime/nvn/vulkan/dlss.cpp:68`),
+   every message going to the game log. Fix: log each distinct message (key: the text after Streamline's `...us]`
+   time stamp) a few times, then a periodic count. Separately, find which tagged resource has an undefined format
+   (`tex()` at `dlss.cpp:290`, the tags at 372-386: maybe the depth or HUD resource, or a view format).
+
+Not worth repeating: write-through mirrors, attachment-free writer passes, dropping barriers at the breaks.
