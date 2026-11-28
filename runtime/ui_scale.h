@@ -477,7 +477,8 @@ static inline bool ui_scale_frame_anchor(UiScaleFrame *f, const float box[4], fl
             for (int i = 0; i < f->nprev; i++) {
                 const float *pb = f->prev[i].box;
                 if (f->prev[i].world || f->prev[i].fx) continue;
-                if (box[0] < pb[0] - 4 || box[0] > pb[2] + 4 || box[1] < pb[1] - 4 || box[1] > pb[3] + 4) continue;
+                float tol = h * 0.017f;  // (12 px: the row slides by a few px a frame as the screen closes)
+                if (box[0] < pb[0] - tol || box[0] > pb[2] + tol || box[1] < pb[1] - tol || box[1] > pb[3] + tol) continue;
                 float a = (pb[2] - pb[0]) * (pb[3] - pb[1]);
                 if (a < best) { best = a; on = i; }
             }
@@ -567,7 +568,9 @@ static inline bool ui_scale_frame_anchor(UiScaleFrame *f, const float box[4], fl
         // from the palette's group to their 16:9 place, many times a fight; a marker following the camera travels)
         c->org[0] = p ? p->org[0] : cx; c->org[1] = p ? p->org[1] : cy;
         bool travelled = fabsf(cx - c->org[0]) > h * (6.0f / 720) || fabsf(cy - c->org[1]) > h * (6.0f / 720);
-        c->world = (c->was_world || (nm >= UI_SCALE_MOVES && travelled)) && !band && !ui_scale_banner_(box, w, h);
+        // (never in a menu: no markers there, and a menu's row sliding out as it closes - the quest screen's "Y
+        // Categories", a few px a frame - was taken for one and flipped between its edge and 16:9 every frame)
+        c->world = !f->menu && (c->was_world || (nm >= UI_SCALE_MOVES && travelled)) && !band && !ui_scale_banner_(box, w, h);
         c->scaled = false; c->ax = 0; c->ay = 0;
     }
     if (fx) return false;  // (an effect: as drawn, and kept out of the draw-order chain)

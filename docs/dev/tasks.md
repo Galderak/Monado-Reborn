@@ -2027,3 +2027,11 @@ Detalle: `docs/PERFORMANCE_UI.md`. Evidencia: `docs/evidence/2026-11-04-performa
   the row is drawn before the menu check turns on, by the HUD's rules, and the hand-over between the two frame states
   switches no piece in either. `XCDE_UI_EDGE_LOG` now also traces the draws near the top and bottom edges for
   `4 * menu_win + 120` frames after each menu check change (`[ui-scale]` lines ending in `hud` / `menu`).
+  **A menu row sliding out (2026-11-28, later).** The user's traced play (`6a74e0f`, four openings) placed the row at
+  the top edge from its second frame on every opening; the opening jump was not reproduced (also not with DLSS, the
+  portable's exe, at 1920x1200 / 60 fps). The close was: `quest_field60` with `XCDE_UI_SCALE_TRACE=5795,40` shows the
+  row sliding left a few px a frame as the screen closes, its pieces flipping between the top edge and 16:9 every
+  frame - taken for a world marker (moved, same size, travelled), and its pill's points (matched against last frame's
+  icon within 4 px) missing it. Now no piece of a menu is a marker, and a sizeless draw's point matches within 12 px.
+  `quest_field60` close: the row whole at the top edge until it fades; `menu_all` to 8460 pixel-identical.
+  Unit test: the row sliding out.

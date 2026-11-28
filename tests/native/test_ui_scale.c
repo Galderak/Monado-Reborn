@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 #include "../../runtime/ui_scale.h"
 
 static const float W = 1280, H = 720;
@@ -547,6 +548,16 @@ int main(void) {
     fm = fresh;
     for (int k = 0; k < 6; k++) frame_menu(yrow, 6, yrx, yry);
     for (int i = 0; i < 6; i++) assert(sc[i] == sc[0] && (!sc[i] || yry[i] == yry[0]));
+    // ...and the row sliding out as the quest screen closes (menu_all / quest_field60, XCDE_UI_SCALE_TRACE f 5795-5808:
+    // 801 -> 803 -> 800 -> 796 ...): no marker in a menu, it keeps the top edge while it moves
+    float slide[6][4];
+    memcpy(slide, yrow, sizeof slide);
+    for (int k = 0; k < 12; k++) {
+        float dx = k < 2 ? 1.0f : k % 2 ? -3.0f : -4.0f;
+        for (int i = 0; i < 6; i++) { slide[i][0] += dx; slide[i][2] += dx; }
+        frame_menu(slide, 6, yrx, yry);
+        assert(all_(0, 6, true) && yry[0] == 0 && yry[2] == 0 && yry[5] == 0);
+    }
     // ...and the HUD's grouping is untouched by it (the menu's frames are its own)
     assert(!f.menu);
 
