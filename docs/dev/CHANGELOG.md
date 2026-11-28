@@ -560,6 +560,11 @@ Review follow-ups on the two commits above (the Windows runtime is still not exe
   while the rest of its group is there, even through a moment when an effect over it makes the group look like a window.
   The "!" badges themselves wobble by half a pixel, which made them count as markers in the world (never moved); a
   marker must now have travelled more than 6 px from where it appeared.
+- Menus at 16:10: the title bar and the button bar (and the description line over it) are at the window's edges, like
+  the HUD; panels, lists and windows stay where the game puts them. Main menu, its screens, the System menu and the Load
+  list checked; nothing to set (`XCDE_UI_EDGES=0` turns both off).
+- Fixed a rare crash at boot: the checks that swap in the improved bloom / GTAO / lighting shaders read past the end of
+  a small shader's copy.
 - Verified in hidden scripted runs at 1280x800 (and 1280x720 as control): field, battle (reticle on the enemy), main
   menu (unchanged, in the 16:9 box), an area switch (the load screen is black across the whole window). Unit tests:
   `test_ui_scale`, `test_settings_roundtrip`, `test_output_scale`, `tests/unit/test_patches.py`.

@@ -23,6 +23,13 @@ static void frame_dt(const float (*b)[4], int n, float *ax, float *ay, float dt_
     for (int i = 0; i < n; i++) sc[i] = ui_scale_frame_anchor(&f, b[i], W, H, &ax[i], &ay[i]);
 }
 static bool all_(int i0, int n, bool v) { for (int i = i0; i < n; i++) if (sc[i] != v) return false; return true; }
+// a menu's draws: their own frame state (ui_scale.h UiScaleFrame.menu)
+static UiScaleFrame fm;
+static void frame_menu(const float (*b)[4], int n, float *ax, float *ay) {
+    fm.menu = true;
+    ui_scale_frame_begin(&fm, W, H);
+    for (int i = 0; i < n; i++) sc[i] = ui_scale_frame_anchor(&fm, b[i], W, H, &ax[i], &ay[i]);
+}
 
 int main(void) {
     float ax, ay, box[4];
@@ -473,6 +480,41 @@ int main(void) {
         frame(sel, k >= 2 ? 8 : 7, bgx, bgy);
         assert(sc[6] && bgy[6] == H);
     }
+
+    // menus at the screen edges (16:10): the main menu's Change Equipment screen and the System menu (menu_all at
+    // 1280x800, XCDE_UI_SCALE_TRACE, guest pixels): only what lies within the top or bottom band moves - the title bar,
+    // the button bar, the description line over it; the panels (touching the bars: the stats panel ends at 682, the
+    // bar starts at 680), the stat tabs, a window stay, and the L / R switch stays whole (its portraits' element reaches
+    // to 178; the "L" icon beside it moved alone)
+    float eq[][4] = {
+        {0, 0, 490, 82}, {87, 2, 349, 43},                                  // the title bar and its text
+        {1102, 2, 1278, 178},                                               // the L / R switch (its portraits' element)
+        {888, 68, 1262, 105}, {930, 75, 1040, 100},                         // the stat tabs (reach out of the band)
+        {14, 82, 500, 402}, {35, 95, 135, 118},                             // the equipment panel (meets the bar), its header
+        {881, 66, 1267, 682},                                               // the stats panel
+        {0, 680, 1280, 720}, {463, 687, 527, 711}, {1158, 675, 1228, 710},  // the button bar, two hints
+        {0, 648, 640, 680}, {37, 650, 444, 680},                            // a description line over it (System)
+        {32, 113, 1248, 628},                                               // a window (the tutorial popup)
+        {0, 0, 0, 0},
+        {0, -15, 1356, 720}, {-68, 0, 640, 720},                            // backdrops (the main menu's layer, left panel)
+    };
+    float mx[17], my[17];
+    eq[14][0] = 1075; eq[14][1] = 22; eq[14][2] = 1100; eq[14][3] = 45;  // the "L" icon beside it
+    for (int k = 0; k < 4; k++) frame_menu(eq, 17, mx, my);
+    assert(sc[0] && sc[1] && my[0] == 0 && my[1] == 0);
+    assert(!sc[2] && !sc[14] && !sc[3] && !sc[4] && !sc[5] && !sc[6] && !sc[7] && !sc[13]);
+    assert(!sc[15] && !sc[16]);
+    assert(sc[8] && sc[9] && sc[10] && sc[11] && sc[12] && my[8] == H && my[9] == H && my[11] == H && my[12] == H);
+    // ...from the menu's first frame (just opened, nothing to match): the title bar and the button bar move at once,
+    // the title bar with its icon's glow over it (reaching 87, past a band of 86)
+    UiScaleFrame fresh = {0};
+    fm = fresh;
+    eq[15][0] = -12; eq[15][1] = -15; eq[15][2] = 89; eq[15][3] = 87;  // (in place of the main menu's layer)
+    frame_menu(eq, 17, mx, my);
+    assert(sc[15] && my[15] == 0);
+    assert(sc[0] && my[0] == 0 && sc[8] && my[8] == H && !sc[5] && !sc[7] && !sc[13] && !sc[2] && !sc[14]);
+    // ...and the HUD's grouping is untouched by it (the menu's frames are its own)
+    assert(!f.menu);
 
     puts("test_ui_scale: ok");
     return 0;

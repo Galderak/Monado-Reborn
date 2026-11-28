@@ -1953,6 +1953,26 @@ Detalle: `docs/PERFORMANCE_UI.md`. Evidencia: `docs/evidence/2026-11-04-performa
   more than 6 px of 720 from where it appeared (`UiScaleItem.org`): a marker following the camera travels, a wobbling
   badge does not. And a piece on the edge for `UI_SCALE_SETTLE` without a break is held like one on it since it
   appeared (`edge_t`: the ring at the palette's centre, shown all battle, dropped under a burst). Unit tests: the
-  wobbling badges, the centre ring under a burst longer than the settle time. Also seen: a crash at boot in `bloom_prefilter_src` / `bloom_tent_src` (they hash 0x200 bytes of guest
-  shader code past `code + 0x30`, which ran past mapped memory once) - separate, not fixed here.
-  Next: menus at the screen edges too, planned in [menu-edges-plan.md](menu-edges-plan.md) (not started).
+  wobbling badges, the centre ring under a burst longer than the settle time.
+  **Menus at the screen edges (2026-11-27)**, per [menu-edges-plan.md](menu-edges-plan.md). On 16:10 a menu's draws
+  (while `ui_menu`) go through the grouping too, with their own frame state (`UiScaleFrame.menu`, exec.c
+  `ui_scale_element(..., menu)`), at the game's size (no HUD size, no Hide HUD). Menu rules (`ui_scale_menu_group_`):
+  a group moves to the edge only if it lies within the top 13 % / bottom 11 % - the title bar, the button bar, the
+  description line over it; panels, lists, the stat tabs and windows stay. A menu's pieces group by containment
+  (`ui_scale_inside_`) or side by side in a row (`ui_scale_side_`), never by nearness: its panels touch its bars (the
+  stats panel ends at 682, the button bar starts at 680) and grouped by nearness nothing moved. A piece spanning the
+  whole height is a backdrop (`ui_scale_menu_backdrop_`: the main menu's layer and its left panel) and groups with
+  nothing. The L / R character switch stays whole at its place (its portraits' element reaches to 178; the "L" icon
+  beside it moved alone before the side-by-side rule). A menu opened again starts from a clean frame state (the main
+  menu's title bar matched the Load screen's from 800 frames before and stayed in the box for a frame). Checked at
+  1280x800 (`menu_all`: title, Load list, main menu, Change Equipment, Skill Trees, Arts, System menu; the opening and
+  a close with B): the bars at the edges from the menu's first frame, nothing split. Left as is: the money / play time
+  block at the main menu's top right (it reaches out of the band; whole). Not done: the title screen (treated as HUD,
+  no backdrop), the map, menus at 60 / 120 fps in play. Unit tests: the Equipment / System boxes, a menu's first
+  frame, the glow over the title bar, backdrops.
+  **Boot crash in the shader replacements (fixed 2026-11-27).** Twice in play the game crashed at boot (frame 7, "read
+  of address ...000"): exec.c's replacement matchers (bloom prefilter and tent, GTAO, character light, TMAA) hash 0x200
+  bytes from 0x30 of a shader's registered copy (objects.c `code_snapshot`, T240), which for a small shader is as short
+  as 0x80 bytes - read past its end, off the heap when it ended at a page. The copy is now at least 0x230 bytes, zeros
+  after the code (`runtime/nvn/code_copy.h`): a short shader hashes the same every run and matches no replacement.
+  Unit test: `test_code_copy`.

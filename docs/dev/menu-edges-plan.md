@@ -1,6 +1,8 @@
 # Plan: menus at the screen edges on 16:10 (follow-up to T283)
 
-Status: **planned, not started** (2026-11-26). Branch `feat/hud-edges-16-10`, nothing committed yet.
+Status: **done for the main menu, its screens, the System menu and the Load list** (2026-11-27, branch
+`feat/hud-edges-16-10`; see T283 in tasks.md for the rules that came out of the captures). Not done: the title
+screen (no backdrop: still the HUD rules), the map.
 No setting: like the HUD, menus at the edges are automatic on windows taller than 16:9 (user decision, 2026-11-27).
 
 ## Where T283 left things

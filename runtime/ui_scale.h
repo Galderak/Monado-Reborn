@@ -214,6 +214,7 @@ typedef struct {
     float bx, by;    // that panel's point
     bool dlg;        // GitHub #241: a non-cutscene bottom dialogue speaker bar was seen this frame
     bool dlg_prev;   // ...or last frame (the "A" icon and dialogue text draw before the bar)
+    bool menu;       // a menu's draws (ui_scale_menu_group_): set once by the caller, its own frame state
 } UiScaleFrame;
 
 // GitHub #241: non-cutscene gameplay dialogue lays out its speaker name (y ~491..543), speaker name bar (y ~535..574,
@@ -221,6 +222,30 @@ typedef struct {
 // frame. Line 1 sits above the 10% bottom edge band (y > 648), so the dialogue stayed at 100% for 1-2 s until Line 2
 // wrapped into the band and then shrank to (w/2, h). Detecting the speaker bar anchors the whole dialogue at (w/2, h)
 // from its very first frame.
+// Menus on frames taller than 16:9 (16:10): a menu is a whole-screen layout - its panels cross the middle and span the
+// height, a "window" to the HUD rules - with a title bar at the top left, the L / R character switch at the top right
+// and a button bar across the bottom. Only a group lying within the top or bottom band (UI_SCALE_MENU_TOP / _BOTTOM) moves
+// to that edge; a group reaching out of it (a panel, a list, the stat tabs under the switch) stays. A menu's pieces
+// group by lying mostly inside one another (ui_scale_inside_: text and icons in a bar, rows in a panel) or side by side
+// in a row (ui_scale_side_: the "L" icon beside the switch's portraits, whose element reaches to 178 - the "L" moved
+// alone and the switch came apart), never by being stacked: the panels touch the bars over and under them (the stats
+// panel ends at 682, the button bar starts at 680; the title bar meets the first panel), and grouped by nearness
+// nothing moved. A new piece inside nothing decides alone, unless a piece beside it reaches out of the band. A piece
+// spanning the whole height (ui_scale_menu_backdrop_: the layer behind the main menu, its left half's dark panel) is
+// a backdrop: in no group, not moved - the button bar and the description line lie inside them.
+// (Measured at 1280x800 in the main menu's screens, the System menu and the Load list, menu_all / load_a.)
+#define UI_SCALE_MENU_TOP 0.13f     // (94 px of 720: the title bar reaches 82, its icon's glow 87; the stat tabs 105)
+#define UI_SCALE_MENU_BOTTOM 0.11f  // (641 px: the description line over the button bar starts at 648)
+static inline bool ui_scale_menu_group_(const float b[4], float w, float h) {
+    (void)w;
+    return b[3] <= h * UI_SCALE_MENU_TOP || b[1] >= h * (1 - UI_SCALE_MENU_BOTTOM);
+}
+static inline bool ui_scale_menu_backdrop_(const float b[4], float h) {
+    return b[1] < h * UI_SCALE_EDGE && b[3] > h * (1 - UI_SCALE_EDGE);
+}
+static inline bool ui_scale_group_ok_(const UiScaleFrame *f, const float b[4], float w, float h) {
+    return f->menu ? ui_scale_menu_group_(b, w, h) : ui_scale_hud_group_(b, w, h);
+}
 static inline bool ui_scale_is_dlg_bar_(const float b[4], float w, float h) {
     float bw = b[2] - b[0], bh = b[3] - b[1];
     return b[1] >= 0.72f * h && b[1] <= 0.77f * h && b[3] >= 0.77f * h && b[3] <= 0.82f * h &&
@@ -244,6 +269,17 @@ static inline bool ui_scale_near_(const float *a, const float *b, float m) {
 static inline float ui_scale_overlap_(const float *a, const float *b) {
     float ox = fminf(a[2], b[2]) - fmaxf(a[0], b[0]), oy = fminf(a[3], b[3]) - fmaxf(a[1], b[1]);
     return ox > 0 && oy > 0 ? ox * oy : 0;
+}
+static inline bool ui_scale_inside_(const float *a, const float *b) {  // (one mostly inside the other)
+    float aa = (a[2] - a[0]) * (a[3] - a[1]), ab = (b[2] - b[0]) * (b[3] - b[1]);
+    return ui_scale_overlap_(a, b) >= 0.6f * fminf(aa, ab);
+}
+// side by side in a row: overlapping down the height by half the smaller one, beside each other across - at most m
+// apart, overlapping by 2 px at most (an overlapping piece is no neighbour: the title bar's icon glow lies over it)
+static inline bool ui_scale_side_(const float *a, const float *b, float m) {
+    float oy = fminf(a[3], b[3]) - fmaxf(a[1], b[1]), hmin = fminf(a[3] - a[1], b[3] - b[1]);
+    float gx = fmaxf(a[0], b[0]) - fminf(a[2], b[2]);  // (the gap across; negative: overlapping)
+    return hmin > 0 && oy >= 0.5f * hmin && gx <= m && gx >= -2.0f;
 }
 static inline bool ui_scale_same_(const float *a, const float *b) {
     return fabsf(a[0] - b[0]) < 0.25f && fabsf(a[1] - b[1]) < 0.25f && fabsf(a[2] - b[2]) < 0.25f && fabsf(a[3] - b[3]) < 0.25f;
@@ -288,7 +324,9 @@ static inline void ui_scale_frame_begin_dt(UiScaleFrame *f, float w, float h, fl
     for (int i = 0; i < n; i++)
         for (int j = i + 1; j < n; j++) {
             if (wf[i] || wf[j] || it[i].fx || it[j].fx) continue;
-            if (!ui_scale_near_(it[i].box, it[j].box, band[i] && band[j] ? m : m_mid) && !ui_scale_stacked_(it[i].box, it[j].box, w, h)) continue;
+            if (f->menu && (ui_scale_menu_backdrop_(it[i].box, h) || ui_scale_menu_backdrop_(it[j].box, h))) continue;
+            if (f->menu ? !ui_scale_inside_(it[i].box, it[j].box) && !ui_scale_side_(it[i].box, it[j].box, m_mid) :
+                          !ui_scale_near_(it[i].box, it[j].box, band[i] && band[j] ? m : m_mid) && !ui_scale_stacked_(it[i].box, it[j].box, w, h)) continue;
             int a = ui_scale_find_(parent, i), b = ui_scale_find_(parent, j);
             if (a != b) parent[b] = a;
         }
@@ -324,7 +362,8 @@ static inline void ui_scale_frame_begin_dt(UiScaleFrame *f, float w, float h, fl
         bool inx, iny;
         float ax, ay;
         ui_scale_hud_anchor(gb[g], w, h, &ax, &ay, &inx, &iny);
-        bool scaled = !wf[g] && !it[g].fx && ui_scale_hud_group_(gb[g], w, h);  // (markers, effects and what is away from the edges: as drawn)
+        bool scaled = !wf[g] && !it[g].fx && ui_scale_group_ok_(f, gb[g], w, h);  // (markers, effects and what is away from the edges: as drawn)
+        if (f->menu && scaled) { ay = gb[g][3] <= h * UI_SCALE_MENU_TOP ? 0 : h; iny = false; }  // (a menu: the edge of its band)
         UiScalePrev *o = &next[i];
         for (int k = 0; k < 4; k++) o->box[k] = it[i].box[k];
         o->inx = inx; o->iny = iny; o->scaled = scaled; o->world = wf[i]; o->fx = it[i].fx; o->moves = it[i].moves;
@@ -402,12 +441,12 @@ static inline bool ui_scale_frame_anchor(UiScaleFrame *f, const float box[4], fl
     }
     // GitHub #241: non-cutscene bottom dialogue (speaker bar + speaker name + Line 1/2 text + "A" icon) scales
     // immediately around bottom-center (w/2, h) from frame 1 instead of staying at 100% until Line 2 wraps.
-    if (ui_scale_is_dlg_bar_(box, w, h)) {
+    if (!f->menu && ui_scale_is_dlg_bar_(box, w, h)) {
         f->dlg = true;
         *ax = w * 0.5f; *ay = h;
         return true;
     }
-    if ((f->dlg || f->dlg_prev) && ui_scale_in_dlg_(box, w, h)) {
+    if (!f->menu && (f->dlg || f->dlg_prev) && ui_scale_in_dlg_(box, w, h)) {
         *ax = w * 0.5f; *ay = h;
         return true;
     }
@@ -489,6 +528,7 @@ static inline bool ui_scale_frame_anchor(UiScaleFrame *f, const float box[4], fl
         int in = -1;
         for (int i = 0; i < f->nprev; i++) {
             if (f->prev[i].world || f->prev[i].fx) continue;  // (not inside an effect passing over it)
+            if (f->menu && ui_scale_menu_backdrop_(f->prev[i].box, h)) continue;  // (nor a menu's backdrop)
             float ov = ui_scale_overlap_(box, f->prev[i].box);
             if (ov > bestin) { bestin = ov; in = i; }
         }
@@ -502,11 +542,19 @@ static inline bool ui_scale_frame_anchor(UiScaleFrame *f, const float box[4], fl
             int in_cur = -1;
             for (int i = 0; i < prev_cur; i++) {
                 if (f->cur[i].world || f->cur[i].fx) continue;
+                if (f->menu && ui_scale_menu_backdrop_(f->cur[i].box, h)) continue;
                 float ov = ui_scale_overlap_(box, f->cur[i].box);
                 if (ov > best_cur) { best_cur = ov; in_cur = i; }
             }
             if (in_cur >= 0) {
                 if (f->cur[in_cur].scaled) { *ax = f->cur[in_cur].ax; *ay = f->cur[in_cur].ay; res = true; }
+            } else if (f->menu) {  // (a menu's piece inside nothing: alone, by its own box - not beside one out of the band)
+                res = ui_scale_menu_group_(box, w, h);
+                for (int i = 0; res && i < f->nprev; i++)
+                    if (ui_scale_side_(box, f->prev[i].box, h * 0.017f) && !ui_scale_menu_group_(f->prev[i].box, w, h)) res = false;
+                for (int i = 0; res && i < prev_cur; i++)
+                    if (ui_scale_side_(box, f->cur[i].box, h * 0.017f) && !ui_scale_menu_group_(f->cur[i].box, w, h)) res = false;
+                if (res) { *ax = w * 0.5f; *ay = box[3] <= h * UI_SCALE_MENU_TOP ? 0 : h; }
             } else {
                 // GitHub #241: adjacent (within the frame-grouping margin) to an already-scaled HUD element from last
                 // frame or earlier in this frame -> scale immediately on frame 1 instead of popping from 100% on frame 2

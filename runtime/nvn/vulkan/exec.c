@@ -6989,7 +6989,7 @@ static bool ui_draw_quad_box(CmdRec *r, bool indexed, float box[4]) {
 // The current UI draw's anchor (guest pixels) from its element box: the clip-space transform at the start of vertex
 // cbuf 3 applied to the vertex positions (attribute 0, two floats) of a small single-instance draw, or to its
 // origin alone (instanced text: the string's start). false: not a 2D UI element, or it covers the frame.
-static bool ui_scale_element(CmdRec *r, bool indexed, int ntex, float *ax, float *ay) {
+static bool ui_scale_element(CmdRec *r, bool indexed, int ntex, float *ax, float *ay, bool menu) {
     if (!st.ubuf[0][0].addr || st.ubuf[0][0].size < 32 || !st.rt.color[0]) return false;
     const float *m = (const float *)(uintptr_t)st.ubuf[0][0].addr;
     float lx0 = 0, ly0 = 0, lx1 = 0, ly1 = 0;
@@ -7050,12 +7050,15 @@ static bool ui_scale_element(CmdRec *r, bool indexed, int ntex, float *ax, float
                 (unsigned)st.ubuf[0][0].size);
         return false;
     }
-    static UiScaleFrame uf;  // (~60 KB)
-    static uint64_t uf_frame = ~0ull;
-    // XCDE_UI_EDGE_LOG=1 (real play, cheap): a line whenever a HUD piece in the lower half switches between the bottom
-    // edge anchor and none, with the state that decided it (by element: this frame's cur[i] is next frame's prev[i])
+    // (the HUD's draws and a menu's group apart: each has its own frames and state - ui_scale.h UiScaleFrame.menu)
+    static UiScaleFrame ufs[2];  // (~60 KB each)
+    static uint64_t uf_frames[2] = {~0ull, ~0ull}, uf_nss[2];
+    UiScaleFrame *uf = &ufs[menu];
+    uf->menu = menu;
+    // XCDE_UI_EDGE_LOG=1 (real play, cheap): a line whenever a HUD or menu piece switches between the top or bottom edge
+    // anchor and none, with the state that decided it (by element: this frame's cur[i] is next frame's prev[i])
     static int edge_log = -1;
-    static int8_t el_last[UI_SCALE_MAX_ITEMS], el_cur[UI_SCALE_MAX_ITEMS];
+    static int8_t el_last[2][UI_SCALE_MAX_ITEMS], el_cur[2][UI_SCALE_MAX_ITEMS];
     static int el_lines;
     if (edge_log < 0) {
         const char *e = getenv("XCDE_UI_EDGE_LOG");
@@ -7063,36 +7066,39 @@ static bool ui_scale_element(CmdRec *r, bool indexed, int ntex, float *ax, float
         if (edge_log) LOG("[ui-edge] log on (fps option %d)\n", xcde_present_fps());
     }
     float fw = (float)st.rt.color[0]->width, fh = (float)st.rt.color[0]->height;
-    if (uf_frame != renderer_present_count()) {  // (the holds are times: the frame's length, the FPS option's 60 / 120)
-        static uint64_t uf_ns;
+    if (uf_frames[menu] != renderer_present_count()) {  // (the holds are times: the frame's length, the FPS option's 60 / 120)
+        // (a menu opened again starts clean: its pieces matched the last menu's, closing, and stayed in the box for a
+        // frame - the main menu's title bar took the Load screen's from 800 frames before)
+        if (menu && uf_frames[menu] != ~0ull && renderer_present_count() - uf_frames[menu] > 2) uf->ncur = uf->nprev = 0;
         uint64_t ns = SDL_GetTicksNS();
-        float dt_ms = ui_frame_ms(uf_ns ? ns - uf_ns : 0);
-        uf_frame = renderer_present_count(); uf_ns = ns;
+        float dt_ms = ui_frame_ms(uf_nss[menu] ? ns - uf_nss[menu] : 0);
+        uf_frames[menu] = renderer_present_count(); uf_nss[menu] = ns;
         if (edge_log) {
-            int nc = uf.ncur < UI_SCALE_MAX_ITEMS ? uf.ncur : UI_SCALE_MAX_ITEMS;
-            memcpy(el_last, el_cur, sizeof el_last);
-            for (int i = nc; i < UI_SCALE_MAX_ITEMS; i++) el_last[i] = -1;
-            memset(el_cur, -1, sizeof el_cur);
+            int nc = uf->ncur < UI_SCALE_MAX_ITEMS ? uf->ncur : UI_SCALE_MAX_ITEMS;
+            memcpy(el_last[menu], el_cur[menu], sizeof el_last[menu]);
+            for (int i = nc; i < UI_SCALE_MAX_ITEMS; i++) el_last[menu][i] = -1;
+            memset(el_cur[menu], -1, sizeof el_cur[menu]);
         }
-        ui_scale_frame_begin_dt(&uf, fw, fh, dt_ms);
+        ui_scale_frame_begin_dt(uf, fw, fh, dt_ms);
     }
-    int el_n0 = uf.ncur;
-    bool ok = ui_scale_frame_anchor(&uf, box, fw, fh, ax, ay);
-    if (edge_log && uf.ncur > el_n0) {
-        int ci = uf.ncur - 1;
-        bool bot = ok && *ay >= fh - 0.5f;
-        el_cur[ci] = (int8_t)bot;
-        const UiScaleItem *c = &uf.cur[ci];
+    int el_n0 = uf->ncur;
+    bool ok = ui_scale_frame_anchor(uf, box, fw, fh, ax, ay);
+    if (edge_log && uf->ncur > el_n0) {
+        int ci = uf->ncur - 1;
+        int8_t e = !ok ? 0 : *ay >= fh - 0.5f ? 1 : *ay <= 0.5f ? 2 : 0;  // (none, bottom, top)
+        el_cur[menu][ci] = e;
+        const UiScaleItem *c = &uf->cur[ci];
         int m = c->match;
-        if (m >= 0 && m < uf.nprev && el_last[m] >= 0 && el_last[m] != (int8_t)bot && box[3] > fh * 0.5f && el_lines < 20000) {
+        if (m >= 0 && m < uf->nprev && el_last[menu][m] >= 0 && el_last[menu][m] != e && el_lines < 20000) {
+            static const char *const en[3] = {"none", "bottom", "top"};
             el_lines++;
-            const UiScalePrev *p = &uf.prev[m];
-            LOG("[ui-edge] f %llu fs %016llx inst %u box %.0f %.0f %.0f %.0f %s -> %s %.0f %.0f | still %d fx %d world %d "
+            const UiScalePrev *p = &uf->prev[m];
+            LOG("[ui-edge] f %llu %s fs %016llx inst %u box %.0f %.0f %.0f %.0f %s -> %s %.0f %.0f | still %d fx %d world %d "
                 "moves %02x d %.1f %.1f | prev scaled %d a %.0f %.0f age %.1f settle %.1f hold %.1f life %.1f fx %d world %d "
                 "group %.0f %.0f %.0f %.0f\n",
-                (unsigned long long)renderer_present_count(), (unsigned long long)st.program->stages[1].code_hash,
-                (unsigned)(indexed ? r->x[6] : r->x[4]), box[0], box[1], box[2], box[3], bot ? "off" : "bottom",
-                ok ? "anchor" : "none", ok ? *ax : 0, ok ? *ay : 0, c->still, c->fx, c->world, c->moves, c->dx, c->dy,
+                (unsigned long long)renderer_present_count(), menu ? "menu" : "hud", (unsigned long long)st.program->stages[1].code_hash,
+                (unsigned)(indexed ? r->x[6] : r->x[4]), box[0], box[1], box[2], box[3], en[el_last[menu][m]],
+                en[e], ok ? *ax : 0, ok ? *ay : 0, c->still, c->fx, c->world, c->moves, c->dx, c->dy,
                 p->scaled, p->ax, p->ay, p->age, p->settle, p->edge_hold, p->life, p->fx, p->world,
                 p->gb[0], p->gb[1], p->gb[2], p->gb[3]);
         }
@@ -7786,8 +7792,14 @@ static void draw_(CmdRec *r, bool indexed) {
                     last_pad = edge_pad;
                 }
             }
+            // [XCDE] Menus at the screen edges (16:10): a menu's draws get the edge shift too, with their own grouping
+            // (ui_scale.h ui_scale_menu_group_: the title bar, the L / R switch, the button bar); never the HUD size or
+            // Hide HUD. On 16:9 and wider edge_pad is 0 and menus are drawn as before.
+            if (ui_menu) ui_s = 1.0f;
             if ((ui_s != 1.0f || g_settings.hide_hud || edge_pad > 0) && !ui_menu)
-                ui_s_draw = ui_scale_element(r, indexed, pr->fi->ntex, &ui_s_ax, &ui_s_ay);
+                ui_s_draw = ui_scale_element(r, indexed, pr->fi->ntex, &ui_s_ax, &ui_s_ay, false);
+            else if (ui_menu && edge_pad > 0)
+                ui_s_draw = ui_scale_element(r, indexed, pr->fi->ntex, &ui_s_ax, &ui_s_ay, true);
             if (g_settings.hide_hud && !ui_menu && ui_s_draw) return;
             else if (ui_s != 1.0f && g_debug_frame && getenv("XCDE_UI_SCALE_LOG"))
                 LOG("[ui-scale] vs %llx: menu open (not scaled)\n", (unsigned long long)st.program->stages[0].code_addr);
