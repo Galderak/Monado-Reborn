@@ -678,11 +678,13 @@ void vk_gpuprof_report(void) {
     gp_n = 0;
 }
 
+static void rn_flush(void);  // [XCDE] T-STG-RENAME
 // Submit the pending work (if any). wait/signal: binary semaphores for presentation (may be null).
 void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra) {
     (void)extra;
     flush_pending_clear();
     vk_end_pass();
+    rn_flush();  // [XCDE] T-STG-RENAME: renamed writers' slices back to their buffers before the submission ends
     Sub *s = sub();
     if (!s->main_begun && !s->upload_begun && !wait && !signal) return;
     VkCommandBufferSubmitInfo cbs[2];
@@ -5310,15 +5312,56 @@ static bool gmem_import(uint64_t size) {
 
 static uint64_t gmem_tried;  // heap size the import was last attempted for (gmem_info imports / re-imports)
 
+// [XCDE] T-STG-RENAME: the scratch ring renamed writer draws store into (the section "T-STG-RENAME" further down):
+// host memory committed right after the guest heap, inside the guest window, and imported together with the heap, so
+// shaders address it as global memory exactly like the heap. Off unless XCDE_STG_RENAME=1; turned off (logged) when
+// there is no room before HEAP_MAX, the import would pass maxStorageBufferRange, the import does not reach it (the
+// Linux driver-owned heap) or the heap grows into it.
+#define RN_RING_SIZE (32ull << 20)
+static uint64_t rn_base;  // guest address of the ring (0: none yet)
+static int rn_mode_v = -1;
+static int rn_mode(void) {
+    if (rn_mode_v < 0) { const char *e = getenv("XCDE_STG_RENAME"); rn_mode_v = e ? atoi(e) : 0; }
+    return rn_mode_v;
+}
+static void rn_disable(const char *why) {
+    if (rn_mode() > 0) LOG("[rename] off: %s\n", why);
+    rn_mode_v = 0;
+}
+static uint64_t rn_ring_want(void) {  // (gmem_info) bytes from HEAP_BASE the import must cover for the ring
+    if (rn_mode() <= 0) return 0;
+    uint64_t heap_end = HEAP_BASE + ((kernel_heap_size() + 0xFFFFF) & ~0xFFFFFull);
+    if (!rn_base) {
+        if (!kernel_heap_size()) return 0;  // (no heap yet)
+        if (heap_end + RN_RING_SIZE > HEAP_BASE + HEAP_MAX) { rn_disable("no room after the heap"); return 0; }
+        if (heap_end + RN_RING_SIZE - HEAP_BASE > g_vk.props.limits.maxStorageBufferRange) {
+            rn_disable("the ring would pass maxStorageBufferRange");
+            return 0;
+        }
+        plat_commit(heap_end, RN_RING_SIZE);
+        rn_base = heap_end;
+        LOG("[rename] scratch ring at %llx +%llu MB (heap %llu MB)\n", (unsigned long long)rn_base,
+            (unsigned long long)(RN_RING_SIZE >> 20), (unsigned long long)(kernel_heap_size() >> 20));
+    } else if (HEAP_BASE + kernel_heap_size() > rn_base) {
+        rn_disable("the heap grew into the scratch ring");
+        return 0;
+    }
+    return rn_base + RN_RING_SIZE - HEAP_BASE;
+}
+
 static VkDescriptorBufferInfo gmem_info(void) {
     static int off = -1;
     if (off < 0) off = getenv("LARECOMP_VK_NO_GMEM") != NULL || (!g_vk.host_import && !g_vk.dmabuf_import);  // [XCDE] T-LINUX-GTT
     uint64_t want = (kernel_heap_size() + 0xFFFF) & ~0xFFFFull;
+    uint64_t rn_want = off ? 0 : rn_ring_want();  // [XCDE] T-STG-RENAME
+    if (rn_want > want) want = rn_want;
     if (want > HEAP_MAX) want = HEAP_MAX;
     if (!off && want > gmem_size && !gmem_import(want)) {
         LOG("[vk] guest heap import failed (%llu MB): using staging for shader global memory\n", (unsigned long long)(want >> 20));
         off = 1;
     }
+    if (rn_base && rn_mode() > 0 && (off || !gmem_buf || gmem_size < rn_base + RN_RING_SIZE - HEAP_BASE))
+        rn_disable("the heap import does not cover the scratch ring");
     // [PERF-V5] a descriptor range above maxStorageBufferRange is invalid (Intel HD: 1 GiB): bind the first window only.
     if (gmem_buf) return (VkDescriptorBufferInfo){gmem_buf, 0, gmem_size > g_vk.props.limits.maxStorageBufferRange ? g_vk.props.limits.maxStorageBufferRange : gmem_size};
     static uint32_t zero[1024];
@@ -6934,11 +6977,189 @@ static void slot_thumb_fix(void) {
     if (good && xy[0] == 100000.0f && xy[1] == 100000.0f) { xy[0] = 0; xy[1] = 0; }
 }
 
+// ================================================================== T-STG-RENAME
+// [XCDE] XCDE's skinning "palette writers" (point draws, rasterizer discard: one 48-byte bone matrix per vertex) all
+// refill one scratch buffer from index 0, mesh after mesh; the game brackets each with barriers (0x1 before, 0x21
+// after), which Vulkan can only honour by ending the scene's render pass around every writer (~85 restarts a frame
+// in Gaur Plain at Ultra grass). Renaming takes the write-after-read hazard away: each writer whose stores the
+// translator proved (ShaderInfo.vstore_*: slot + VertexIndex * k + [lo, hi)) stores into a slice of its own in the
+// scratch ring (rn_base, imported with the heap), and the draws that load that buffer afterwards (a stage with
+// global-memory loads and no stores, bound to exactly that buffer) are pointed at the newest slice. The real buffer
+// keeps its old bytes until anything else could see it: then the pending slices are copied back in order (each
+// written range only) and the mirrors over them refreshed (T175 / T197) - before a draw that reaches the range any
+// other way (a vertex stream, the index buffer, a binding of another base or size, a store or capture into it), a
+// dispatch binding it, CPU-side guest writes and copies over it, and every submission. So every such reader sees
+// the bytes the original order would have given it. This part alone changes no barrier or pass; the hoist builds on it.
+// XCDE_STG_RENAME=1: on (off by default).
+typedef struct { uint64_t base, size, wlo, whi, slice; } RnPend;  // binding [base, +size); wrote [wlo, whi); slice = ring copy of wlo
+#define RN_MAX 64
+#define RN_CHUNKS 8
+static RnPend rn_pend[RN_MAX];
+static int rn_npend;
+static uint64_t rn_head, rn_chunk_seq[RN_CHUNKS];
+static struct { int n; int stage[48], slot[48]; Range orig[48]; bool writer; RnPend w; } rn_cur;
+static bool rn_drawn;  // (draw_: the current draw reached vkCmdDraw)
+static uint64_t rn_n_writers, rn_n_redirects, rn_n_flushes, rn_n_copies;
+
+static bool rn_overlaps(uint64_t a, uint64_t n) {
+    for (int i = 0; i < rn_npend; i++) if (a < rn_pend[i].whi && rn_pend[i].wlo < a + n) return true;
+    return false;
+}
+
+// the pending slices back to their real ranges, oldest first (outside a render pass), and the mirrors over them
+static void rn_flush(void) {
+    if (!rn_npend) return;
+    flush_pending_clear();
+    vk_end_pass();
+    st.rt_dirty = true;
+    VkCommandBuffer cb = vk_cmd();
+    for (int i = 0; i < rn_npend; i++) {
+        const RnPend *p = &rn_pend[i];
+        vk_full_barrier(cb);  // (the writer's stores and earlier readers of the real range done; the previous copy too)
+        VkBufferCopy c = {p->slice - HEAP_BASE, p->wlo - HEAP_BASE, p->whi - p->wlo};
+        vkCmdCopyBuffer(cb, gmem_buf, gmem_buf, 1, &c);
+        vc_mark_gpu(p->wlo - HEAP_BASE, p->whi - HEAP_BASE);
+        rn_n_copies++;
+    }
+    vk_full_barrier(cb);
+    for (int i = 0; i < rn_npend; i++)
+        for (int k = 0; k < nxsh; k++) {
+            XfbShadow *o = &xsh[k];
+            uint64_t lo = rn_pend[i].wlo > o->base ? rn_pend[i].wlo : o->base;
+            uint64_t hi = rn_pend[i].whi < o->base + o->size ? rn_pend[i].whi : o->base + o->size;
+            if (lo < hi) xsh_copy(o, cb, lo, hi - lo);
+        }
+    atomic_store(&host_read_pending, true);
+    rn_npend = 0;
+    rn_n_flushes++;
+}
+
+// CPU-side guest writes / reads (inline uniform updates, buffer copies and clears): the slices first, and the GPU done
+static void rn_cpu_touch(uint64_t a, uint64_t n) {
+    if (!rn_npend || !rn_overlaps(a, n)) return;
+    rn_flush();
+    renderer_flush();
+}
+
+static uint64_t rn_alloc(uint64_t len, uint64_t span) {  // len bytes written, span bytes a reader may address from it
+    len = (len + 255) & ~255ull;
+    const uint64_t chunk = RN_RING_SIZE / RN_CHUNKS;
+    if (len > chunk || span > RN_RING_SIZE / 2) return 0;
+    if (rn_head + (span > len ? span : len) > RN_RING_SIZE) rn_head = 0;
+    uint64_t seq = vk_pending_seq();
+    for (uint64_t c = rn_head / chunk; c <= (rn_head + len - 1) / chunk; c++)
+        if (rn_chunk_seq[c] != seq) {  // a chunk last used by an earlier submission: that one must be done
+            if (rn_chunk_seq[c] > vk_completed_seq()) { wait_why = "rename ring"; vk_wait_seq(rn_chunk_seq[c]); }
+            rn_chunk_seq[c] = seq;
+        }
+    uint64_t a = rn_base + rn_head;
+    rn_head += len;
+    return a;
+}
+
+// draw_, once the program is known: write back what this draw could see otherwise, redirect its loads, and give a
+// proven writer its slice. rn_draw_end (draw) undoes the binding changes and records the writer's slice.
+static void rn_draw_begin(Prog *pr, CmdRec *r, bool indexed, bool xfb) {
+    rn_cur.n = 0;
+    rn_cur.writer = false;
+    rn_drawn = false;
+    if (rn_mode() <= 0) { rn_flush(); return; }
+    ShaderInfo *vi = pr->vi, *fi = pr->fi, *gi = pr->gi;
+    bool writer = rn_base && gmem_buf && vi->vstore_k && vi->vstore_slot >= 0 && vi->vstore_slot < 16 && !xfb && !indexed &&
+                  !fi->uses_gmem_store && !(gi && gi->uses_gmem_store) && r->x[2];
+    Range b = writer ? st.sbuf[0][vi->vstore_slot] : (Range){0, 0};
+    uint64_t wlo = 0, whi = 0;
+    if (writer) {
+        uint64_t first = (uint32_t)r->x[1], count = (uint32_t)r->x[2];
+        wlo = b.addr + first * vi->vstore_k + vi->vstore_lo;
+        whi = b.addr + (first + count - 1) * vi->vstore_k + vi->vstore_hi;
+        if (b.addr < HEAP_BASE || !b.size || whi <= wlo || whi - wlo > RN_RING_SIZE / RN_CHUNKS || whi > rn_base ||
+            b.size > RN_RING_SIZE / 4)
+            writer = false;  // (outside the heap, too large, or into the ring itself)
+    }
+    if (rn_npend) {
+        bool need = false;
+        for (int s = 0; s < st.nstream && s < 16 && !need; s++)
+            if (st.vbuf[s].addr && st.vbuf[s].size && rn_overlaps(st.vbuf[s].addr, st.vbuf[s].size)) need = true;
+        if (indexed && r->x[3] && rn_overlaps(r->x[3], (uint64_t)(uint32_t)r->x[2] * 4)) need = true;
+        if (xfb && rn_overlaps(st.xfb_buf[0].addr, st.xfb_buf[0].size)) need = true;
+        if (writer) {
+            for (int i = 0; i < rn_npend && !need; i++)  // (a slice of another buffer over the same bytes: keep the order)
+                if (rn_pend[i].base != b.addr && wlo < rn_pend[i].whi && rn_pend[i].wlo < whi) need = true;
+        } else {
+            ShaderInfo *sis[3] = {vi, fi, gi};
+            for (int sg = 0; sg < 3 && !need; sg++) {
+                ShaderInfo *si = sis[sg];
+                if (!si || !si->uses_gmem) continue;
+                for (int i = 0; i < 16 && !need; i++) {
+                    Range sb = st.sbuf[sg][i];
+                    if (!sb.addr || !sb.size || !rn_overlaps(sb.addr, sb.size)) continue;
+                    bool exact = false;
+                    for (int k = 0; k < rn_npend; k++) exact |= rn_pend[k].base == sb.addr && rn_pend[k].size == sb.size;
+                    if (!exact || si->uses_gmem_store) need = true;
+                }
+            }
+        }
+        if (need) rn_flush();
+    }
+    if (rn_npend && !writer) {  // loads of a renamed buffer: the newest slice
+        ShaderInfo *sis[3] = {vi, fi, gi};
+        for (int sg = 0; sg < 3; sg++) {
+            ShaderInfo *si = sis[sg];
+            if (!si || !si->uses_gmem_load || si->uses_gmem_store) continue;
+            for (int i = 0; i < 16; i++) {
+                Range *sb = &st.sbuf[sg][i];
+                for (int k = rn_npend - 1; k >= 0; k--) {
+                    if (rn_pend[k].base != sb->addr || rn_pend[k].size != sb->size) continue;
+                    if (rn_cur.n < 48) {
+                        rn_cur.stage[rn_cur.n] = sg; rn_cur.slot[rn_cur.n] = i; rn_cur.orig[rn_cur.n++] = *sb;
+                        sb->addr = rn_pend[k].slice - (rn_pend[k].wlo - rn_pend[k].base);
+                        rn_n_redirects++;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if (writer) {
+        uint64_t slice = rn_alloc(whi - wlo, b.size - (wlo - b.addr));
+        if (!slice) return;
+        rn_cur.writer = true;
+        rn_cur.w = (RnPend){b.addr, b.size, wlo, whi, slice};
+        Range *sb = &st.sbuf[0][vi->vstore_slot];
+        rn_cur.stage[rn_cur.n] = 0; rn_cur.slot[rn_cur.n] = vi->vstore_slot; rn_cur.orig[rn_cur.n++] = *sb;
+        sb->addr = slice - (wlo - b.addr);  // (the shader adds VertexIndex * k + o to it: wlo lands on the slice)
+        sb->size = whi - b.addr;
+    }
+}
+
+static void rn_draw_end(void) {
+    for (int i = rn_cur.n - 1; i >= 0; i--) st.sbuf[rn_cur.stage[i]][rn_cur.slot[i]] = rn_cur.orig[i];
+    rn_cur.n = 0;
+    if (!rn_cur.writer || !rn_drawn) { rn_cur.writer = false; return; }
+    rn_cur.writer = false;
+    const RnPend *w = &rn_cur.w;
+    for (int i = 0; i < rn_npend;) {  // older slices of the same buffer it covers whole are never needed again
+        if (rn_pend[i].base == w->base && rn_pend[i].wlo >= w->wlo && rn_pend[i].whi <= w->whi) {
+            memmove(&rn_pend[i], &rn_pend[i + 1], (size_t)(rn_npend - i - 1) * sizeof *rn_pend);
+            rn_npend--;
+        } else i++;
+    }
+    if (rn_npend == RN_MAX) rn_flush();
+    rn_pend[rn_npend++] = *w;
+    rn_n_writers++;
+    if ((rn_n_writers & (rn_n_writers - 1)) == 0)
+        LOG("[rename] %llu writers renamed (%llu load bindings redirected, %llu write-backs, %llu copies)\n",
+            (unsigned long long)rn_n_writers, (unsigned long long)rn_n_redirects, (unsigned long long)rn_n_flushes,
+            (unsigned long long)rn_n_copies);
+}
+
 static void draw(CmdRec *r, bool indexed) {
     PROF_T0();
     slot_thumb_fix();
     NvnTexture *thumb = thumbnail_target();
     draw_(r, indexed);
+    rn_draw_end();  // [XCDE] T-STG-RENAME (rn_draw_begin runs inside draw_)
     if (thumb) writeback_texture(thumb);
     PROF_ADD(prof_draw);
 }
@@ -7325,6 +7546,7 @@ static void draw_(CmdRec *r, bool indexed) {
                               (unsigned long long)st.program->stages[1].code_addr, (unsigned long long)st.program->stages[0].code_addr, 10);
         SKIPPED(); return;
     }
+    rn_draw_begin(pr, r, indexed, xfb);  // [XCDE] T-STG-RENAME (before anything reads the storage-buffer bindings)
     // [XCDE] T186: the Link's Awakening recomp's per-draw hooks (mirror mode, pot / bottle / heart tints, the pets
     // item cursor, widescreen backdrop detection) ran here on every draw; XCDE has none of them. The fragment
     // program hash is computed only for the debug switches that use it.
@@ -8347,6 +8569,7 @@ static void draw_(CmdRec *r, bool indexed) {
     }
     if (!use_index) vkCmdDraw(cb, count, inst, first, base_inst);
     else vkCmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
+    rn_drawn = true;  // [XCDE] T-STG-RENAME
     if (ck_q >= 0) vkCmdEndQuery(cb, ckq[cur_sub].pool, (uint32_t)ck_q);
     if (g_debug_frame) {  // [XCDE] debugging: XCDE_SPLIT_DRAWS=<pass>: from that debug pass on, one image per draw (build/pass_NNN.png)
         static int split = -2, split_to = 1 << 30;  // XCDE_SPLIT_DRAWS_TO=<pass>: stop splitting after that debug pass
@@ -8633,6 +8856,7 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
     uint32_t hb = ((uint32_t)rg[4] + fi->bh - 1) / fi->bh, wb = ((uint32_t)rg[3] + fi->bw - 1) / fi->bw;
     uint32_t out_bpb = fi->bpb == 3 ? 4 : fi->bpb;
     uint32_t nz = (uint32_t)rg[5];
+    rn_cpu_touch(src, (uint64_t)(nz ? nz - 1 : 0) * img + (uint64_t)hb * row);  // [XCDE] T-STG-RENAME (read below on the CPU)
     VkCommandBuffer cb = vk_cmd();
     vk_full_barrier(cb);
     uint64_t out_row = (uint64_t)wb * out_bpb;
@@ -9311,6 +9535,8 @@ static void exec_list(uint64_t handle, int depth) {
             break;
         case CMD_DISPATCH:
             if (hoist_log_on()) LOG("[hoist] f %llu DISPATCH in %d\n", (unsigned long long)renderer_present_count(), (int)in_pass);
+            for (int i = 0; i < 16 && rn_npend; i++)  // [XCDE] T-STG-RENAME: a compute pass over a renamed range
+                if (st.sbuf[5][i].addr && st.sbuf[5][i].size && rn_overlaps(st.sbuf[5][i].addr, st.sbuf[5][i].size)) rn_flush();
             flush_pending_clear(); dispatch_compute((uint32_t)r->x[0], (uint32_t)r->x[1], (uint32_t)r->x[2]); break;
         case CMD_DRAW_ARRAYS: draw(r, false); split_submit(); break;
         case CMD_DRAW_ELEMENTS:
@@ -9332,6 +9558,7 @@ static void exec_list(uint64_t handle, int depth) {
             break;
         case CMD_UPDATE_UNIFORM_BUFFER:
             watch_mem_note("inline uniform update", r->x[0] + r->x[2], r->x[3]);
+            rn_cpu_touch(r->x[0] + r->x[2], r->x[3]);  // [XCDE] T-STG-RENAME
             if (hoist_log_on()) LOG("[hoist] f %llu UBUPDATE %llx+%llu\n", (unsigned long long)renderer_present_count(),
                                     (unsigned long long)(r->x[0] + r->x[2]), (unsigned long long)r->x[3]);
             xsh_retire_overlaps(r->x[0] + r->x[2], r->x[3]);
@@ -9409,6 +9636,8 @@ static void exec_list(uint64_t handle, int depth) {
             wait_why = "buffer -> buffer copy";
             renderer_flush();
             watch_mem_note("buffer copy", r->x[1], r->x[2]);
+            rn_cpu_touch(r->x[0], r->x[2]);  // [XCDE] T-STG-RENAME (source and destination)
+            rn_cpu_touch(r->x[1], r->x[2]);
             if (hoist_log_on()) LOG("[hoist] f %llu COPY %llx -> %llx+%llu\n", (unsigned long long)renderer_present_count(),
                                     (unsigned long long)r->x[0], (unsigned long long)r->x[1], (unsigned long long)r->x[2]);
             xsh_retire_overlaps(r->x[1], r->x[2]);
@@ -9424,6 +9653,7 @@ static void exec_list(uint64_t handle, int depth) {
             uint32_t val = (uint32_t)r->x[2];
             if (hoist_log_on()) LOG("[hoist] f %llu CLEARBUF %llx+%llu\n", (unsigned long long)renderer_present_count(),
                                     (unsigned long long)dst, (unsigned long long)sz);
+            rn_cpu_touch(dst, sz);  // [XCDE] T-STG-RENAME
             if (dst && sz) {
                 watch_mem_note("buffer clear", dst, sz);
                 xsh_retire_overlaps(dst, sz);
