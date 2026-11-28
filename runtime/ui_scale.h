@@ -358,8 +358,11 @@ static inline void ui_scale_frame_begin_dt(UiScaleFrame *f, float w, float h, fl
                 if (ui_scale_backdrop_(f, it[i].box, w, h) || ui_scale_backdrop_(f, it[j].box, w, h)) continue;
                 int a = ui_scale_find_(parent, i), b = ui_scale_find_(parent, j);
                 if (a == b || (pass == 0 && ((gst[a] | gst[b]) & (f->menu ? 1 : 2)))) continue;
-                if (((gst[a] & 1) && (gst[b] & 2)) || ((gst[a] & 2) && (gst[b] & 1))) continue;
-                if (f->menu ? !ui_scale_inside_(it[i].box, it[j].box) && !ui_scale_side_(it[i].box, it[j].box, m_mid) :
+                // (a menu's row - an icon beside its label - is one piece: never kept apart. The quest screen's "Y"
+                // took the top edge alone on its first frame while "Categories" beside it stayed, and so for good)
+                bool row = f->menu && ui_scale_side_(it[i].box, it[j].box, m_mid);
+                if (!row && (((gst[a] & 1) && (gst[b] & 2)) || ((gst[a] & 2) && (gst[b] & 1)))) continue;
+                if (f->menu ? !ui_scale_inside_(it[i].box, it[j].box) && !row :
                               !ui_scale_near_(it[i].box, it[j].box, band[i] && band[j] ? m : m_mid) && !ui_scale_stacked_(it[i].box, it[j].box, w, h)) continue;
                 parent[b] = a; gst[a] |= gst[b];
             }

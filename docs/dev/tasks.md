@@ -2005,3 +2005,9 @@ Detalle: `docs/PERFORMANCE_UI.md`. Evidencia: `docs/evidence/2026-11-04-performa
   over a band piece and still joins it); `menu_all` the same, except the Skill Trees' "L" icon, no longer held at the
   top edge apart from its switch. Unit tests: the title in its real draw order, the quest panel as pieces, a new
   button in the bar; the old "joined element follows the group" and title flicker cases now stay as drawn.
+  **A menu's row is never kept apart (2026-11-28, later).** Play: on a quest screen the "Y" of "Y Categories" (top
+  right) sat higher than its label. The icon, shown first in the top band, took the top edge alone; its label came
+  inside a panel reaching out of the band and stayed as drawn; once both were established the rule above kept them
+  apart for good (before it, the icon dropped back after the edge hold). Side-by-side links in a menu
+  (`ui_scale_side_`) are now never refused: the row goes with its label, as drawn, a few frames after the panel shows.
+  `menu_all` to 8460 unchanged (switches and 8 shots). Unit test: the "Y Categories" row.

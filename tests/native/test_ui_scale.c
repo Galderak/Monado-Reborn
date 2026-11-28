@@ -518,6 +518,23 @@ int main(void) {
     frame_menu(eq, 17, mx, my);
     assert(sc[15] && my[15] == 0);
     assert(sc[0] && my[0] == 0 && sc[8] && my[8] == H && !sc[5] && !sc[7] && !sc[13] && !sc[2] && !sc[14]);
+    // a quest screen's "Y Categories" at the top right (16:10 play): the icon, in the top band, showed first and took
+    // the top edge alone; its label then came inside a panel reaching out of the band and stayed as drawn - kept apart
+    // for good once both were established, the icon 40 px over its label. A row (side by side) is never kept apart: the
+    // icon goes with its label, as drawn
+    const float ycat[][4] = {
+        {803, 22, 825, 44},                         // the "Y" icon
+        {837, 20, 940, 46}, {830, 10, 1100, 130},   // "Categories", its panel (out of the band)
+    };
+    float ycx[3], ycy[3];
+    fm = fresh;
+    for (int k = 0; k < 4; k++) frame_menu(ycat, 1, ycx, ycy);
+    assert(sc[0] && ycy[0] == 0);  // (alone: the top edge)
+    frame_menu(ycat, 3, ycx, ycy);
+    for (int k = 0; k < 3 * UI_SCALE_EDGE_HOLD; k++) {
+        frame_menu(ycat, 3, ycx, ycy);
+        if (k >= 4) assert(!sc[0] && !sc[1] && !sc[2]);  // (after the panel is established)
+    }
     // ...and the HUD's grouping is untouched by it (the menu's frames are its own)
     assert(!f.menu);
 
