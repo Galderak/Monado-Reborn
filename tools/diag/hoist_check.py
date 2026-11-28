@@ -68,9 +68,20 @@ def reads(d):
     return r
 
 
+XFB = re.compile(r" xfb (\w+)\+(\d+)")
+
+
+def is_xfb(d):
+    return XFB.search(d["rest"]) is not None
+
+
 def writes(d, stride):
     if not (d["vstore"] or d["fstore"] or d["gstore"]):
         return []
+    m = XFB.search(d["rest"])
+    if m:  # transform feedback (emulated with stores): the capture buffer, not the storage buffers
+        a = int(m.group(1), 16)
+        return [(a, a + int(m.group(2)))]
     sb0 = [x for x in d["sb"] if x[0] == 0 and x[1] == 0]
     if d["vstore"] and stride and sb0 and not d["fstore"] and not d["gstore"]:
         a = sb0[0][2]
@@ -134,16 +145,27 @@ def main():
                 res[kind] += 1
                 if kind == "WAR":
                     scratch += sum(b - a for a, b in wr)
-                # consumers: later draws reading the writer's range before another write to it
-                cons = 0
-                for e in seg[wi + 1:]:
+                # consumers: later draws of the frame reading the writer's range before another write to it, inside
+                # the segment and after it; and who overwrites it next (in the segment or later)
+                cons = after = 0
+                how = set()
+                over = "none"
+                in_seg = {id(e) for e in seg}
+                for e in ev[ev.index(w) + 1:]:
                     if e["kind"] != "draw":
                         continue
                     if writes(e, stride) and any(overlap(x, y) for x in writes(e, stride) for y in wr):
+                        over = ("xfb" if is_xfb(e) else "store") + (" in seg" if id(e) in in_seg else " later")
                         break
-                    if any(overlap(x, y) for x in reads(e) for y in wr):
-                        cons += 1
-                detail.append(f"    {w['vs']} stg {w['stg']} first {w['first']} count {w['count']} -> {kind}, {cons} consumers")
+                    hit_sb = e["gm"] and any(overlap((a, a + z), y) for s, i, a, z in e["sb"] for y in wr)
+                    hit_vb = [f"vb/{st}" for s, a, z, st, dv in e["vb"] if st and any(overlap((a, a + z), y) for y in wr)]
+                    if hit_sb or hit_vb:
+                        if id(e) in in_seg: cons += 1
+                        else: after += 1
+                        how.update(["sb"] if hit_sb else hit_vb)
+                wk = "xfb" if is_xfb(w) else "ld" if w["gm"] else "store-only"
+                detail.append(f"    {w['vs']} {wk} stg {w['stg']} first {w['first']} count {w['count']} -> {kind}, "
+                              f"{cons} consumers in seg + {after} after ({','.join(sorted(how))}), next write: {over}")
             for k, v in res.items():
                 tot[k] += v
             print(f"  seg {si}: rt {seg[0]['rt'][2]} colour targets, {len(draws)} draws, {seqs} passes today, "

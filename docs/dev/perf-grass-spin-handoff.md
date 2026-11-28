@@ -144,6 +144,42 @@ Results (frames 2400-2402, same in all three; ~1110 draws and ~313 passes a fram
   copy, buffer clear or dispatch appeared inside the costly segments.
 - Writer shader check: `72c2921c00` only stores (no gmem loads); `uses_gmem_load` now tells this per program.
 
+### Corrections after a closer look (same session)
+
+The checker first took a transform-feedback writer's write range from `sb0.0`; it writes its capture buffer (the
+`xfb` field). Fixed in `hoist_check.py`, which now also prints, per writer, its kind, its consumers inside / after the
+segment (and how they read), and what writes its range next. GLSL of the writers (`LARECOMP_SAVE_MSL=1`, needs a
+`build/glsl` folder under the bench cwd: `mkdir -p build/bench/build/glsl`):
+
+| Program | Kind | Stores at |
+|---|---|---|
+| `72c2920c00`, `72c2921000`, `72c2921600`, `72c2921c00` | palette writer: stores only (12 word stores), no gmem loads | `cb0[17]` (sb0) + `gl_VertexIndex * 0x30` + 0 / 16 / 32: exact range `[sb0 + first*48, sb0 + (first+count)*48)` |
+| `72c2922800`, `72c2923800` | loads and stores (the writer-only chain, seg 7) | `cb0[17]` based, no `gl_VertexIndex` |
+| `72c292a400`, `72c293a800`, `72c291df00` | transform feedback emulated with stores (`xfbp`), 24 / 16-byte records | the capture buffer (`7263f11400` for the grass) |
+
+Frame 2400 by segment:
+- **Depth prepass (seg 27): 14 palette writers**, every consumer a storage-buffer load inside the segment, nothing
+  reads their output after it.
+- **G-buffer (seg 9): 28 palette writers + 7 grass transform-feedback writers at the end.** Palette consumers: storage
+  loads inside the segment; the last pair's second writer (`72c2921000`, `7263f6f130`) also has 42 consumers after the
+  segment (storage loads and `vb/24` fetches). The grass writers then overwrite the start of `7263f11400` (palette
+  bytes): the order of writes into that buffer matters.
+- **Seg 8 (depth only): 7 grass transform-feedback writers**, consumers fetch `vb1` stride 24 through the T175
+  device-local mirror.
+
+Consequences for step 2:
+- **Grass transform-feedback writers stay as they are.** Renaming them into host memory would take their readers off
+  the device-local mirror (T175 measured that at 6.8 of 13.4 ms at 4K). Ceiling of the hoist: the ~85 restarts of
+  the palette writers (seg 9 and 27), not all 114.
+- **Renaming has to keep the time order for everyone not redirected.** A renamed writer leaves the real buffer as it
+  was; its slice is written back ("lazy write-back") before anything else touches that range: a non-renamed writer
+  (the grass writers: they end the pass anyway, T136), a draw that reads the range without being redirected, a copy /
+  clear / dispatch, and the segment's end. That gives each such reader the data it would have seen in the original
+  order. The write-back also refreshes overlapping T197 / T175 mirrors.
+- **Write-back needs each writer's exact write range**, so renaming must be limited to programs whose store pattern
+  is proven: all STGs at `cbuf0 sbuf slot + gl_VertexIndex * K + c` with `c < K`, no loads. Matching by program
+  address is not enough (other game versions / builds); the translator should recognise the pattern and record `K`.
+
 ### Step 2 (proposed, not started)
 
 1. **Renaming:** each writer of a segment gets a slice of a scratch ring inside the GPU-visible guest range; the
