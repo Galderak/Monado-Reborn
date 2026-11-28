@@ -467,6 +467,25 @@ static inline bool ui_scale_frame_anchor(UiScaleFrame *f, const float box[4], fl
     // a box of no size: the draw's shape does not come from the positions read (an NPC's speech bubble panel, built
     // from its constants) - its extent is unknown, it is left as drawn
     if (box[2] - box[0] < 0.5f && box[3] - box[1] < 0.5f) {
+        if (f->menu) {
+            // (a menu draws a row's background this way - the quest screen's "Y Categories" row, at points 799,57 /
+            // 827,59 / 940,60 on its icon and label: on a small piece moved to its edge last frame it takes that
+            // piece's anchor and starts no bubble - as one, the row's next text was left as drawn under the moved icon
+            // and label. Not on a large one: a party card's outline has a point on the title bar and went up with it)
+            int on = -1;
+            float best = w * h * 0.01f;
+            for (int i = 0; i < f->nprev; i++) {
+                const float *pb = f->prev[i].box;
+                if (f->prev[i].world || f->prev[i].fx) continue;
+                if (box[0] < pb[0] - 4 || box[0] > pb[2] + 4 || box[1] < pb[1] - 4 || box[1] > pb[3] + 4) continue;
+                float a = (pb[2] - pb[0]) * (pb[3] - pb[1]);
+                if (a < best) { best = a; on = i; }
+            }
+            if (on >= 0 && f->prev[on].scaled) {
+                *ax = f->prev[on].ax; *ay = f->prev[on].ay;
+                return true;
+            }
+        }
         f->bubble = true; f->bx = box[0]; f->by = box[1];
         return false;
     }

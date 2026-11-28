@@ -2011,3 +2011,11 @@ Detalle: `docs/PERFORMANCE_UI.md`. Evidencia: `docs/evidence/2026-11-04-performa
   apart for good (before it, the icon dropped back after the edge hold). Side-by-side links in a menu
   (`ui_scale_side_`) are now never refused: the row goes with its label, as drawn, a few frames after the panel shows.
   `menu_all` to 8460 unchanged (switches and 8 shots). Unit test: the "Y Categories" row.
+  **A menu row's background drawn without a size (2026-11-28, later).** Play, after the row fix: the quest screen's
+  "Y Categories" row still split - the icon and "Categories" at the top edge, the row's pill and "Current" lower.
+  Traced (`menu_all` f 7060, `XCDE_UI_SCALE_TRACE`): the pill is drawn from constants (boxes of no size at points
+  799,57 / 827,59 / 940,60), which started the speech-bubble rule (GitHub #153), so it and the text after it were left
+  as drawn. In a menu, a box of no size whose point lies on a small piece (at most 1 % of the frame) moved to its edge
+  last frame now takes that piece's anchor and starts no bubble; otherwise as before (a party card's outline has a
+  point on the title bar: grouped with it, it went up with the bar). `menu_all` to 8460: the same switches, every shot
+  the same except the Quest Log's, now one row at the top edge. Unit test: the row as traced.

@@ -535,6 +535,18 @@ int main(void) {
         frame_menu(ycat, 3, ycx, ycy);
         if (k >= 4) assert(!sc[0] && !sc[1] && !sc[2]);  // (after the panel is established)
     }
+    // ...and the same row as drawn in the quest screen (menu_all, XCDE_UI_SCALE_TRACE f 7060): its background is drawn
+    // from constants (boxes of no size at points on the icon and the label), then the rest of its text. The background
+    // goes with the piece its point lies on, and the text after it is no speech bubble's: the whole row together
+    const float yrow[][4] = {
+        {801, 59, 829, 87}, {836, 58, 942, 85},          // the "Y" icon, "Categories"
+        {799, 57, 799, 57}, {827, 59, 827, 59}, {940, 60, 940, 60},  // the row's background (no size)
+        {949, 58, 1026, 85},                             // the rest of its text
+    };
+    float yrx[6], yry[6];
+    fm = fresh;
+    for (int k = 0; k < 6; k++) frame_menu(yrow, 6, yrx, yry);
+    for (int i = 0; i < 6; i++) assert(sc[i] == sc[0] && (!sc[i] || yry[i] == yry[0]));
     // ...and the HUD's grouping is untouched by it (the menu's frames are its own)
     assert(!f.menu);
 
