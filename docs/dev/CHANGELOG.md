@@ -567,6 +567,8 @@ Review follow-ups on the two commits above (the Windows runtime is still not exe
   a small shader's copy.
 - 16:10 (2026-11-28): a quest screen's button bar and the title screen's corners and lower lines no longer jump back
   to their 16:9 place 1.5 s in. A big layer behind them (the quest panel, the title's logo) no longer groups with them.
+  Later the same day, after play still showed both: pieces shown as drawn and pieces shown on the edge since they
+  appeared are never grouped together, so the title's menu stays at its 16:9 place and the quest bar at the edge.
 - Verified in hidden scripted runs at 1280x800 (and 1280x720 as control): field, battle (reticle on the enemy), main
   menu (unchanged, in the 16:9 box), an area switch (the load screen is black across the whole window). Unit tests:
   `test_ui_scale`, `test_settings_roundtrip`, `test_output_scale`, `tests/unit/test_patches.py`.

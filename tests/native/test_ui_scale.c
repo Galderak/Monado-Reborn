@@ -171,14 +171,13 @@ int main(void) {
     frame(h2, 2, gx, gy);
     assert(sc[0] && sc[1] && gx[1] == W && gy[1] == 0);
 
-    // an element that joins a group for a frame or two keeps its size and anchor; after a while it follows the group
+    // an element established as drawn, away from the edges, keeps that when a piece reaching the edge band joins it:
+    // the group stays as drawn (it used to follow the new group after UI_SCALE_SETTLE - the title's menu jumped down)
     const float lonely[][4] = {{600, 400, 680, 440}}, joined[][4] = {{600, 400, 680, 440}, {640, 440, 1270, 470}};
     float lx[2], ly[2];
     for (int k = 0; k < UI_SCALE_SETTLE + 4; k++) frame(lonely, 1, lx, ly);  // (established: away from the edges)
     assert(!sc[0]);
-    for (int k = 0; k < 3; k++) { frame(joined, 2, lx, ly); assert(!sc[0]); }
-    for (int k = 0; k < UI_SCALE_SETTLE + 2; k++) frame(joined, 2, lx, ly);  // (...until the new group has held)
-    assert(sc[0] && sc[1] && lx[0] == W / 2 && lx[1] == W / 2);
+    for (int k = 0; k < 3 * UI_SCALE_SETTLE; k++) { frame(joined, 2, lx, ly); assert(!sc[0] && (k == 0 || !sc[1])); }
 
     // an element that just appeared (no box last frame): chained in draw order; away from the edges it is as drawn
     frame(bottom, 0, bx, by);
@@ -421,18 +420,16 @@ int main(void) {
     assert(all_(0, 4, true) && chy[0] == H);
     for (int k = 0; k < UI_SCALE_SETTLE + 2; k++) frame(title, 3, chx, chy);  // (the settle time, well inside the hold)
     assert(all_(0, 3, false));
-    // ...nor when it was drawn as is at first and the hints under it pulled it to the edge for a frame (the title screen
-    // in XCDE_UI_EDGE_LOG), and then something tall made the group a window: the hints keep the edge, the menu not
+    // ...nor when it was drawn as is at first and the line under it appeared (the title screen in XCDE_UI_EDGE_LOG: it
+    // pulled the menu to the edge, a jump), nor when something tall then joins: the menu, established as drawn, keeps
+    // that, and the new line goes with it
     float title2[][4] = {{354, 423, 926, 517}, {541, 527, 739, 577}, {546, 583, 734, 621}, {492, 622, 788, 650},
                          {600, 100, 700, 420}};
     frame(edge_hud, 0, eax, eay); frame(edge_hud, 0, eax, eay);
     for (int k = 0; k < 6; k++) frame(title2, 3, chx, chy);
     assert(all_(0, 3, false));
-    frame(title2, 4, chx, chy);
-    frame(title2, 4, chx, chy);
-    assert(all_(0, 4, true) && chy[0] == H);
-    frame(title2, 5, chx, chy);  // (a frame uses the last frame's grouping)
-    for (int k = 0; k < 3; k++) { frame(title2, 5, chx, chy); assert(!sc[0] && !sc[1] && !sc[2] && sc[3] && chy[3] == H); }
+    for (int k = 0; k < 3; k++) { frame(title2, 4, chx, chy); assert(all_(0, 3, false) && (k == 0 || !sc[3])); }
+    for (int k = 0; k < 4; k++) { frame(title2, 5, chx, chy); assert(all_(0, 5, false)); }
 
     // the "!" badges over the arts (XCDE_UI_EDGE_LOG, real play at 60 fps): new pieces over two slots, pulsing, with a
     // tall burst over them that made the bottom group a window for a few frames - the badges and the slots (above the
@@ -531,7 +528,7 @@ int main(void) {
         {0, 680, 1280, 720}, {817, 688, 917, 716}, {911, 683, 947, 719}, {961, 688, 1087, 716},  // the button bar
         {0, 338, 1290, 720},                                                    // the panel
     };
-    float qsx[6], qsy[6];
+    float qsx[7], qsy[7];
     fm = fresh;
     for (int k = 0; k < 4; k++) frame_menu(quest, 5, qsx, qsy);
     assert(all_(0, 5, true) && qsy[0] == 0 && qsy[1] == H && qsy[4] == H);
@@ -539,31 +536,64 @@ int main(void) {
         frame_menu(quest, 6, qsx, qsy);
         assert(all_(0, 5, true) && !sc[5] && qsy[0] == 0 && qsy[1] == H && qsy[2] == H && qsy[3] == H && qsy[4] == H);
     }
+    // ...and the same panel drawn as several pieces (the user's second log: group 0..1292 x 338..720, no one piece of
+    // it full width), its right part over the buttons: the panel's pieces, shown as drawn, never take the bar along
+    const float quest2[][4] = {
+        {0, 0, 490, 82},
+        {0, 680, 1280, 720}, {817, 688, 917, 716}, {911, 683, 947, 719}, {961, 688, 1087, 716},
+        {0, 338, 640, 720}, {640, 338, 1292, 720},
+    };
+    fm = fresh;
+    for (int k = 0; k < 4; k++) frame_menu(quest2, 5, qsx, qsy);
+    assert(all_(0, 5, true) && qsy[1] == H);
+    for (int k = 0; k < 3 * UI_SCALE_EDGE_HOLD; k++) {
+        frame_menu(quest2, 7, qsx, qsy);
+        assert(all_(0, 5, true) && !sc[5] && !sc[6] && qsy[0] == 0 && qsy[1] == H && qsy[2] == H && qsy[4] == H);
+    }
+    // ...and a button that appears in the bar later (inside the bar and the panel) goes with the bar
+    const float quest3[][4] = {
+        {0, 0, 490, 82},
+        {0, 680, 1280, 720}, {817, 688, 917, 716}, {911, 683, 947, 719}, {961, 688, 1087, 716},
+        {0, 338, 640, 720}, {640, 338, 1292, 720}, {1169, 688, 1225, 716},
+    };
+    float q3x[8], q3y[8];
+    frame_menu(quest3, 8, q3x, q3y);
+    for (int k = 0; k < 3 * UI_SCALE_EDGE_HOLD; k++) {
+        frame_menu(quest3, 8, q3x, q3y);
+        assert(all_(0, 5, true) && !sc[5] && !sc[6] && sc[7] && q3y[7] == H && q3y[1] == H);
+    }
 
-    // the title screen (title_idle, 1280x800, frames 650-654): the logo (a window on its own) shows first, then the
-    // version and the copyright in the corners and the lines over them, then the menu. The logo is a backdrop: with it
-    // in the group every piece was left as drawn after the edge hold (the corners and the lower lines jumped back 1.5 s
-    // in) and the menu was pulled to the edge for a frame. Now the version keeps the top edge, and the menu goes with
-    // the lines under it and the copyright to the bottom edge, for good.
+    // the title screen (title_idle, 1280x800, frames 650-657, XCDE_UI_SCALE_TRACE): the logo (a window on its own)
+    // shows first, then the version and the copyright in the corners, then the menu row by row (New Game ... Exit to
+    // desktop), then Event Theatre and the line under it, then Extra Story. The logo is a backdrop: with it in the group
+    // every piece was left as drawn after the edge hold (the corners jumped back 1.5 s in). The lines under the menu
+    // linked it to Extra Story, in the edge band, and the menu, drawn as is while it faded in, jumped down to the
+    // bottom edge (16:10, in play). Now the corners keep their edges and the menu with its lines stays as drawn.
     const float title_scr[][4] = {
         {183.6f, -0.8f, 1096.3f, 462.8f},                                       // 0 the logo
         {994, 0, 1280, 108}, {1158, 13, 1201, 41}, {1204, 9, 1267, 43},        // 1-3 the version's plate, its text
         {680, 640, 1280, 720}, {904, 683, 1267, 711}, {891, 688, 907, 706},    // 4-6 the copyright's plate, its text
-        {546, 584, 734, 622}, {492, 622, 788, 650}, {569, 651, 711, 689},      // 7-9 Event Theatre, the line, Extra Story
-        {354, 423, 926, 517}, {571, 408, 709, 446}, {566, 452, 714, 490},      // 10-15 the menu (its glow, the items)
-        {587, 496, 693, 534}, {541, 540, 739, 578}, {566, 450, 606, 490},
+        {354, 423, 926, 517}, {571, 408, 709, 446}, {566, 452, 714, 490},      // 7-9 the menu's glow, New Game, Load
+        {587, 496, 693, 534}, {541, 540, 739, 578}, {566, 450, 606, 490},      // 10-12 Options, Exit, the cursor
+        {546, 584, 734, 622}, {492, 622, 788, 650}, {569, 651, 711, 689},      // 13-15 Event Theatre, the line, Extra Story
     };
     float tsx[16], tsy[16];
     bool t_sc[16];
     float t_y[16];
     f = fresh;
-    frame(title_scr, 1, tsx, tsy);   // (the logo)
-    frame(title_scr, 10, tsx, tsy);  // (the corners and the lines)
-    assert(!sc[0] && sc[1] && tsy[1] == 0 && sc[4] && tsy[4] == H && sc[9] && tsy[9] == H);
-    frame(title_scr, 16, tsx, tsy);  // (the menu: grouped from its second frame, while it fades in)
-    frame(title_scr, 16, tsx, tsy);
+    frame(title_scr, 1, tsx, tsy);   // (650: the logo)
+    frame(title_scr, 7, tsx, tsy);   // (651: the corners)
+    assert(!sc[0] && sc[1] && tsy[1] == 0 && sc[4] && tsy[4] == H);
+    frame(title_scr, 9, tsx, tsy); frame(title_scr, 11, tsx, tsy); frame(title_scr, 11, tsx, tsy);  // (652-654: rows)
+    frame(title_scr, 13, tsx, tsy);  // (655: Exit to desktop)
+    frame(title_scr, 15, tsx, tsy);  // (656: Event Theatre - as drawn from its first frame - and the line)
+    assert(all_(7, 14, false));
+    frame(title_scr, 16, tsx, tsy);  // (657: Extra Story)
+    for (int k = 0; k < 2; k++) {
+        frame(title_scr, 16, tsx, tsy);
+        assert(!sc[0] && sc[1] && tsy[1] == 0 && sc[4] && tsy[4] == H && all_(7, 16, false));
+    }
     for (int i = 0; i < 16; i++) { t_sc[i] = sc[i]; t_y[i] = tsy[i]; }
-    assert(!t_sc[0] && t_sc[1] && t_y[1] == 0 && t_sc[4] && t_y[4] == H && t_sc[9] && t_y[9] == H && t_sc[11] && t_y[11] == H);
     for (int k = 0; k < 3 * UI_SCALE_EDGE_HOLD; k++) {
         frame(title_scr, 16, tsx, tsy);
         for (int i = 0; i < 16; i++) assert(sc[i] == t_sc[i] && (!sc[i] || tsy[i] == t_y[i]));

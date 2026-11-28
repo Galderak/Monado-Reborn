@@ -1989,3 +1989,19 @@ Detalle: `docs/PERFORMANCE_UI.md`. Evidencia: `docs/evidence/2026-11-04-performa
   `title_idle` (the 658 / 703 switches gone), `battle_a` 2600..4000 (the same switches as before, minus the title's),
   `menu_all` to 8460 (8 shots pixel-identical, Quest Log included). Unit tests: the quest panel, the title screen;
   the edge-hold timing case now uses a window of two halves (a one-piece window is a backdrop).
+  **Established pieces keep how they were shown (2026-11-28, later).** The backdrop rule did not hold in play: the
+  title's menu still jumped down a moment after it appeared, and a quest screen's button bar still left the edge after
+  ~1.5 s (its panel there is several pieces, 0..1292 x 338..720, none of them full width). Both are links between a
+  group shown as drawn and a group shown on its edge: the title's menu fades in row by row as drawn, then Event Theatre,
+  the line and Extra Story (in the band) appear under it and pulled it to the bottom edge; the quest panel's pieces,
+  shown after the bar and over it, took the bar along. Now (`ui_scale_frame_begin_dt`, `gst`): a piece drawn as is
+  since it appeared (for `UI_SCALE_FLAT_SET`, out of the band and over no band piece on the HUD; any in a menu) and one
+  on its edge since it appeared are never put in one group, and a group with the former is drawn as is (no edge hold
+  for its pieces). A new piece between the two goes with the pieces drawn as is on the HUD, with the edge's in a menu
+  (a new button in a bar over a panel). A new HUD piece beside (not over) a piece drawn as is since it appeared starts
+  as drawn. Measured at 1280x800: `title_idle` - the menu with Event Theatre and Extra Story stays at its 16:9 place,
+  the version and the copyright at the edges, no switch after the lines' first frames (657 / 658, as they fade in);
+  `battle_a` the same switches and pixels as before (the ring at the palette's centre, shown before the palette, lies
+  over a band piece and still joins it); `menu_all` the same, except the Skill Trees' "L" icon, no longer held at the
+  top edge apart from its switch. Unit tests: the title in its real draw order, the quest panel as pieces, a new
+  button in the bar; the old "joined element follows the group" and title flicker cases now stay as drawn.

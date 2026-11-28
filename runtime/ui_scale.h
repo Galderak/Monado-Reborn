@@ -151,6 +151,7 @@ static inline bool ui_scale_group_anchor(UiScaleGroup *g, const float box[4], fl
 #define UI_SCALE_MAX_ITEMS 768
 #define UI_SCALE_SETTLE 12     // (30 fps frames: 400 ms)
 #define UI_SCALE_EDGE_HOLD 45  // (30 fps frames: 1.5 s)
+#define UI_SCALE_FLAT_SET 2    // (30 fps frames: a piece shown as is, or on its edge, this long keeps that against the other kind)
 #define UI_SCALE_FRAME_MS (1000.0f / 30.0f)
 #define UI_SCALE_MOVES 3  // (moves in the last 6 frames that make a marker)
 // an effect: a box that is a window on its own (across the middle, half the height or more), not still or just shown
@@ -200,6 +201,7 @@ typedef struct {
     float life;      // how long the element has been shown
     float gb[4];     // its group's box (diagnostics: XCDE_UI_EDGE_LOG)
     bool edge_life;  // drawn on the top or bottom edge (edge_ay) every frame since it appeared
+    bool flat_life;  // drawn as is (not scaled) every frame since it appeared
     float org[2];    // (UiScaleItem.org)
     float edge_ay;
     float edge_t;    // how long it has been on that edge without a break
@@ -329,15 +331,38 @@ static inline void ui_scale_frame_begin_dt(UiScaleFrame *f, float w, float h, fl
         band[i] = ui_scale_in_band_(it[i].box, w, h);
     }
     float m_mid = h * 0.017f;  // (12 px: the arts palette's slots are 8 px apart)
-    for (int i = 0; i < n; i++)
-        for (int j = i + 1; j < n; j++) {
-            if (wf[i] || wf[j] || it[i].fx || it[j].fx) continue;
-            if (ui_scale_backdrop_(f, it[i].box, w, h) || ui_scale_backdrop_(f, it[j].box, w, h)) continue;
-            if (f->menu ? !ui_scale_inside_(it[i].box, it[j].box) && !ui_scale_side_(it[i].box, it[j].box, m_mid) :
-                          !ui_scale_near_(it[i].box, it[j].box, band[i] && band[j] ? m : m_mid) && !ui_scale_stacked_(it[i].box, it[j].box, w, h)) continue;
-            int a = ui_scale_find_(parent, i), b = ui_scale_find_(parent, j);
-            if (a != b) parent[b] = a;
-        }
+    // Established pieces keep how they were shown: a group with a piece drawn as is since it appeared (for
+    // UI_SCALE_FLAT_SET or more, out of the edge band) is never joined to one with a piece on its edge since it
+    // appeared, and a group with such a piece is drawn as is. A new piece between the two goes with the pieces drawn as
+    // is on the HUD (those links are made first), with the edge's in a menu (a new button in a bar over a panel). The title screen's menu (drawn as is while it fades in, row by row) was pulled to the bottom
+    // edge when its last row ("Exit to desktop") appeared 6 px over "Event Theatre", which was already there; a
+    // quest screen's panels, shown 1.5 s after its button bar and containing it, pulled the bar off the edge once the
+    // edge hold ran out (16:10: both jumped, in play).
+    static uint8_t gst[UI_SCALE_MAX_ITEMS];  // (per group root: 1 a piece drawn as is, 2 a piece on its edge)
+    for (int i = 0; i < n; i++) {
+        const UiScalePrev *p = it[i].match >= 0 && it[i].match < f->nprev ? &f->prev[it[i].match] : NULL;
+        gst[i] = 0;
+        bool on_band = false;  // (lying over a piece in the edge band: the ring at the arts palette's centre, shown
+                               // before the palette, is the palette's)
+        for (int j = 0; j < n && !on_band && !f->menu; j++)
+            on_band = j != i && band[j] && !wf[j] && !it[j].fx && ui_scale_overlap_(it[i].box, it[j].box) > 0;
+        // (a menu's panels reach into the band - the quest screen's, over its button bar - and are no HUD)
+        if (p && p->flat_life && p->life >= UI_SCALE_FLAT_SET && (f->menu || (!band[i] && !on_band)) && !wf[i] && !it[i].fx)
+            gst[i] |= 1;
+        if (p && p->edge_life && p->life >= UI_SCALE_FLAT_SET && it[i].scaled) gst[i] |= 2;
+    }
+    for (int pass = 0; pass < 2; pass++)
+        for (int i = 0; i < n; i++)
+            for (int j = i + 1; j < n; j++) {
+                if (wf[i] || wf[j] || it[i].fx || it[j].fx) continue;
+                if (ui_scale_backdrop_(f, it[i].box, w, h) || ui_scale_backdrop_(f, it[j].box, w, h)) continue;
+                int a = ui_scale_find_(parent, i), b = ui_scale_find_(parent, j);
+                if (a == b || (pass == 0 && ((gst[a] | gst[b]) & (f->menu ? 1 : 2)))) continue;
+                if (((gst[a] & 1) && (gst[b] & 2)) || ((gst[a] & 2) && (gst[b] & 1))) continue;
+                if (f->menu ? !ui_scale_inside_(it[i].box, it[j].box) && !ui_scale_side_(it[i].box, it[j].box, m_mid) :
+                              !ui_scale_near_(it[i].box, it[j].box, band[i] && band[j] ? m : m_mid) && !ui_scale_stacked_(it[i].box, it[j].box, w, h)) continue;
+                parent[b] = a; gst[a] |= gst[b];
+            }
     for (int i = 0; i < n; i++) { gb[i][0] = gb[i][1] = 1e30f; gb[i][2] = gb[i][3] = -1e30f; }
     for (int i = 0; i < n; i++) {
         int g = ui_scale_find_(parent, i);
@@ -371,6 +396,7 @@ static inline void ui_scale_frame_begin_dt(UiScaleFrame *f, float w, float h, fl
         float ax, ay;
         ui_scale_hud_anchor(gb[g], w, h, &ax, &ay, &inx, &iny);
         bool scaled = !wf[g] && !it[g].fx && ui_scale_group_ok_(f, gb[g], w, h);  // (markers, effects and what is away from the edges: as drawn)
+        if (gst[g] & 1) scaled = false;  // (a group with pieces established as drawn stays so: the title's menu and the lines shown under it after it)
         if (f->menu && scaled) { ay = gb[g][3] <= h * UI_SCALE_MENU_TOP ? 0 : h; iny = false; }  // (a menu: the edge of its band)
         UiScalePrev *o = &next[i];
         for (int k = 0; k < 4; k++) o->box[k] = it[i].box[k];
@@ -405,6 +431,7 @@ static inline void ui_scale_frame_begin_dt(UiScaleFrame *f, float w, float h, fl
                                           (it[i].ay == h && it[i].box[3] > h * (1 - UI_SCALE_EDGE)));
         bool on_edge = it[i].scaled && (it[i].ay == 0 || it[i].ay == h);
         o->edge_life = on_edge && (!p || (p->edge_life && p->edge_ay == it[i].ay));
+        o->flat_life = !it[i].scaled && (!p || p->flat_life);
         o->edge_t = on_edge && p && p->edge_ay == it[i].ay ? p->edge_t + u : 0;
         o->edge_ay = it[i].ay;
         bool small = fabsf(it[i].dx) < 4.0f && fabsf(it[i].dy) < 4.0f;
@@ -412,7 +439,7 @@ static inline void ui_scale_frame_begin_dt(UiScaleFrame *f, float w, float h, fl
         bool kept = !used_edge && on_edge && (!p || p->edge_life || p->edge_t >= UI_SCALE_SETTLE) && (root_edge[ui_scale_find_(parent, i)] & (it[i].ay == h ? 1 : 2)) &&
                     (it[i].still || it[i].match < 0 || small);
         bool agrees = o->scaled && o->ay == it[i].ay;  // (the same edge: a new anchor across it is taken at once)
-        if ((used_edge || kept) && !agrees && !wf[i] && !it[i].fx) {
+        if ((used_edge || kept) && !agrees && !wf[i] && !it[i].fx && !(gst[ui_scale_find_(parent, i)] & 1)) {
             float k = (p ? p->edge_hold : 0) + u;
             if (k <= UI_SCALE_EDGE_HOLD) {
                 o->ax = it[i].ax; o->ay = it[i].ay; o->inx = o->iny = false; o->scaled = true;
@@ -567,8 +594,16 @@ static inline bool ui_scale_frame_anchor(UiScaleFrame *f, const float box[4], fl
                 // GitHub #241: adjacent (within the frame-grouping margin) to an already-scaled HUD element from last
                 // frame or earlier in this frame -> scale immediately on frame 1 instead of popping from 100% on frame 2
                 float m_edge = h * 0.065f, m_mid = h * 0.017f;
+                // (beside a piece drawn as is since it appeared, not over it: it goes with that one - the title's lines under its
+                // menu, each shown a frame after the last; at the edge for that frame, they flickered as they faded in)
+                bool by_flat = false;
+                for (int i = 0; i < f->nprev && !by_flat; i++) {
+                    const UiScalePrev *q = &f->prev[i];
+                    by_flat = q->flat_life && !q->world && !q->fx && ui_scale_near_(box, q->box, m_mid) &&
+                              ui_scale_overlap_(box, q->box) <= 0;
+                }
                 int near_p = -1;
-                for (int i = 0; i < f->nprev; i++) {
+                for (int i = 0; i < f->nprev && !by_flat; i++) {
                     if (f->prev[i].world || !f->prev[i].scaled) continue;
                     const float *pb = f->prev[i].box;
                     float mg = (band && ui_scale_in_band_(pb, w, h)) ? m_edge : m_mid;
@@ -577,7 +612,9 @@ static inline bool ui_scale_frame_anchor(UiScaleFrame *f, const float box[4], fl
                     if (!ui_scale_hud_group_(u, w, h)) continue;
                     near_p = i; break;
                 }
-                if (near_p >= 0) {
+                if (by_flat) {
+                    res = false;
+                } else if (near_p >= 0) {
                     *ax = f->prev[near_p].ax; *ay = f->prev[near_p].ay; res = true;
                 } else {
                     int near_c = -1;

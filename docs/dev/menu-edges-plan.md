@@ -2,7 +2,7 @@
 
 Status: **done for the main menu, its screens, the System menu and the Load list** (2026-11-27, branch
 `feat/hud-edges-16-10`; see T283 in tasks.md for the rules that came out of the captures). The title screen keeps
-the HUD rules, with its logo as a backdrop (2026-11-28): no jumps. Not checked: the map.
+the HUD rules, with its logo as a backdrop and its menu kept as drawn (2026-11-28): no jumps. Not checked: the map.
 No setting: like the HUD, menus at the edges are automatic on windows taller than 16:9 (user decision, 2026-11-27).
 
 ## Where T283 left things
