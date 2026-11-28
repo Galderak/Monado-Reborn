@@ -5,6 +5,7 @@
 
 #include "../kernel.h"
 #include "nvn.h"
+#include "code_copy.h"
 #include "../settings.h"
 #include "../env_cache.h"  // (last: cached getenv)
 
@@ -696,8 +697,9 @@ static const uint8_t *code_snapshot(uint64_t code, uint32_t const_offset) {
     for (uint32_t i = (uint32_t)h & (SNAP_TAB - 1), n = 0; n < SNAP_TAB; i = (i + 1) & (SNAP_TAB - 1), n++) {
         if (snap_tab[i].h == h && snap_tab[i].len == len) { r = snap_tab[i].p; break; }
         if (!snap_tab[i].h) {
-            if (n > SNAP_TAB / 2 || !(r = malloc(len))) { r = NULL; break; }  // (table full: the live address as before)
-            memcpy(r, (const void *)(uintptr_t)code, len);
+            // (at least NVN_CODE_HEAD_END, zero-filled: exec.c's matchers hash 0x200 bytes from 0x30 - code_copy.h)
+            if (n > SNAP_TAB / 2 || !(r = malloc(nvn_code_copy_size(len)))) { r = NULL; break; }  // (table full: the live address as before)
+            nvn_code_copy_fill(r, (const void *)(uintptr_t)code, len);
             snap_tab[i].h = h; snap_tab[i].len = len; snap_tab[i].p = r;
             snap_bytes += len;
             snap_n++;

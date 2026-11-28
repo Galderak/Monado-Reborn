@@ -1881,3 +1881,157 @@ Detalle: `docs/PERFORMANCE_UI.md`. Evidencia: `docs/evidence/2026-11-04-performa
 - [x] T282 PR #247 final review: PLAY/precompile save pending settings before the runtime reads `xcde.ini`; clearing the
   cache removes loose `.spv` files and stale footer text and is disabled during a run; `XCDE_GLSL_DIR` is read as UTF-8
   and a file path there is treated as no override directory.
+- [ ] T283 **HUD at the screen edges on 16:10 windows.** At 16:10 the scene fills the window but every UI draw stays
+  in the centred 16:9 box, 40 px from the top and bottom at 1280x800. Now the HUD groups on the top or bottom edge (the
+  minimap, party list, hints, arts palette, dialogue bar) move out to the window's edge, using the same groups and
+  anchors as the HUD size (#121): `ui_scale_edge_shift` in `runtime/ui_scale.h`, applied in `exec.c` before the HUD-size
+  step, with the scissor and the frosted-backdrop copy (now scale plus offset, its blit clipped to the window texture).
+  Menus stay in the box. Vertical only; wider windows are unchanged. The load-screen fade keeps an already-held 16:10
+  shape (`device.c`, `XCDE_LOAD_HOLD=0` turns it off), so the area-switch black screen fills the window and does not
+  fall back to a 16:9 box. No setting: it is automatic on windows taller than 16:9 (nothing moves at 16:9 or wider);
+  `XCDE_UI_EDGES=0` turns it off for A/B captures only. Unit tests: `test_ui_scale` (shift, grouping, fold, backdrop
+  origin).
+  **Tall view (16:10 camera).** The target reticle sat about 25 px left of and 12 px below the enemy at 1280x800, with or
+  without the edge shift: the widened camera kept its vertical field of view, so the 16:10 scene was 16:9 with the
+  sides cut off (zoomed by 16/9 / 1.6), while the game places its markers with its own 16:9 projection. A game-code
+  patch at `0x70006f822c` (`str s0, [x19, #0x4c4]`, the camera's vertical angle; `games/xcde/patches.py`) calls
+  `xcde_scene_fov`, which widens the vertical angle for the cameras `vk_scene_aspect` just widened under 16:9 so the
+  16:9 horizontal view is kept (40.0 -> 44.0 degrees at 16:10; `output_scale_tall_fov` in `runtime/nvn/output_scale.h`,
+  tested in `test_output_scale`). The markers then land on what they mark, as on ultrawide. `XCDE_TALL_VIEW=0` gives the
+  old view. New GAMELIB_ID: the launcher rebuilds the game code once.
+  Checked with hidden scripted runs (`LARECOMP_WINDOW=1280x800`, `scripts/drive_env.sh` with `DRIVE_EXE=build/xcde.exe`
+  for the release runtime): `load_a`, `battle_a` (also at 1280x720 and with `XCDE_UI_EDGES=0` / `XCDE_TALL_VIEW=0`),
+  `menu_x`, and a tour warp from Gaur Plain to Colony 9. Left: check in play at 1920x1200, dialogue, the Location popup,
+  a cutscene, and the equipment menu's 3D character preview.
+  **Battle HUD jumping up and back (fixed).** At a battle's start the game draws a ring that zooms in from past the frame
+  (one draw, window-sized, ~25 frames). It joined the HUD's groups, made the arts palette and the bottom text row one
+  "window" group (not scaled), and the row, which had just appeared and so was not held, lost its bottom anchor: up by
+  the 16:10 band for 25 frames, then back (the palette for 3 frames, once its 12-frame hold ran out). Found with
+  `XCDE_UI_SCALE_TRACE` on `battle_a`. `ui_scale.h`: an effect (`ui_scale_is_fx_`: window-sized on its own and not
+  still) joins no group and is left as drawn; and an edge hold: a still or new piece in the top or bottom band keeps its
+  edge anchor for up to `UI_SCALE_EDGE_HOLD` (45) frames while its group disagrees, even when young. Unit tests (the
+  traced ring, the hold) in `test_ui_scale`; re-checked in `battle_a` at 1280x800 (also HUD size 75 %), 1280x720 and
+  `load_a` (field unchanged).
+  **At the FPS option's 60 / 120 the palette still flicked up and back.** The game runs its UI at that rate, and
+  every hold counted frames: at 120 fps they were 4x shorter. Traced with the player's settings (`XCDE_INI`, fps 120,
+  the route's frames x4): after the ring the game holds a still glow (398,118-882,602) for 12 frames (100 ms); not
+  moving, it was no effect, grouped with the young palette and made it a "window" for those frames. Now the holds
+  are game time counted in 30 fps frames (`ui_scale_frame_begin_dt`; exec.c `ui_frame_ms`: 1000 / the FPS option per
+  frame, as the game steps its UI by that per frame - not the clock, which a hitch or a traced run stretches; the
+  clock only for unlimited), a window-sized draw shown for less than `UI_SCALE_SETTLE` (400 ms) is an effect too, and
+  the "menu open" checks (#97 `menu_open`, #121 `ui_menu`) are 4 frames of 30 fps (16 at 120). Unit tests: the traced glow at 120 fps, the
+  edge hold at 120 fps.
+  **The battle's "Chance" banner jumped up and back (fixed 2026-11-27).** Seen in play (1920x1200, 30 and 120 fps), not
+  in the scripted battle, which never shows it. Found with a new real-play log, `XCDE_UI_EDGE_LOG=1` (exec.c: a line
+  whenever a lower-half HUD piece switches between the bottom anchor and none, with its grouping state, plus the menu
+  checks and the 16:10 band; cheap, off by default; the launcher's `xcde_env.ini` can set it). The banner (392,445-762,517
+  of 1280x720) sits about 40 px over the palette's slots: (1) on its first frame it was farther from the palette than a
+  piece away from the edges may be from its group, so it was drawn at its 16:9 place; (2) it slides in by a few pixels,
+  which made it, and the text in it, a "marker"; (3) sparks around it made the bottom group 360+ px tall, a "window",
+  and the edge hold only covered pieces in the edge band. `ui_scale.h`: `ui_scale_banner_` (wide, across the middle,
+  lower half, above the band) / `ui_scale_stacked_` (a banner within 47 px over a bottom-band piece joins its group, in
+  the grouping and on a piece's first frame); a banner, and a marker inside one, is never a marker; the edge hold also
+  covers a banner, and a piece in it, while a piece under it is drawn on the bottom edge, even after a move under 4 px
+  (a first version held every piece on the bottom-centre anchor and kept the title screen's menu low for 1.5 s). The
+  palette itself never left the edge in the logged fights. Unit tests: the logged banner (first frame, slide, sparks), a
+  narrow piece at the same place (not pulled), the title menu (not held).
+  **The "!" badges over the arts (and the slots, the selector) jumped too** (second log, 60 fps): new pieces on the
+  bottom edge from their first frame (the badges, pulsing; the slot icons as the palette is rebuilt), so no settle
+  time, above the band, so no edge hold, while a tall burst over them made the group a window for a few frames; and the
+  slot selector, in the band but sliding, so not held. The hold is now general: a piece above the band that has been on
+  the edge since it appeared (`edge_life`) keeps it while its group still has a band piece drawn there, unless it moved
+  4 px or more (this replaces the banner-only hold); a band piece is held while moving too. The title menu starts as
+  drawn, so it is not held. Unit tests: the badges under a burst, the sliding selector, the title menu pulled to the
+  edge for a frame. Left in the log: an art name over the palette, drawn as is for 6 frames and then on the edge for 2
+  (once), and fast-moving popups. Title screen (not a menu by the backdrop check): for one frame its whole layout is a
+  bottom group, and the hints and the prompt in the band then keep the edge for 1.5 s (as before); now the menu line
+  that appeared on that frame stays down with them. For the menu work (menu-edges-plan.md).
+  **The "!" badges still jumped (third log): they were "markers".** The badges are tall pieces over two slots
+  (476,390-630,570 and 645,390-811,570) that wobble by half a pixel every other frame; after three such moves they
+  counted as markers in the world, which are never moved, so each one appeared on the edge and then jumped to its 16:9
+  place. The slots' glows did the same (two draws 4 px apart matched each other). A marker must now also have gone
+  more than 6 px of 720 from where it appeared (`UiScaleItem.org`): a marker following the camera travels, a wobbling
+  badge does not. And a piece on the edge for `UI_SCALE_SETTLE` without a break is held like one on it since it
+  appeared (`edge_t`: the ring at the palette's centre, shown all battle, dropped under a burst). Unit tests: the
+  wobbling badges, the centre ring under a burst longer than the settle time.
+  **Menus at the screen edges (2026-11-27)**, per [menu-edges-plan.md](menu-edges-plan.md). On 16:10 a menu's draws
+  (while `ui_menu`) go through the grouping too, with their own frame state (`UiScaleFrame.menu`, exec.c
+  `ui_scale_element(..., menu)`), at the game's size (no HUD size, no Hide HUD). Menu rules (`ui_scale_menu_group_`):
+  a group moves to the edge only if it lies within the top 13 % / bottom 11 % - the title bar, the button bar, the
+  description line over it; panels, lists, the stat tabs and windows stay. A menu's pieces group by containment
+  (`ui_scale_inside_`) or side by side in a row (`ui_scale_side_`), never by nearness: its panels touch its bars (the
+  stats panel ends at 682, the button bar starts at 680) and grouped by nearness nothing moved. A piece spanning the
+  whole height is a backdrop (`ui_scale_menu_backdrop_`: the main menu's layer and its left panel) and groups with
+  nothing. The L / R character switch stays whole at its place (its portraits' element reaches to 178; the "L" icon
+  beside it moved alone before the side-by-side rule). A menu opened again starts from a clean frame state (the main
+  menu's title bar matched the Load screen's from 800 frames before and stayed in the box for a frame). Checked at
+  1280x800 (`menu_all`: title, Load list, main menu, Change Equipment, Skill Trees, Arts, System menu; the opening and
+  a close with B): the bars at the edges from the menu's first frame, nothing split. Left as is: the money / play time
+  block at the main menu's top right (it reaches out of the band; whole). Not done: the title screen (treated as HUD,
+  no backdrop), the map, menus at 60 / 120 fps in play. Unit tests: the Equipment / System boxes, a menu's first
+  frame, the glow over the title bar, backdrops.
+  **Boot crash in the shader replacements (fixed 2026-11-27).** Twice in play the game crashed at boot (frame 7, "read
+  of address ...000"): exec.c's replacement matchers (bloom prefilter and tent, GTAO, character light, TMAA) hash 0x200
+  bytes from 0x30 of a shader's registered copy (objects.c `code_snapshot`, T240), which for a small shader is as short
+  as 0x80 bytes - read past its end, off the heap when it ended at a page. The copy is now at least 0x230 bytes, zeros
+  after the code (`runtime/nvn/code_copy.h`): a short shader hashes the same every run and matches no replacement.
+  Unit test: `test_code_copy`.
+  **Backdrops: the quest screen and the title screen (2026-11-28).** Real play (1920x1200, `XCDE_UI_EDGE_LOG`): on a
+  quest screen the button bar dropped from the bottom edge to its 16:9 place 1.5 s after opening, every time; on the
+  title screen the version, the copyright, Event Theatre and Extra Story did the same 1.5 s after the menu appeared,
+  and the menu itself was pulled to the edge for one frame. Both were a big layer grouped with the edge pieces, which
+  made the group a "window": held on the edge for `UI_SCALE_EDGE_HOLD`, then dropped. The backdrop rule
+  (`ui_scale_backdrop_`, was `ui_scale_menu_backdrop_`) now covers them: in a menu, a piece spanning the whole width
+  and reaching out of the band (the quest screen's lower panel, 0..1290 x 338..720) as well as the whole height; on
+  HUD frames, one piece that is a window on its own (the title's logo, 184..1096 x -1..463). A backdrop joins no
+  group. The title screen now keeps one layout from the menu's second frame: the version at the top edge; the menu
+  with the lines under it and the copyright at the bottom edge (40 px of 720 lower than 16:9). Checked at 1280x800:
+  `title_idle` (the 658 / 703 switches gone), `battle_a` 2600..4000 (the same switches as before, minus the title's),
+  `menu_all` to 8460 (8 shots pixel-identical, Quest Log included). Unit tests: the quest panel, the title screen;
+  the edge-hold timing case now uses a window of two halves (a one-piece window is a backdrop).
+  **Established pieces keep how they were shown (2026-11-28, later).** The backdrop rule did not hold in play: the
+  title's menu still jumped down a moment after it appeared, and a quest screen's button bar still left the edge after
+  ~1.5 s (its panel there is several pieces, 0..1292 x 338..720, none of them full width). Both are links between a
+  group shown as drawn and a group shown on its edge: the title's menu fades in row by row as drawn, then Event Theatre,
+  the line and Extra Story (in the band) appear under it and pulled it to the bottom edge; the quest panel's pieces,
+  shown after the bar and over it, took the bar along. Now (`ui_scale_frame_begin_dt`, `gst`): a piece drawn as is
+  since it appeared (for `UI_SCALE_FLAT_SET`, out of the band and over no band piece on the HUD; any in a menu) and one
+  on its edge since it appeared are never put in one group, and a group with the former is drawn as is (no edge hold
+  for its pieces). A new piece between the two goes with the pieces drawn as is on the HUD, with the edge's in a menu
+  (a new button in a bar over a panel). A new HUD piece beside (not over) a piece drawn as is since it appeared starts
+  as drawn. Measured at 1280x800: `title_idle` - the menu with Event Theatre and Extra Story stays at its 16:9 place,
+  the version and the copyright at the edges, no switch after the lines' first frames (657 / 658, as they fade in);
+  `battle_a` the same switches and pixels as before (the ring at the palette's centre, shown before the palette, lies
+  over a band piece and still joins it); `menu_all` the same, except the Skill Trees' "L" icon, no longer held at the
+  top edge apart from its switch. Unit tests: the title in its real draw order, the quest panel as pieces, a new
+  button in the bar; the old "joined element follows the group" and title flicker cases now stay as drawn.
+  **A menu's row is never kept apart (2026-11-28, later).** Play: on a quest screen the "Y" of "Y Categories" (top
+  right) sat higher than its label. The icon, shown first in the top band, took the top edge alone; its label came
+  inside a panel reaching out of the band and stayed as drawn; once both were established the rule above kept them
+  apart for good (before it, the icon dropped back after the edge hold). Side-by-side links in a menu
+  (`ui_scale_side_`) are now never refused: the row goes with its label, as drawn, a few frames after the panel shows.
+  `menu_all` to 8460 unchanged (switches and 8 shots). Unit test: the "Y Categories" row.
+  **A menu row's background drawn without a size (2026-11-28, later).** Play, after the row fix: the quest screen's
+  "Y Categories" row still split - the icon and "Categories" at the top edge, the row's pill and "Current" lower.
+  Traced (`menu_all` f 7060, `XCDE_UI_SCALE_TRACE`): the pill is drawn from constants (boxes of no size at points
+  799,57 / 827,59 / 940,60), which started the speech-bubble rule (GitHub #153), so it and the text after it were left
+  as drawn. In a menu, a box of no size whose point lies on a small piece (at most 1 % of the frame) moved to its edge
+  last frame now takes that piece's anchor and starts no bubble; otherwise as before (a party card's outline has a
+  point on the title bar: grouped with it, it went up with the bar). `menu_all` to 8460: the same switches, every shot
+  the same except the Quest Log's, now one row at the top edge. Unit test: the row as traced.
+  **The quest list from the field (2026-11-28, open).** Play (60 fps): the quest list opened from the field (ZR, then
+  d-pad down) showed its "Y Categories" row at its 16:9 place for about a second, then at the top edge; closing, back
+  to 16:9 - with no switch line in the edge log. Not reproduced: `tests/routes/quest_field.txt` (30 fps) and
+  `quest_field60.txt` (60 fps, `XCDE_INI` with `fps = 60`, frames doubled) put the row at the top edge from its first
+  frame (60 fps; the menu check turned on 6 frames before it) - at 30 fps it stayed at 16:9 throughout. Likely: in play
+  the row is drawn before the menu check turns on, by the HUD's rules, and the hand-over between the two frame states
+  switches no piece in either. `XCDE_UI_EDGE_LOG` now also traces the draws near the top and bottom edges for
+  `4 * menu_win + 120` frames after each menu check change (`[ui-scale]` lines ending in `hud` / `menu`).
+  **A menu row sliding out (2026-11-28, later).** The user's traced play (`6a74e0f`, four openings) placed the row at
+  the top edge from its second frame on every opening; the opening jump was not reproduced (also not with DLSS, the
+  portable's exe, at 1920x1200 / 60 fps). The close was: `quest_field60` with `XCDE_UI_SCALE_TRACE=5795,40` shows the
+  row sliding left a few px a frame as the screen closes, its pieces flipping between the top edge and 16:9 every
+  frame - taken for a world marker (moved, same size, travelled), and its pill's points (matched against last frame's
+  icon within 4 px) missing it. Now no piece of a menu is a marker, and a sizeless draw's point matches within 12 px.
+  `quest_field60` close: the row whole at the top edge until it fades; `menu_all` to 8460 pixel-identical.
+  Unit test: the row sliding out.

@@ -69,6 +69,20 @@ def _scene_aspect(gen, addr):
 PATCHES[0x70006f7ea0] = Patch(0xbd04c264, _scene_aspect, 'T265', 'store scene projection aspect')
 
 
+# [XCDE] T283: windows taller than 16:9 (16:10). The camera keeps its vertical field of view (+0x4c4, stored just below;
+# times s15 it is the half angle passed to tanf, f_70008b6e98), so a widened aspect under 16:9 cut the sides off: the
+# scene zoomed in by (16/9) / aspect while the game's markers (target reticle, bars over heads) stayed on its 16:9
+# projection and drifted off what they mark. xcde_scene_fov widens the vertical angle instead (the horizontal one of
+# 16:9 is kept) for the cameras xcde_scene_aspect just widened; the projection and the culling (f_70006f6600) both
+# read the stored value.
+def _scene_fov(gen, addr):
+    return ('{ extern uint32_t xcde_scene_fov(uint32_t, uint32_t); '
+            'c->v[0] = xcde_scene_fov((uint32_t)c->v[0], (uint32_t)c->v[15]); ST32(c->x[19] + 0x4c4, (uint32_t)c->v[0]); }')
+
+
+PATCHES[0x70006f822c] = Patch(0xbd04c660, _scene_fov, 'T283', 'str s0, [x19, #0x4c4] - scene vertical field of view')
+
+
 # [XCDE] GitHub #182: targeting reticle screen-bounds clamp. The battle HUD projects the targeted enemy to
 # 1280x720 UI coordinates ([sp+0x30], [sp+0x34]) and clamps to [0, screen_w] x [0, screen_h] (or snaps to
 # 0 / screen_w when behind the camera). On ultrawide / taller aspect ratios, widen those bounds to match

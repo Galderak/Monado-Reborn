@@ -529,3 +529,31 @@ Our async render worker makes these directly relevant:
 | K0NL/B2recomp | Bayonetta 2 (Switch) | ssbu-recomp runtime, NVN -> Vulkan | 36 commits, 57 issues (cloned today) | high: AMD fixes, pacing |
 | SkyRecomp / EoWRecomp | Skyward Sword / Echoes of Wisdom (LAS forks) | LAS | earlier session (lessons_astral_ssbu.md) | low-medium |
 | SuperMarioWonderRecomp | Mario Wonder (Switch) | own | gone (404); DEBUG docs read earlier | (lessons_other_recomps.md) |
+
+## 17. Cross-project technique catalog (added 2026-11-26)
+
+The sources above are all other recomps and native ports. Emulators (Ryujinx, yuzu forks, Dolphin, Cemu, RPCS3,
+Xenia), API translation layers (DXVK, vkd3d-proton) and vendor guidance were never reviewed. A shared catalog that
+covers them lives outside this repository, at `<work dir>\recomp-knowledge\` (a sibling of the repo, not tracked):
+TECHNIQUES.md (techniques by problem, each marked verified / unverified), WORKFLOW.md (reference database, perf
+A/B reports, frame replay) and SOURCES.md (where to verify each topic). Check it before perf, stutter or rendering
+work; record each technique's status for XCDE here.
+
+| Technique (catalog §) | XCDE status |
+|---|---|
+| Frame ahead / sync_ahead (2.1) | *check*: `XCDE_FRAME_LAG` in [objects.c](../../runtime/nvn/objects.c) answers the frame limiter's wait one frame late, off by default, enabled only above 60 fps; its only guard is vertex-cache staging. The TotK recomp's version (totk-pc-recomp, vk_ahead.c, "Frame ahead" in its architecture.md) adds shadow copies, uniform snapshots, readback rules, query patches and a `check` mode that measures what the late wait would race. Those guards are the missing part. |
+| Pipeline precompile from tours (1.1) | *done* (LESSONS_FOR_XC2.md §10) |
+| Graphics pipeline library (1.2) | *check*: mentioned in the runtime, extent not reviewed |
+| Pipeline creations during play as a metric (1.9) | *idea* |
+| Large pages for the guest heap (7.1) | *idea*: not used |
+| Per-pass GPU timestamps (5.2) | *done* (exec.c) |
+| Deterministic replay + frame hashes (10.1) | *done* |
+| Game-API frame capture and offline replay (10.4) | *idea* |
+| A/B performance report (10.5) | *idea* |
+| Async replay: frame bound and submit-time guest copies (2.2) | *check*: xcx-recomp (a TotK fork) found that running the replay ahead needs a bound on frames ahead that counts presents only (it ran 76 frames ahead otherwise) and a copy of uniforms and mirrored pages at the submit call (camera flashes otherwise); with both, 351 fps against 205 synchronous. Whether XCDE's async worker (`backend_async()`) bounds how far the game runs ahead, and what it still reads from guest memory late, is not reviewed. Worth doing before turning `XCDE_FRAME_LAG` on more widely. |
+| OS memory queries and hashing in hot paths (3.6) | *check* (likely fine): xcx-recomp lost up to half its frame rate to `VirtualQuery` per texture (about 0.5 ms a call). XCDE has 13 calls; the ones looked at are a one-time region scan in [framepace.c](../../runtime/hle/framepace.c) and `lazy_commit` in [windows.c](../../runtime/platform/windows.c), which runs only on a chunk's first fault. No per-texture or per-frame call found yet. |
+| Flight recorder for spikes (10.7) | *idea*: XCDE has the hitch sampler (`XCDE_HITCH_SAMPLE`) but no automatic dump with per-frame blocked-time columns and thumbnails. |
+| Console-scheduler model (8.6) | *check*: not reviewed how XCDE's kernel maps guest threads to cores. |
+| Widened camera + UI in a centred 16:9 box (11.1) | *done*: device.c `vk_scene_aspect`, exec.c UI box / `wide_ui` (#97), main_boot.c clamps (#182). |
+| HUD to the screen edges (11.2) | *in progress* (branch `feat/hud-edges-16-10`, 2026-11-26): vertical only (16:10), HUD only (menus stay in the box), grouped by draw boxes (`ui_scale.h`, shared with the HUD size), automatic on frames taller than 16:9, no setting (`XCDE_UI_EDGES=0` for A/B); load screen keeps the 16:10 shape (`XCDE_LOAD_HOLD`). Pitfall fixed 2026-11-27: a window-sized animated effect (the battle-start ring) merged HUD groups into a "window" and the bottom HUD dropped its edge for 25 frames; effects now join no group and an edge anchor is held up to 1.5 s (`ui_scale_is_fx_`, `UI_SCALE_EDGE_HOLD`). Second pitfall: at the FPS option's 120 the game runs its UI 4x as often, so frame-counted holds were 4x shorter - all holds are now times (`ui_scale_frame_begin_dt`). Third pitfall: a popup banner just over the bottom HUD (the "Chance" text, 40 px over the palette) slid in, was taken for a world marker and was too far to group on its first frame - a banner centred over a bottom-band group now joins it (`ui_scale_stacked_`); found only in real play with `XCDE_UI_EDGE_LOG=1`. Menus move too (2026-11-27): their own frame state, only groups lying within the top / bottom band move, pieces group by containment or side by side (never nearness: menu panels touch the bars), full-height pieces are backdrops. xcx-recomp groups by UI node instead and also moves menus. Checked in scripted 1280x800 runs (field, battle, menu, area switch); not yet in play. |
+| Taller than 16:9: grow the vertical view (11.3) | *in progress* (same branch): game-code patch at `0x70006f822c` -> `xcde_scene_fov` keeps the 16:9 horizontal view at 16:10 (Vert+), which puts the reticle back on the enemy; `XCDE_TALL_VIEW=0` for the old view. New GAMELIB_ID. |

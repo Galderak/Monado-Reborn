@@ -35,6 +35,7 @@ run_test test_host_fma -std=gnu11 -w -fno-strict-aliasing tests/native/test_host
 run_test test_log_timestamp -std=gnu11 -Wall -Wextra -Werror tests/native/test_log_timestamp.c runtime/log.c
 run_test test_movie_buf -std=gnu11 -Wall -Wextra -Werror tests/native/test_movie_buf.c
 run_test test_output_scale -std=c11 -Wall -Wextra -Werror tests/native/test_output_scale.c runtime/nvn/output_scale.c -lm
+run_test test_code_copy -std=c11 -Wall -Wextra -Werror tests/native/test_code_copy.c
 run_test test_port_core -std=c11 -Wall -Wextra -Werror tests/native/test_port_core.c -lm
 run_test test_prop_lod -std=c11 -Wall -Wextra -Werror tests/native/test_prop_lod.c runtime/hle/graphics.c -lm
 run_test test_render_policy -std=c11 -Wall -Wextra -Werror tests/native/test_render_policy.c
