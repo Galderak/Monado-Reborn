@@ -4,7 +4,32 @@ Branch `perf/grass-camera-spin` (off `custom`). Goal (user): hold the FPS cap (6
 with the grass draw distance at Ultra; a proper code fix, no quick hacks; headless test runs of about 1 minute each,
 no long runs.
 
-## Third session (2026-11-28 evening): read this first
+## Fifth session (2026-11-28, night): upstream merged - read this first
+
+- `main` = upstream `4e1a943` (draw batching / MDI, scoped barriers, EDS3, discard passes without attachments, repeat-draw
+  fast path, per-stage descriptor reuse, PGO refresh, collision BVH, FSR4). Merged into `custom` (`88b7d22`), then
+  here (`508bce0`). Four rename/hoist fixes for upstream's new paths are in that merge commit's message
+  (descriptor reuse generation on redirect, fast path and MDI look-ahead vs pending slices, `pass_is_discard` / `open_rt`
+  in `RnCtx`).
+- **All numbers below are from before the merge.** Upstream claims 79 -> 107 fps on its own: re-measure before the
+  next optimisation (and with upstream's PGO: no `llvm-profdata` here, so the verification game library
+  `build/gb_test3/lasgame.dll`, id `7ee336c335c45ef7`, was built with the portable's older indexed profile).
+- **Routes:** the title flow takes longer with the portable's saves of 2026-11-28 (autosave at Jabos Rock, 17:47).
+  `load_spin_slot2` is re-timed for deterministic runs (save list ~1760, Gaur Plain by ~2450, spin from 2600).
+  `load_stand_slot2` / `load_standspin_slot2` (real-time, visible) are NOT re-timed: probe them before use.
+  Deterministic field captures run at ~5-8 fps: frame 2850 takes ~2.5 min.
+- **Verified (deterministic, `load_spin_slot2`, frames 2550 / 2700 / 2850, Ultra):** rename + hoist engage (32,768
+  writers renamed, all hoisted); `XCDE_GRASS_NATIVE=check` 0 differences (~457,000 writes a frame); pictures correct
+  (Shulk and Reyn normal, no black grass).
+- **New: captures are no longer identical run to run.** Switches off vs check mode (which draws the same) differ in
+  1.5-1.9 % of pixels, almost all by a few levels, as sparse specks in the near grass; switches on vs off differ the
+  same way. Before the merge the same comparison was pixel-identical. Likely one of upstream's new draw paths (MDI,
+  fast path, #261 async draw skip): bisect with their switches (`XCDE_MDI_BATCH=0`, `XCDE_FAST_DRAW=0`) before using
+  pixel identity as the rename/hoist check again.
+- Native tests on Windows: see GOTCHAS for the environment-only failures (objidl `-Werror`, `test_prop_lod`,
+  shaderc DLL path).
+
+## Third session (2026-11-28 evening)
 
 **The numbers further down were measured in the wrong place.** `load_spin_slot2` presses the Load menu at fixed
 frames; in real-time runs it loaded the autosave (a canyon on Bionis' Leg), only the deterministic captures reached
