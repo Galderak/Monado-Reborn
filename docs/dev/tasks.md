@@ -1955,6 +1955,21 @@ Detalle: `docs/PERFORMANCE_UI.md`. Evidencia: `docs/evidence/2026-11-04-performa
   badge does not. And a piece on the edge for `UI_SCALE_SETTLE` without a break is held like one on it since it
   appeared (`edge_t`: the ring at the palette's centre, shown all battle, dropped under a burst). Unit tests: the
   wobbling badges, the centre ring under a burst longer than the settle time.
+  **The "!" badges and the palette's right half still jumped (2026-11-29, 120 fps).** Reproduced in real-time runs of
+  `tests/routes/boot_battle_arts.txt` (slot 2 of `save/`, `XCDE_INI` with fps 120, 1280x800, `XCDE_UI_EDGE_LOG=1`,
+  `XCDE_UI_SCALE_TRACE`); frame lag on or off made no difference. The traces were replayed offline through `ui_scale.h`
+  (the old header gives the game's decisions) to test each change: the palette's right slots are drawn first, at 16:9
+  on the palette's first frame, which cost them `edge_life` and let an effect drawn as is take them (`UiScaleGhost`:
+  a piece gone while established on an edge comes back there; a new piece takes a scaled neighbour's anchor unless the
+  two are a window; `edge_t >= UI_SCALE_SETTLE` also counts as edge-established; a piece drawn as is for under
+  `UI_SCALE_FLAT_SET` keeps `edge_life`); a badge with its glow made the bottom group a "window" (on the bottom edge, a
+  group reaching no higher than `UI_SCALE_STACK_TOP` is a window only with a piece `UI_SCALE_WINDOW_PIECE` tall); a new
+  badge touching a marker drawn as is went with it (`ui_scale_rests_on_`, frame_begin pass -3..-1 and the first-frame
+  rule, above the edge band only); damage numbers stepping at 30 fps were no markers at 120 (moves counted over 6
+  frames of 30 fps, `UiScaleFrame.u`). Palette switches a fight 128-185 -> 0 in play runs. Left: an enemy standing
+  still just over the palette (its markers chained to a badge's glow) can pull a badge off the edge; the party list and
+  a mid-height popup on the right still switch corners sometimes (as before). Unit tests: the palette shown again, a
+  badge with its glow, a badge beside a marker, a damage number at 120 fps.
   **Menus at the screen edges (2026-11-27)**, per [menu-edges-plan.md](menu-edges-plan.md). On 16:10 a menu's draws
   (while `ui_menu`) go through the grouping too, with their own frame state (`UiScaleFrame.menu`, exec.c
   `ui_scale_element(..., menu)`), at the game's size (no HUD size, no Hide HUD). Menu rules (`ui_scale_menu_group_`):

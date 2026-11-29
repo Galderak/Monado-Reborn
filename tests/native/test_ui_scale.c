@@ -639,6 +639,72 @@ int main(void) {
         for (int i = 0; i < 16; i++) assert(sc[i] == t_sc[i] && (!sc[i] || tsy[i] == t_y[i]));
     }
 
+    // the arts palette in battle at the FPS option's 120 (XCDE_UI_SCALE_TRACE, real-time runs of boot_battle_arts at
+    // 1280x800, frame lag on), in draw order: the help line, the slots right of the centre, then left, the talent art,
+    // the selector, the slots' rings, the centre ring (the one piece in the edge band besides the talent art)
+    const float pal_rt[][4] = {
+        {-1, 640, 639, 720}, {496, 680, 944, 711},                                              // 0-1 the "Warning" strip, the help line
+        {884, 578, 940, 634}, {820, 578, 876, 634}, {756, 578, 812, 634}, {692, 578, 748, 634}, // 2-5 slots right of the centre
+        {532, 578, 588, 634}, {468, 578, 524, 634}, {404, 578, 460, 634}, {340, 578, 396, 634}, // 6-9 slots left of it
+        {608, 624, 672, 688}, {620, 636, 660, 676},                                             // 10-11 the talent art
+        {608, 516, 672, 580}, {620, 528, 660, 568}, {600, 508, 680, 588},                       // 12-14 the selector
+        {744, 566, 824, 646}, {456, 566, 536, 646}, {680, 566, 760, 646}, {520, 566, 600, 646}, // 15-18 the rings
+        {588, 550, 692, 654},                                                                   // 19 the centre ring
+        {456, 371, 616, 530}, {378, 292, 693, 606},                                             // 20-21 a "!" badge, its glow
+        {540, 326, 585, 370},                                                                   // 22 a marker over it (still)
+    };
+    float prx[24], pry[24];
+    // shown again (after a battle, a menu, a talent art): the slots right of the centre, drawn before anything they go
+    // with, are on the bottom edge from their first frame (they were at their 16:9 place for it: a flash)
+    f = fresh;
+    for (int k = 0; k < 80; k++) frame_dt(pal_rt, 20, prx, pry, dt120);  // (established: UI_SCALE_SETTLE of 30 fps)
+    assert(all_(0, 20, true));
+    for (int k = 0; k < 40; k++) frame_dt(pal_rt, 2, prx, pry, dt120);  // (the palette hidden)
+    frame_dt(pal_rt, 20, prx, pry, dt120);
+    assert(all_(2, 20, true));
+    for (int i = 2; i < 20; i++) assert(pry[i] == H);
+    // a "!" badge and its glow ring over the palette: the group is 363+ px tall, a "window" by size - the badge, its
+    // glow and the slots under them dropped to 16:9 and back as it pulsed. Now they stay on the bottom edge
+    for (int k = 0; k < 40; k++) {
+        float d = (k & 4) ? 6.0f : 0.0f;  // (pulsing: the badge grows by 6 px a side, its glow by 12)
+        float pb[24][4];
+        memcpy(pb, pal_rt, sizeof pal_rt);
+        pb[20][0] -= d; pb[20][1] -= d; pb[20][2] += d; pb[20][3] += d;
+        pb[21][0] -= 2 * d; pb[21][1] -= 2 * d; pb[21][2] += 2 * d; pb[21][3] += 2 * d;
+        frame_dt((const float (*)[4])pb, 22, prx, pry, dt120);
+        assert(all_(2, 22, true) && pry[20] == H && pry[21] == H && pry[5] == H);
+    }
+    // ...and a badge shown beside a marker drawn as is over it (an enemy's, standing still): on the edge from its first
+    // frame - it took the marker's state for its first frames, at 16:9, then went down to the palette
+    f = fresh;
+    float mk[24][4];
+    memcpy(mk, pal_rt, sizeof pal_rt);
+    memcpy(mk[20], pal_rt[22], sizeof mk[20]);  // (the marker in place of the badge, first)
+    for (int k = 0; k < 40; k++) frame_dt((const float (*)[4])mk, 21, prx, pry, dt120);
+    assert(all_(0, 20, true) && !sc[20]);
+    memcpy(mk[21], pal_rt[20], sizeof mk[21]);  // (the badge)
+    for (int k = 0; k < 12; k++) {
+        frame_dt((const float (*)[4])mk, 22, prx, pry, dt120);
+        assert(all_(0, 20, true) && !sc[20] && sc[21] && pry[21] == H);
+    }
+    // a damage number just over the palette steps up every 4th frame at 120 fps (the game animates it at 30): counted
+    // in frames it never made a marker and went with the palette under it, between the edge and its place
+    f = fresh;
+    float dn[24][4];
+    memcpy(dn, pal_rt, sizeof pal_rt);
+    for (int k = 0; k < 40; k++) frame_dt((const float (*)[4])dn, 20, prx, pry, dt120);
+    dn[20][0] = 473; dn[20][1] = 498; dn[20][2] = 525; dn[20][3] = 562;
+    int dn_flips = 0;
+    bool dn_last = false;
+    for (int k = 0; k < 64; k++) {
+        if (k && k % 4 == 0) { dn[20][1] -= 3; dn[20][3] -= 3; }
+        frame_dt((const float (*)[4])dn, 21, prx, pry, dt120);
+        assert(all_(0, 20, true));
+        if (k > 0 && sc[20] != dn_last) dn_flips++;
+        dn_last = sc[20];
+    }
+    assert(!sc[20] && dn_flips <= 1);  // (a marker once it travelled: left as drawn, and stays so)
+
     puts("test_ui_scale: ok");
     return 0;
 }
