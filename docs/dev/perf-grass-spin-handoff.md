@@ -37,6 +37,45 @@ not the reference. Slot 1 loads slower: field up at route frame ~1000; measure r
 - Not done: a visible fullscreen confirmation (turning is clearly under 120 headless), GPU pass profile / CPU sampler of
   the turning case (next step to pick the fix), the D: deploy of this build (needs the new lasgame.dll + re-precompile check).
 
+### Profile of the open field (slot 1, standing / turning, same session)
+
+Presented-frame windows (profilers count presented frames, not route frames): the load anchor varied 3431-4526 between
+runs, so use presented 5600-7000 (in the field for any anchor seen). Runs in `build/bench/runs/p_*`, `c_*`.
+
+**Critical path** (`XCDE_CRIT=5600-7000`, ported this session: `runtime/kernel.c`, `tools/diag/crit_path.py`; the
+recording adds ~0.7 ms a frame), per frame:
+
+| | standing (11.4 ms) | turning (10.5 ms) |
+|---|---|---|
+| presenting thread 0x117 runs (game logic) | 3.75 | 3.39 |
+| presenting thread waits for GPU | 1.60 | 1.55 |
+| render thread 0x101 waits for GPU | 2.66 | 3.95 |
+| render thread waits for the render worker | 2.43 | 0.65 |
+| render thread runs | 0.72 | 0.66 |
+
+Only ~4.6 ms of each frame is CPU work on the path; the rest is guest threads waiting for the GPU (directly or through
+the worker, which itself sits in `vk_wait_seq` ~37 % of its time). No thread is saturated (sampler: 1.5 cores busy;
+t83 0.39 cores, t80 0.35, vk-render 0.22). So: **GPU-bound, plus ~1.8 ms of CPU/GPU taking turns** (GPU busy ~8.9 ms
+in a 10.7 ms frame). `XCDE_FRAME_LAG=1` (off by default) gave only 10.5 / 9.85 ms: something else still makes the
+render thread wait for the GPU each frame (the `nvnSyncWait` path, `objects.c`; which fence is the next question:
+tag the crit host waits with `wait_why`).
+
+**GPU per pass** (`LARECOMP_GPUPROF_AT`, timestamps inflate the frame ~1.5x: 13.6-14.7 ms profiled vs ~8.9 busy;
+shares are what count), standing:
+- One G-buffer-format pass (5 colour targets, vs `72c4e77600`, ~31 draws, 2 segments): **3.4 ms (24 %)**: the Ultra
+  grass draws themselves (the 2958-draw main geometry pass is 1.2 ms). Turning: 3.6 ms.
+- DLSS at native (`tmp_upscale`): 1.5 ms (11 %).
+- Writer passes without attachments (upstream's discard passes, ~30 a frame): 0.9 ms; 72 tiny 64x64 passes: 0.6 ms;
+  depth-only passes (`0c`): ~0.8 ms.
+- Idle gaps inside a frame's submissions: 0.17 ms (the turn-taking is between frames, not inside).
+
+**Candidates** (catalog: 2.7 hidden full waits, 1.x frame ahead (TotK `vk_ahead.c`), 5.3 game LOD tuning):
+1. Find the per-frame GPU wait the render thread still makes with frame lag on (tag crit host waits with the wait
+   reason / guest lr) and make it wait one frame behind: worth up to ~1.8 ms.
+2. Grass draw cost at Ultra: per-draw GPU profile of `72c4e77600` (`XCDE_GPUPROF_VS`), then shader cost (fp16 alpha
+   test, overdraw) or the Ultra density/radius curve (`grass_lod.h`).
+3. Small: fold the 72 tiny passes / discard writer passes.
+
 ## Sixth session (2026-11-29): stale shader cache after the merge
 
 **Next task: re-measure performance after the upstream merge** (none of the numbers below are current), with a fresh
