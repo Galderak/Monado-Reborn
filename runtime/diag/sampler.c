@@ -325,6 +325,26 @@ static void report(void) {
             fprintf(f, "%6.2f %%  %s+%llx  %s  (thread %s)\n", 100.0 * pcs[best[i]].n / (total ? total : 1), exe ? "exe" : "pc",
                     (unsigned long long)(exe ? pc - base : pc), name, th[pcs[best[i]].th].name);
         }
+        // [XCDE] XCDE_SAMPLE_FN=<guest hex>: samples inside that game-library function by host offset from its entry
+        // (the release game library has no line info: compile its unit with -gline-tables-only and the same flags,
+        // then objdump -d -l the function to map offsets to generated lines).
+        if (getenv("XCDE_SAMPLE_FN")) {
+            uint64_t want = strtoull(getenv("XCDE_SAMPLE_FN"), NULL, 16), entry = 0, next = ~0ull, g;
+            lasgame_symbol(0, &g);  // (builds the table)
+            for (size_t i = 0; i < g_nlg; i++)
+                if (g_lg[i].guest == want) { entry = g_lg[i].host; next = i + 1 < g_nlg ? g_lg[i + 1].host : ~0ull; break; }
+            enum { NO = 65536 };
+            static uint64_t hist[NO];
+            uint64_t in = 0;
+            for (uint64_t s2 = 0; entry && s2 < NPC; s2++)
+                if (pcs[s2].n && pcs[s2].pc >= entry && pcs[s2].pc < next && pcs[s2].pc - entry < NO) {
+                    hist[pcs[s2].pc - entry] += pcs[s2].n;
+                    in += pcs[s2].n;
+                }
+            fprintf(f, "\n## inside f_%llx by host offset (%llu samples)\n", (unsigned long long)want, (unsigned long long)in);
+            for (uint64_t o = 0; o < NO; o++)
+                if (hist[o]) fprintf(f, "%llx %llu\n", (unsigned long long)o, (unsigned long long)hist[o]);
+        }
     }
     if (g_callers) {  // [XCDE] time in DLLs by the exe function that called into them, per busy thread
         fprintf(f, "\n## time spent in DLLs, by the calling exe function (per busy thread)\n");

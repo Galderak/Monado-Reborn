@@ -303,3 +303,25 @@ shader, but it means two pass paths in `begin_pass`, and an in-pass barrier stil
    (`tex()` at `dlss.cpp:290`, the tags at 372-386: maybe the depth or HUD resource, or a view format).
 
 Not worth repeating: write-through mirrors, attachment-free writer passes, dropping barriers at the breaks.
+
+## Fourth session (2026-11-28, late): native grass instance loop (T-FOLIAGE-NATIVE)
+
+- Deployed to the portable: the `74a5ff5` exe (vertex cache fix; rename/hoist on via `xcde_env.ini`). Backup of the
+  previous exe + ini: `D:\Recomps\monado-fix-portable\backup-before-vc-span\`. The native grass loop is NOT deployed
+  (it changes the game id: needs the matching `lasgame.dll`, built here in `build/gb_test2/`, id `4ec135239eebd9b8`).
+- `runtime/hle/foliage_build.c` + two patches (`games/xcde/patches.py`, 0x7000660190 / 0x7000660a84): the per-instance
+  loop of `f_700065e9f0` runs natively, instruction-order exact (guest sinf / cosf called once per distinct angle,
+  fused ops as fmaf, tbl as pshufb). `XCDE_GRASS_NATIVE=check` compares every write with the lifted loop: 0 differences
+  in ~457,000 writes a frame over 500+ frames (Gaur Plain, Ultra). `=0` turns it off.
+- Effect so far: render thread t83 0.73 -> 0.49 cores, but the frame barely moved (10.69 -> 10.61 ms median; 9.88
+  with frame lag). t83 is not the limit. Open: `__builtin_cpu_supports("fma")` returns 0 under this toolchain, so the
+  FMA path is unused (`fmaf` library calls are ~12 % of t83): detect with cpuid instead.
+- What limits the frame now is unclear. The main thread t80 (0.65 cores) spends ~30 % in the SDK mutex lock / unlock
+  (`f_70040d58c0`, `f_70040d59b0`: exclusive load/store loops), plus `rt_dispatch`. Next: a critical-path view of
+  t80 / t83 / vk-render per frame (catalog 10.10) before more optimisation.
+- Tools added: sampler `XCDE_SAMPLE_FN=<guest hex>` (samples inside one game-library function by host offset; map
+  offsets by compiling that unit with `-gline-tables-only` and the same flags from `gamebuild.log`, then
+  `objdump -d -l`). Game library build: `gamebuild_stage.py --dest build/gb_res2 --platform windows --link-file
+  build/gamebuild/xcde_imports.a --pgo <portable pgo profdata>`, copy `xcde_imports.a` to
+  `build/gb_res2/build/gamebuild/`, then `gamebuild.py --root D:/Recomps/monado-fix-portable/targets --out
+  build/gb_test2 --resources build/gb_res2` (sandbox off; ~3 min). Bench: `BENCH_GAMELIB=<dll> BENCH_EXE=nat`.

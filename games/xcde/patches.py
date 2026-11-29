@@ -197,6 +197,25 @@ PATCHES[0x7000659ca8] = Patch(0xbd4a71a8, _foliage_radius, 'T-FOLIAGE-DISTANCE',
                           'ldr s8, [x13, #0xa70] - extend fixed 50-unit foliage radius')
 
 
+# T-FOLIAGE-NATIVE: the per-instance grass loop of f_700065e9f0 (0x7000660194..0x7000660a80: fade, bend, tilt,
+# rotation, 3x4 instance matrix into 16 buckets) runs natively (runtime/hle/foliage_build.c) and resumes after it.
+# Half of the game's render thread at Ultra grass as lifted code. The lifted loop stays as the fallback.
+def _foliage_native_entry(gen, addr):
+    return (_plain(gen, addr) + ' { extern _Bool xcde_grass_build(Cpu *c, uint64_t sp, uint64_t list); '
+            'if (xcde_grass_build(c, c->sp, c->x[11])) goto L_xcde_grass_done; }')
+
+
+def _foliage_native_resume(gen, addr):
+    return ('L_xcde_grass_done:; { extern void xcde_grass_check(Cpu *c, uint64_t sp); '
+            'xcde_grass_check(c, c->sp); } ' + _plain(gen, addr))
+
+
+PATCHES[0x7000660190] = Patch(0xbd001fe0, _foliage_native_entry, 'T-FOLIAGE-NATIVE',
+                          'str s0, [sp, #0x1c] - last setup store before the instance loop: run it natively')
+PATCHES[0x7000660a84] = Patch(0xb94033e8, _foliage_native_resume, 'T-FOLIAGE-NATIVE',
+                          'ldr w8, [sp, #0x30] - first instruction after the instance loop: resume label')
+
+
 # Commit a live request once for the whole serial foliage pass. Reuse the
 # game's all-groups rebuild and material-upload paths; never clear live pools.
 PATCHES[0x700067ea80] = Patch(0xa9bc5ff8, _hook_then_original('xcde_foliage_begin'),
