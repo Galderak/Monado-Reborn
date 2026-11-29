@@ -79,9 +79,23 @@ shares are what count), standing:
 
 Frame lag moves the limiter's wait into the window acquire (2 swap textures: T255 `window_reuse.h` waits for the GPU
 of the frame two back), so it gains nothing by itself. **The cause of the GPU idling:** with `LARECOMP_VK_PROF=1`
-the render worker waits **~7 ms a frame on "rename ring"** (`rn_alloc`, exec.c: `RN_RING_SIZE` 32 MB, 8 chunks):
-~67 renamed writers a frame (spans up to 384 KB) wrap the ring onto chunks the GPU still uses, the worker blocks,
-submissions stop, the GPU starves. Next: a ring that holds 2-3 frames (size it from the per-frame use), then measure.
+the render worker waits **~7 ms a frame on "rename ring"** (`rn_alloc`, exec.c), the worker blocks, submissions
+stop, the GPU starves. Not capacity (a 108 MB ring changed nothing: ~0.3 MB written a frame, 2 wraps in ~1000
+frames): `rn_alloc` waited whenever a chunk's last user was an earlier submission still in flight, i.e. ~3 times a
+frame for fresh, non-overlapping bytes in the same 4 MB chunk.
+
+**Fixed (T-STG-RING):** wait only when the head enters a chunk in a new lap (the previous lap's slices). Ring stays
+32 MB (`XCDE_STG_RING_MB` override, shrunk to the room after the heap: ~108 MB with the 3220 MB heap); the rename
+limits are unchanged. Result: 0 ring waits (17 wraps). Deterministic shots old vs new (slot 1, turning, route frames
+1100/1130/1160, 4 wraps in the new run): pixel-identical.
+
+| open field, headless, uncapped | before | fix, lag off | fix, lag on |
+|---|---|---|---|
+| standing median / p99 ms | 10.7 / 12.4 | 9.42 / 11.02 | **8.73 / 10.76** |
+| turning median / p99 ms | 9.8 / 13.2 | 8.45 / 11.29 | **8.06 / 11.13** |
+
+Frame lag now pays ~0.4-0.7 ms; it is off by default upstream (effect corruption #171): a play-test decision.
+Left for 120 standing: ~0.4 ms; p99 ~11 ms in both: candidate (2), the Ultra grass draw cost.
 
 **Candidates** (catalog: 2.7 hidden full waits, 1.x frame ahead (TotK `vk_ahead.c`), 5.3 game LOD tuning):
 1. Find the per-frame GPU wait the render thread still makes with frame lag on (tag crit host waits with the wait
