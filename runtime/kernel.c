@@ -126,9 +126,35 @@ static void crit_state(KThread *t, int st, uint64_t obj) {
     if (g_crit_on && t) crit_add(CRIT_STATE, t->handle, t->crit_waker, st, obj);
 }
 
-void kernel_crit_host(uint32_t cause) {
-    if (g_crit_on && t_cur) crit_add(CRIT_STATE, t_cur->handle, 0, cause ? CS_HOST : CS_RUN, cause);
+// A host wait also carries why (a label such as exec.c's wait_why: interned, written as a "WHY " trailer after the
+// events) and the guest call site: obj = cause | why index << 8 | (guest lr - 0x7000000000) << 32, b = the caller's
+// return address (lr at [x29 + 8]) as the same offset (0xffffffff: outside the game's code).
+static const char *g_crit_whys[255];
+static int g_crit_nwhy;
+static pthread_mutex_t g_crit_why_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t crit_why_index(const char *why) {
+    if (!why) return 0;
+    int n = __atomic_load_n(&g_crit_nwhy, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; i++) if (g_crit_whys[i] == why) return (uint32_t)i + 1;
+    pthread_mutex_lock(&g_crit_why_lock);
+    uint32_t r = 0;
+    for (int i = 0; i < g_crit_nwhy && !r; i++) if (g_crit_whys[i] == why) r = (uint32_t)i + 1;
+    if (!r && g_crit_nwhy < 255) { g_crit_whys[g_crit_nwhy] = why; r = (uint32_t)++g_crit_nwhy; }
+    pthread_mutex_unlock(&g_crit_why_lock);
+    return r;
 }
+static uint32_t crit_guest_off(uint64_t a) { return a >= 0x7000000000ull && a < 0x7100000000ull ? (uint32_t)(a - 0x7000000000ull) : 0xffffffffu; }
+
+void kernel_crit_host_why(uint32_t cause, const char *why) {
+    if (!g_crit_on || !t_cur) return;
+    if (!cause) { crit_add(CRIT_STATE, t_cur->handle, 0, CS_RUN, 0); return; }
+    uint64_t lr = t_cur->cpu.x[30], fp = t_cur->cpu.x[29];
+    // (guest memory is mapped at its own addresses, as in nvnSyncWait's LARECOMP_LOG_SYNC trace of [x29 + 8])
+    uint64_t lr2 = fp >= 0x10000 && (fp & 7) == 0 ? *(uint64_t *)(uintptr_t)(fp + 8) : 0;
+    uint64_t obj = (cause & 0xff) | (uint64_t)crit_why_index(why) << 8 | (uint64_t)crit_guest_off(lr) << 32;
+    crit_add(CRIT_STATE, t_cur->handle, crit_guest_off(lr2), CS_HOST, obj);
+}
+void kernel_crit_host(uint32_t cause) { kernel_crit_host_why(cause, NULL); }
 
 void kernel_crit_present(void) {
     static int parsed;
@@ -164,6 +190,14 @@ void kernel_crit_present(void) {
             fwrite(row, 4, 4, f);
         }
         fwrite(g_crit, sizeof *g_crit, n, f);
+        uint32_t nw = (uint32_t)g_crit_nwhy;  // trailer: "WHY ", count, then each label as u16 length + bytes
+        fwrite("WHY ", 1, 4, f);
+        fwrite(&nw, 4, 1, f);
+        for (uint32_t i = 0; i < nw; i++) {
+            uint16_t len = (uint16_t)strlen(g_crit_whys[i]);
+            fwrite(&len, 2, 1, f);
+            fwrite(g_crit_whys[i], 1, len, f);
+        }
         fclose(f);
         LOG("[crit] %s: %u events, %u threads, presents %llu-%llu%s\n", path, n, nt, (unsigned long long)g_crit_lo,
             (unsigned long long)g_crit_hi, g_crit_n >= CRIT_N ? " (buffer full: the last frames are incomplete)" : "");

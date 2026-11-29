@@ -87,5 +87,6 @@ void kernel_dump_threads(FILE *out);  // [XCDE] watchdog: one line per thread (s
 enum { CRIT_HOST_RQ_FULL = 1, CRIT_HOST_RQ_WAIT = 2, CRIT_HOST_GPU = 3, CRIT_HOST_LIMITER = 4 };
 void kernel_crit_present(void);
 void kernel_crit_host(uint32_t cause);
+void kernel_crit_host_why(uint32_t cause, const char *why);  // (why: a string literal, kept by pointer)
 extern volatile int g_crit_on;
 uint64_t kernel_heap_size(void);  // bytes from HEAP_BASE set by SetHeapSize

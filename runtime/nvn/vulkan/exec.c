@@ -234,7 +234,7 @@ void vk_wait_seq(uint64_t seq) {
     const char *was = g_rq_where;
     vk_rq_at(wait_why ? wait_why : "GPU wait");
     bool crit = g_crit_on;  // [XCDE] XCDE_CRIT: a guest thread waiting for the GPU (a no-op on the render worker)
-    if (crit) kernel_crit_host(CRIT_HOST_GPU);
+    if (crit) kernel_crit_host_why(CRIT_HOST_GPU, wait_why ? wait_why : "other");
     VkResult r = vkWaitSemaphores(g_vk.dev, &wi, 10ull * 1000000000ull);
     if (crit) kernel_crit_host(0);
     if (tl_rq_worker) g_rq_where = was;

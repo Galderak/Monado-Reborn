@@ -39,7 +39,16 @@ def load(path):
     off = 12 + 16 * nt
     ev = [EV.unpack_from(data, off + EV.size * i) for i in range(ne)]
     ev.sort(key=lambda e: e[0])  # (host waits record without the kernel lock: put them in time order)
-    return threads, ev
+    whys = []  # trailer (newer recordings): the host-wait labels, index 1.. in obj bits 8-15
+    off += EV.size * ne
+    if data[off:off + 4] == b'WHY ':
+        (nw,) = struct.unpack_from('<I', data, off + 4)
+        off += 8
+        for _ in range(nw):
+            (ln,) = struct.unpack_from('<H', data, off)
+            whys.append(data[off + 2:off + 2 + ln].decode('utf-8', 'replace'))
+            off += 2 + ln
+    return threads, ev, whys
 
 
 def label(h, threads):
@@ -48,20 +57,32 @@ def label(h, threads):
     return f'{h:#x} p{prio}{role}' if h else 'host'
 
 
-def walk(t0, t1, p1, seg, wakes):
+def host_label(obj, b, whys, sites):
+    """A host wait: its cause, why (newer recordings) and, with --sites, the guest call site and its caller."""
+    cause, why, lr = obj & 0xff, (obj >> 8) & 0xff, obj >> 32
+    s = HOST_CAUSE.get(cause, f'host: cause {cause}')
+    if why and why <= len(whys):
+        s += f' [{whys[why - 1]}]'
+    if sites:
+        site = lambda o: f'{0x7000000000 + o:x}' if o not in (0, 0xffffffff) else '-'
+        s += f' at {site(lr)} <- {site(b)}'
+    return s
+
+
+def walk(t0, t1, p1, seg, wakes, whys=(), sites=False):
     """The breakdown of one frame interval (t0, t1], ending at thread p1's present."""
     x, t, steps = p1, t1, 0
     acc = Counter()
     while t > t0 and steps < 100000:
         steps += 1
-        starts, states, objs = seg[x]
+        starts, states, objs, bs = seg[x]
         i = bisect.bisect_left(starts, t) - 1
         if i < 0:
             acc[(x, 'unknown (before the recording)')] += t - t0
             break
         st, lo = states[i], max(starts[i], t0)
         if st == S_HOST:
-            acc[(x, HOST_CAUSE.get(objs[i], f'host: cause {objs[i]}'))] += t - lo
+            acc[(x, host_label(objs[i], bs[i], whys, sites))] += t - lo
             t = lo
             continue
         if st in (S_RUN, S_CORE, S_SLEEP, S_OFF) or st >= len(STATES):
@@ -90,9 +111,10 @@ def main():
     ap.add_argument('crit')
     ap.add_argument('--top', type=int, default=30)
     ap.add_argument('--frames', type=int, default=0, metavar='N', help='also break down the N slowest frames')
+    ap.add_argument('--sites', action='store_true', help='split host waits by guest call site (lr <- caller)')
     a = ap.parse_args()
-    threads, ev = load(a.crit)
-    seg = defaultdict(lambda: ([], [], []))  # per thread: starts, states, objects (host cause)
+    threads, ev, whys = load(a.crit)
+    seg = defaultdict(lambda: ([], [], [], []))  # per thread: starts, states, objects (host cause), b (host: caller)
     wakes = defaultdict(lambda: ([], []))    # per thread: signal times, wakers
     frames = []
     for ts, obj, ta, tb, kind, st, _ in ev:
@@ -101,6 +123,7 @@ def main():
             s[0].append(ts)
             s[1].append(st)
             s[2].append(obj)
+            s[3].append(tb)
         elif kind == CRIT_WAKE:
             w = wakes[ta]
             w[0].append(ts)
@@ -110,7 +133,7 @@ def main():
     tot = Counter()
     per = []
     for (t0, _, _), (t1, p1, f1) in zip(frames, frames[1:]):
-        acc = walk(t0, t1, p1, seg, wakes)
+        acc = walk(t0, t1, p1, seg, wakes, whys, a.sites)
         tot.update(acc)
         per.append((t1 - t0, f1, acc))
     n = len(per)

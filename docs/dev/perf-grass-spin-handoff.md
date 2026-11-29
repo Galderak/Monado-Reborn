@@ -69,6 +69,20 @@ shares are what count), standing:
   depth-only passes (`0c`): ~0.8 ms.
 - Idle gaps inside a frame's submissions: 0.17 ms (the turn-taking is between frames, not inside).
 
+**Which wait (tagged recording, `crit_path.py --sites`, host waits carry `wait_why` + guest lr):**
+
+| wait (guest call site) | lag off, stand | lag on, stand | lag on, turn |
+|---|---|---|---|
+| `nvnSyncWait` at `70005bd038` (frame-end limiter), GPU | 2.45 | 0.01 | 0.01 |
+| same site, waiting for the render worker first | 2.35 | 1.98 | 0.53 |
+| `nvnWindowAcquireTexture` at `700061293c` (frame begin `f_7000612830`) | 1.51 | 3.50 | 4.61 |
+
+Frame lag moves the limiter's wait into the window acquire (2 swap textures: T255 `window_reuse.h` waits for the GPU
+of the frame two back), so it gains nothing by itself. **The cause of the GPU idling:** with `LARECOMP_VK_PROF=1`
+the render worker waits **~7 ms a frame on "rename ring"** (`rn_alloc`, exec.c: `RN_RING_SIZE` 32 MB, 8 chunks):
+~67 renamed writers a frame (spans up to 384 KB) wrap the ring onto chunks the GPU still uses, the worker blocks,
+submissions stop, the GPU starves. Next: a ring that holds 2-3 frames (size it from the per-frame use), then measure.
+
 **Candidates** (catalog: 2.7 hidden full waits, 1.x frame ahead (TotK `vk_ahead.c`), 5.3 game LOD tuning):
 1. Find the per-frame GPU wait the render thread still makes with frame lag on (tag crit host waits with the wait
    reason / guest lr) and make it wait one frame behind: worth up to ~1.8 ms.
