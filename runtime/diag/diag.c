@@ -164,7 +164,8 @@ void diag_frame_tick(uint64_t frame) {
         if (ex < 0) ex = env_flag("XCDE_EXIT_AFTER_SHOTS");
         extern const char *diag_shot_path(uint64_t);
         if (ex) diag_shot_path(0);  // (parses XCDE_SHOTS on first use)
-        if (ex && g_last_shot_frame_pub() && frame > g_last_shot_frame_pub()) {
+        uint64_t route = diag_route_frame(frame);
+        if (ex && g_last_shot_frame_pub() && route != UINT64_MAX && route > g_last_shot_frame_pub()) {
             LOG("[diag] last capture (frame %llu) written: exiting\n", (unsigned long long)g_last_shot_frame_pub());
             fflush(stderr);
             plat_terminate();
@@ -440,9 +441,20 @@ void diag_usage_flush(void) {
     pthread_mutex_unlock(&g_use_lock);
 }
 
-static uint64_t g_last_shot_frame;  // (the last XCDE_SHOTS frame: XCDE_EXIT_AFTER_SHOTS)
+static _Atomic uint64_t g_route_anchor = UINT64_MAX;
+void diag_route_anchor(uint64_t presented) { g_route_anchor = presented; }
+uint64_t diag_route_frame(uint64_t presented) {
+    static int boot = -1;
+    if (boot < 0) { const char *e = getenv("XCDE_BOOT_SAVE"); boot = e && *e; }
+    if (!boot) return presented;
+    uint64_t a = g_route_anchor;
+    return a == UINT64_MAX || presented < a ? UINT64_MAX : presented - a;
+}
+
+static uint64_t g_last_shot_frame;  // (the last XCDE_SHOTS frame: XCDE_EXIT_AFTER_SHOTS; a route frame)
 uint64_t g_last_shot_frame_pub(void) { return g_last_shot_frame; }
 const char *diag_shot_path(uint64_t frame) {
+    frame = diag_route_frame(frame);  // (XCDE_SHOTS frames are route frames)
     static char paths[32][160];
     static uint64_t frames[32];
     static int n = -1;

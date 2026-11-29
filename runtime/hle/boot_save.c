@@ -8,6 +8,7 @@
 // slot ends the run (FATAL), never a fallback to another save. Unset: no effect (both hooks return at once).
 // Notes and addresses: docs/dev/boot-save-notes.md.
 #include "../hle.h"
+#include "../diag/diag.h"
 #include "boot_save.h"
 
 enum {
@@ -24,6 +25,9 @@ static const uint64_t RECORD_IDENTITY = 0x7000284c00ull;  // (ui) -> file id | a
 static int slot = -2, story;          // -2: not read yet, -1: off
 static int phase;                     // 0: wait for the title, 1: wait for the load list, 2: done
 static int title_waits, list_waits;
+static uint64_t anchor = UINT64_MAX;  // presented frame of the confirmed load: route frame 0
+
+extern uint64_t renderer_present_count(void);
 
 static bool active(void) {
     if (slot == -2) {
@@ -119,7 +123,10 @@ bool xcde_boot_save_list(Cpu *c) {
         return false;
     }
     phase = 2;
-    LOG("[boot-save] load list: slot %d (file %u%s) selected in code after %d frames; native load starts\n",
-        slot, identity & 0xffff, (identity >> 16) & 0xff ? ", autosave" : "", list_waits);
+    anchor = renderer_present_count();
+    LOG("[boot-save] load list: slot %d (file %u%s) selected in code after %d frames; native load starts "
+        "(presented frame %llu = route frame 0)\n", slot, identity & 0xffff, (identity >> 16) & 0xff ? ", autosave" : "",
+        list_waits, (unsigned long long)anchor);
+    diag_route_anchor(anchor);  // route frame 0 (diag_route_frame: replay, XCDE_SHOTS, XCDE_EXIT_AFTER_SHOTS)
     return true;
 }

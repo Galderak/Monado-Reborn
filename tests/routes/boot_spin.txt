@@ -1,0 +1,5 @@
+# xcde input v1
+# with DRIVE_SLOT / XCDE_BOOT_SAVE (frames count from the confirmed load; the field is up by ~250): stand until 300,
+# then turn the camera right (as the grass-spin load_*spin_slot2 routes do, without any menu presses)
+1 0 0 0 0 0
+300 0 0 0 20000 0

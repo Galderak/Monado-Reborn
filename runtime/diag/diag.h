@@ -30,6 +30,12 @@ void diag_frame_hash(uint64_t frame, const uint8_t *rgba, uint32_t w, uint32_t h
 // Pad state hook (runtime/hle/input.c fill_state): records and/or replaces the state. frame = presented frames so far.
 void diag_input(uint64_t frame, uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry);
 
+// Route frames: with XCDE_BOOT_SAVE set, the input replay, XCDE_SHOTS and XCDE_EXIT_AFTER_SHOTS count from the frame
+// the save's load was confirmed (diag_route_anchor, runtime/hle/boot_save.c), so boot and title time never shift a
+// route; before it, diag_route_frame returns UINT64_MAX (no replay input, no capture). Without the switch: unchanged.
+void diag_route_anchor(uint64_t presented);
+uint64_t diag_route_frame(uint64_t presented);
+
 // Strict mode: `what` names the missing piece ("svc 0x41", "audren cmd 5", ...). Logs always; in strict mode also stops
 // the game with the guest + host stack (rt_fatal_trace). Returns normally outside strict mode.
 void diag_unimplemented(const char *kind, const char *fmt, ...) __attribute__((format(printf, 2, 3)));

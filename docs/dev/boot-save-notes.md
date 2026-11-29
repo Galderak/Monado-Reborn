@@ -51,7 +51,12 @@ Speed finding: in the field a deterministic run makes only ~9.5 fps at 1280x720:
 vertex cache, occlusion culling, async render and background shader builds (`exec.c`). Runs that do not compare
 frame hashes should not use it (with the boot in code, timing no longer decides where a run lands).
 
-## Next
+Route anchor (2026-11-29): `diag_route_frame()` / `diag_route_anchor()` (`runtime/diag/diag.c`): with the switch,
+the input replay, `XCDE_SHOTS` and `XCDE_EXIT_AFTER_SHOTS` count from the confirmed load; before it no replay input
+and no capture. Verified: anchor at presented frame 771 in four runs, `boot_walk` x2 identical on 1344 frame hashes,
+`boot_spin` turns the camera. Timings: `tests/routes/README.md`.
+
+## Next (older notes, kept for reference)
 
 1. Find the title menu's idle state (where it waits for Continue / Load Game / New Game) and how it creates the
    save/load sequence above (who sets `seq+0x288`, `seq+0x27c/0x280`).
