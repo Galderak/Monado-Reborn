@@ -95,6 +95,15 @@ limits are unchanged. Result: 0 ring waits (17 wraps). Deterministic shots old v
 | turning median / p99 ms | 9.8 / 13.2 | 8.45 / 11.29 | **8.06 / 11.13** |
 
 Frame lag now pays ~0.4-0.7 ms; it is off by default upstream (effect corruption #171): a play-test decision.
+Deployed to D: 2026-11-29 (runtime `6e7b6da`, `gb_test4` game library id `92e9a97a5c3a0e3a` + staged builder
+resources, `XCDE_FRAME_LAG=1` added to `xcde_env.ini`; cache still current; backup `backup-before-ring-fix\`).
+
+**GPU after the fix** (`LARECOMP_GPUPROF_AT=6000,6400,6800`, standing, frame lag on; runs `g_ultra` / `g_high`):
+the earlier "grass pass 3.4 ms" was GPU idle from the ring stall inside that pass's interval. Now a profiled frame
+is **~8.2 ms at Ultra, ~7.7 at High**; the grass draw (`72c4e77600`) is ~0.4-0.6 ms. Largest items (Ultra):
+DLSS native 1.31 ms; **29 attachment-free writer passes 1.0 ms** (High 0.63), one draw each, almost all of it in two
+draws of vs `72c2922800` (0.41 ms for 1476 vertices, 0.18 ms): shader cost or a barrier drain booked to them, not
+yet known; skinned-mesh G-buffer passes `72c2938600` x6 0.56 ms.
 Left for 120 standing: ~0.4 ms; p99 ~11 ms in both: candidate (2), the Ultra grass draw cost.
 
 **Candidates** (catalog: 2.7 hidden full waits, 1.x frame ahead (TotK `vk_ahead.c`), 5.3 game LOD tuning):
