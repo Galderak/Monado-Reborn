@@ -4,7 +4,32 @@ Branch `perf/grass-camera-spin` (off `custom`). Goal (user): hold the FPS cap (6
 with the grass draw distance at Ultra; a proper code fix, no quick hacks; headless test runs of about 1 minute each,
 no long runs.
 
-## Sixth session (2026-11-29): stale shader cache after the merge - read this first
+## Seventh session (2026-11-29): post-merge re-measure with a fresh cache - read this first
+
+Build: runtime at `3c3cb63` (merge + `XCDE_BOOT_SAVE`) in `build/bench/bs/`, game library `build/gb_test4/lasgame.dll`
+(id `92e9a97a5c3a0e3a`, portable PGO profile; needed for the boot-save hooks). Shader cache current (`404a9308`, no
+translator change since the precompile). Headless 4K windowed, DLSS native, Ultra, uncapped, slot 2 loaded in code,
+frame times over route frames 600-2900 (`tools/diag/rt_summary.py <log> <anchor+600> <anchor+2900>`, anchor = the
+`presented frame N = route frame 0` line). Runner: `BENCH_EXE=bs BENCH_GAMELIB=<gb_test4 dll> XCDE_BOOT_SAVE=2
+BENCH_END=3000 BENCH_HIDDEN=1 BENCH_NOAUDIO=1 BENCH_WINDOWED=1 bench_vis.sh tests/routes/boot_{idle,spin}.txt 150 <tag>
+"fps=unlimited"`; switches off with `XCDE_STG_RENAME=0 XCDE_STG_HOIST=0`. Runs 35-41 s each.
+
+| Run | median ms | p99 ms | pre-merge (`9b7c74e`, visible) |
+|---|---|---|---|
+| standing, rename/hoist on (x2) | 8.21 / 7.45 | 10.70 / 10.42 | 10.6 / 11.4 |
+| standing, off | 8.73 | 12.02 | 12.3 / 13.1 |
+| turning (`boot_spin`), on (x2) | 9.58 / 9.69 | 13.45 / 14.19 | - |
+| turning, off | 10.30 | 14.19 | 10.9 / 13.1 (old route) |
+
+- Standing in the field now holds ~120-130 fps (the merge took ~2.5-3.5 ms off). **Turning does not hold 120:**
+  ~104 fps median with the switches, p99 ~14 ms (~70 fps). The goal is now the turning case.
+- Rename/hoist still help ~0.6-0.7 ms turning, ~0.5-1.3 ms standing (run-to-run noise ~0.8 ms standing).
+- The overlay while turning: GPU busy ~7.7 ms of a 9.5 ms frame, GPU 81 %: not purely GPU-bound; ~45-97 pipeline
+  "build waits" (~100 ms) per field window even with a current cache.
+- Not done: a visible fullscreen confirmation (turning is clearly under 120 headless), GPU pass profile / CPU sampler of
+  the turning case (next step to pick the fix), the D: deploy of this build (needs the new lasgame.dll + re-precompile check).
+
+## Sixth session (2026-11-29): stale shader cache after the merge
 
 **Next task: re-measure performance after the upstream merge** (none of the numbers below are current), with a fresh
 shader cache. Load the `recomp-test-runs` skill first (time budget, per-run estimates, cache check).

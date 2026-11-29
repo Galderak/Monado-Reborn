@@ -36,6 +36,11 @@ Measured 2026-11-29 (deterministic, hidden, 1280x720, portable saves, slot 1 = G
 | Field, deterministic mode | ~9.5 fps | ~35 s per 300 frames |
 
 The deterministic mode (`drive_env.sh` always sets it) turns off the vertex cache, occlusion culling, async render and
-background shader builds for reproducible frames, hence the low field frame rate: expect long runs. Two runs of
+background shader builds for reproducible frames, hence the low field frame rate: expect long runs.
+
+Real-time perf runs (2026-11-29, `build/bench/handoff/bench_vis.sh` with `BENCH_HIDDEN=1 BENCH_NOAUDIO=1
+BENCH_WINDOWED=1 XCDE_BOOT_SAVE=2 BENCH_END=3000`, 4K Ultra, `fps=unlimited`, warm shader cache): the load is confirmed
+at presented frame ~3690 (~16 s, the uncapped title spins fast), the field is up within ~2 s, and route frames
+600-3000 take ~18 s: **35-41 s a run**, exit on the shot. Slot 2 = `bfsgame01` (Gaur Plain, cliff base). Two runs of
 `boot_walk` gave identical hashes on all 1344 frames. Runs in parallel share the GPU: fine for checks, never for
 anything performance-related.
