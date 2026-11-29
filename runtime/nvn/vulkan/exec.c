@@ -5776,7 +5776,27 @@ static uint64_t gmem_tried;  // heap size the import was last attempted for (gme
 // shaders address it as global memory exactly like the heap. Off unless XCDE_STG_RENAME=1; turned off (logged) when
 // there is no room before HEAP_MAX, the import would pass maxStorageBufferRange, the import does not reach it (the
 // Linux driver-owned heap) or the heap grows into it.
-#define RN_RING_SIZE (32ull << 20)
+// [XCDE] ring size: XCDE_STG_RING_MB (default 32, whole 4 MB chunks, 8..1024). The open field at Ultra writes ~0.3 MB
+// a frame through it (~67 writers), so 32 MB holds ~100 frames; the override is for experiments. The size only sets
+// how many frames the ring holds: the limits on what is renamed (RN_CHUNK, RN_MAX_BINDING, RN_MAX_SPAN) stay fixed.
+#define RN_CHUNK (4ull << 20)
+#define RN_MAX_CHUNKS 256
+#define RN_MAX_BINDING (8ull << 20)
+#define RN_MAX_SPAN (16ull << 20)
+// (the ring sits between the heap's end and HEAP_MAX: rn_ring_want shrinks it to the room there is, down to 32 MB;
+// the game's 3220 MB heap leaves ~108 MB, so only a larger XCDE_STG_RING_MB gets shrunk)
+static uint64_t rn_ring_sz;
+static uint64_t rn_ring_size(void) {
+    if (!rn_ring_sz) {
+        const char *e = getenv("XCDE_STG_RING_MB");
+        long mb = e ? atol(e) : 32;
+        if (mb < 8) mb = 8;
+        if (mb > 1024) mb = 1024;
+        rn_ring_sz = ((uint64_t)mb << 20) / RN_CHUNK * RN_CHUNK;
+    }
+    return rn_ring_sz;
+}
+#define RN_RING_SIZE rn_ring_size()
 static uint64_t rn_base;  // guest address of the ring (0: none yet)
 static int rn_mode_v = -1;
 static int rn_mode(void) {
@@ -5792,7 +5812,11 @@ static uint64_t rn_ring_want(void) {  // (gmem_info) bytes from HEAP_BASE the im
     uint64_t heap_end = HEAP_BASE + ((kernel_heap_size() + 0xFFFFF) & ~0xFFFFFull);
     if (!rn_base) {
         if (!kernel_heap_size()) return 0;  // (no heap yet)
-        if (heap_end + RN_RING_SIZE > HEAP_BASE + HEAP_MAX) { rn_disable("no room after the heap"); return 0; }
+        if (heap_end + RN_RING_SIZE > HEAP_BASE + HEAP_MAX) {  // the room there is, in whole chunks, at least 32 MB
+            uint64_t room = HEAP_BASE + HEAP_MAX > heap_end ? (HEAP_BASE + HEAP_MAX - heap_end) / RN_CHUNK * RN_CHUNK : 0;
+            if (room < (32ull << 20)) { rn_disable("no room after the heap"); return 0; }
+            rn_ring_sz = room;
+        }
         if (heap_end + RN_RING_SIZE - HEAP_BASE > g_vk.props.limits.maxStorageBufferRange) {
             rn_disable("the ring would pass maxStorageBufferRange");
             return 0;
@@ -7568,10 +7592,10 @@ static void slot_thumb_fix(void) {
 // XCDE_STG_RENAME=1: on (off by default).
 typedef struct { uint64_t base, size, wlo, whi, slice; } RnPend;  // binding [base, +size); wrote [wlo, whi); slice = ring copy of wlo
 #define RN_MAX 64
-#define RN_CHUNKS 8
 static RnPend rn_pend[RN_MAX];
 static int rn_npend;
-static uint64_t rn_head, rn_chunk_seq[RN_CHUNKS];
+static uint64_t rn_head, rn_chunk_seq[RN_MAX_CHUNKS];
+static uint64_t rn_n_bytes, rn_n_wraps, rn_n_ring_waits, rn_ring_wait_ns;  // (the [rename] log line)
 static struct { int n; int stage[48], slot[48]; Range orig[48]; bool writer; RnPend w; } rn_cur;
 static bool rn_drawn;  // (draw_: the current draw reached vkCmdDraw)
 static uint64_t rn_n_writers, rn_n_redirects, rn_n_flushes, rn_n_copies;
@@ -7626,25 +7650,42 @@ static void rn_cpu_touch(uint64_t a, uint64_t n) {
 
 static uint64_t rn_alloc(uint64_t len, uint64_t span) {  // len bytes written, span bytes a reader may address from it
     len = (len + 255) & ~255ull;
-    const uint64_t chunk = RN_RING_SIZE / RN_CHUNKS;
-    if (len > chunk || span > RN_RING_SIZE / 2) return 0;
+    const uint64_t chunk = RN_CHUNK;
+    if (len > chunk || span > RN_MAX_SPAN) return 0;
     uint64_t seq = vk_pending_seq();
     static uint64_t sub_seq, sub_start;  // (this submission's first slice: a wrap must not reach it again)
     static bool sub_wrapped;
+    static int64_t lap_chunk = -1;  // (the last chunk the head entered in this lap of the ring: -1 after a wrap)
     if (sub_seq != seq) { sub_seq = seq; sub_start = rn_head; sub_wrapped = false; }
     if (rn_head + (span > len ? span : len) > RN_RING_SIZE) {
         if (sub_wrapped) return 0;
         rn_head = 0;
         sub_wrapped = true;
+        lap_chunk = -1;
+        rn_n_wraps++;
     }
     if (sub_wrapped && rn_head + len > sub_start) return 0;  // (more than the ring in one submission: not renamed)
-    for (uint64_t c = rn_head / chunk; c <= (rn_head + len - 1) / chunk; c++)
-        if (rn_chunk_seq[c] != seq) {  // a chunk last used by an earlier submission: that one must be done
-            if (rn_chunk_seq[c] > vk_completed_seq()) { wait_why = "rename ring"; vk_wait_seq(rn_chunk_seq[c]); }
-            rn_chunk_seq[c] = seq;
+    // rn_chunk_seq[c]: the newest submission using chunk c. A chunk the head enters still holds the previous lap's
+    // slices: their submissions must be done first. Within a lap the head only moves forward, so a slice after
+    // others in the same chunk overlaps none of them and needs no wait. (It used to wait whenever the chunk's last
+    // user was an earlier submission still in flight: ~3 waits and ~7 ms a frame on the render worker in the open
+    // field with frame lag, starving the GPU.)
+    for (uint64_t c = rn_head / chunk; c <= (rn_head + len - 1) / chunk; c++) {
+        if ((int64_t)c > lap_chunk) {
+            if (rn_chunk_seq[c] > vk_completed_seq()) {
+                uint64_t t0 = plat_now_ns();
+                wait_why = "rename ring";
+                vk_wait_seq(rn_chunk_seq[c]);
+                rn_n_ring_waits++;
+                rn_ring_wait_ns += plat_now_ns() - t0;
+            }
+            lap_chunk = (int64_t)c;
         }
+        rn_chunk_seq[c] = seq;
+    }
     uint64_t a = rn_base + rn_head;
     rn_head += len;
+    rn_n_bytes += len;
     return a;
 }
 
@@ -7667,8 +7708,8 @@ static void rn_draw_begin(Prog *pr, CmdRec *r, bool indexed, bool xfb) {
         uint64_t first = (uint32_t)r->x[1], count = (uint32_t)r->x[2];
         wlo = b.addr + first * vi->vstore_k + vi->vstore_lo;
         whi = b.addr + (first + count - 1) * vi->vstore_k + vi->vstore_hi;
-        if (b.addr < HEAP_BASE || !b.size || whi <= wlo || whi - wlo > RN_RING_SIZE / RN_CHUNKS || whi > rn_base ||
-            b.size > RN_RING_SIZE / 4)
+        if (b.addr < HEAP_BASE || !b.size || whi <= wlo || whi - wlo > RN_CHUNK || whi > rn_base ||
+            b.size > RN_MAX_BINDING)
             writer = false;  // (outside the heap, too large, or into the ring itself)
     }
     uint64_t slice = writer ? rn_alloc(whi - wlo, b.size - (wlo - b.addr)) : 0;
@@ -7893,9 +7934,12 @@ static void rn_draw_end(void) {
     rn_pend[rn_npend++] = *w;
     rn_n_writers++;
     if ((rn_n_writers & (rn_n_writers - 1)) == 0)
-        LOG("[rename] %llu writers renamed, %llu hoisted (%llu load bindings redirected, %llu write-backs, %llu copies)\n",
+        LOG("[rename] %llu writers renamed, %llu hoisted (%llu load bindings redirected, %llu write-backs, %llu copies;"
+            " ring %llu MB: %.1f MB written, %llu wraps, %llu waits %.1f ms)\n",
             (unsigned long long)rn_n_writers, (unsigned long long)rn_n_hoisted, (unsigned long long)rn_n_redirects,
-            (unsigned long long)rn_n_flushes, (unsigned long long)rn_n_copies);
+            (unsigned long long)rn_n_flushes, (unsigned long long)rn_n_copies, (unsigned long long)(RN_RING_SIZE >> 20),
+            rn_n_bytes / 1048576.0, (unsigned long long)rn_n_wraps, (unsigned long long)rn_n_ring_waits,
+            rn_ring_wait_ns / 1e6);
 }
 
 static void draw(CmdRec *r, bool indexed) {
