@@ -104,6 +104,19 @@ is **~8.2 ms at Ultra, ~7.7 at High**; the grass draw (`72c4e77600`) is ~0.4-0.6
 DLSS native 1.31 ms; **29 attachment-free writer passes 1.0 ms** (High 0.63), one draw each, almost all of it in two
 draws of vs `72c2922800` (0.41 ms for 1476 vertices, 0.18 ms): shader cost or a barrier drain booked to them, not
 yet known; skinned-mesh G-buffer passes `72c2938600` x6 0.56 ms.
+
+**Writer draws, timed after their barriers** (`XCDE_GPUPROF_VS=72c2922800,72c2923800,72c292a400`, run `wr_draws`):
+the 0.41 ms was mostly barrier drain. `72c2922800`: 2 draws (1476 / 1627 points) ~0.17 ms each; `72c2923800`: ~20
+draws (61-691 points) 0.02-0.05 ms each, ~0.6 ms together (mostly fixed per-draw cost). They run every other frame
+(none in the middle profiled frame): ~0.5 ms a frame on average. Shader dumps (`LARECOMP_SAVE_MSL=1`, run from a
+scratch cwd so the annotated misses stay out of the bench cache): `build/bench/handoff/72c2922800_vs.glsl`. It is a
+trivial scatter: per point, read 16 bytes at `cb0[17] + a1.w * 32`, write them back at +16 and the new position
+(`a0.xyz`, `a1.x`) in front: one 16-byte load, seven 4-byte stores, no loop. **Hypothesis:** the cost is PCIe:
+global memory is the guest heap imported from system RAM (`gmem_import`, VK_EXT_external_memory_host) and the
+rename ring lives inside that import, so every 4-byte store is a small PCIe write (~10,000 per 1500-point draw
+~ 0.17 ms); the skinned readers fetch the same data over PCIe. Not proven yet. A fix would be a device-local ring
+(a second storage buffer; translator routing of ring addresses: a shader-signature change, users re-precompile)
+or wider stores.
 Left for 120 standing: ~0.4 ms; p99 ~11 ms in both: candidate (2), the Ultra grass draw cost.
 
 **Candidates** (catalog: 2.7 hidden full waits, 1.x frame ahead (TotK `vk_ahead.c`), 5.3 game LOD tuning):
