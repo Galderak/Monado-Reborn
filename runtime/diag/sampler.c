@@ -12,6 +12,7 @@
 #include "diag.h"
 #include "../host/utf8_path.h"  // [XCDE] T278: UTF-8 paths through the wide APIs
 #include "../rt.h"
+#include "../gamelib.h"  // [XCDE] guest function names inside lasgame.dll
 
 #ifdef _WIN32
 #include <windows.h>
@@ -185,6 +186,35 @@ static const char *exe_symbol(uint64_t pc, bool *inside) {
     return e->name;
 }
 
+// [XCDE] The game library's functions (release layout: the game code is lasgame.dll, whose PDB names nothing useful):
+// its tables give each guest function's host entry, so a pc maps to the nearest entry at or below it ("f_<guest>").
+typedef struct { uint64_t host, guest; } LgFn;
+static LgFn *g_lg;
+static size_t g_nlg;
+static int lg_cmp(const void *a, const void *b) {
+    uint64_t x = ((const LgFn *)a)->host, y = ((const LgFn *)b)->host;
+    return x < y ? -1 : x > y;
+}
+static bool lasgame_symbol(uint64_t pc, uint64_t *guest) {
+    static int done;
+    if (!done) {
+        done = 1;
+        const GameLibTables *t = gamelib_tables();
+        if (t) {
+            size_t nm = (size_t)*t->main_count, ns = (size_t)*t->sdk_count;
+            g_lg = malloc((nm + ns) * sizeof *g_lg);
+            for (size_t i = 0; g_lg && i < nm; i++) g_lg[g_nlg++] = (LgFn){(uint64_t)(uintptr_t)t->main_fns[i], t->main_addrs[i]};
+            for (size_t i = 0; g_lg && i < ns; i++) g_lg[g_nlg++] = (LgFn){(uint64_t)(uintptr_t)t->sdk_fns[i], t->sdk_addrs[i]};
+            if (g_lg) qsort(g_lg, g_nlg, sizeof *g_lg, lg_cmp);
+        }
+    }
+    size_t lo = 0, hi = g_nlg;
+    while (lo < hi) { size_t m = (lo + hi) / 2; if (g_lg[m].host <= pc) lo = m + 1; else hi = m; }
+    if (!lo) return false;
+    *guest = g_lg[lo - 1].guest;
+    return true;
+}
+
 // pc -> "function" and "module" ([guest code] / [runtime] for the exe); system DLLs by their exports.
 static bool resolve(uint64_t pc, char *name, char *mname) {
     HMODULE hm = NULL;
@@ -203,6 +233,12 @@ static bool resolve(uint64_t pc, char *name, char *mname) {
         const char *sym = exe_symbol(pc, &inside);
         snprintf(name, 160, "%s%s", sym ? sym : "?exe", sym && !inside ? "+?" : "");
         snprintf(mname, 160, "%s", sym && !strncmp(sym, "f_", 2) ? "[guest code]" : "[runtime]");
+        return true;
+    }
+    uint64_t guest;
+    if (!_stricmp(mod, GAMELIB_NAME) && lasgame_symbol(pc, &guest)) {
+        snprintf(name, 160, "f_%llx", (unsigned long long)guest);
+        snprintf(mname, 160, "[guest code]");
         return true;
     }
     union { SYMBOL_INFO s; char buf[sizeof(SYMBOL_INFO) + 256]; } u = {0};
