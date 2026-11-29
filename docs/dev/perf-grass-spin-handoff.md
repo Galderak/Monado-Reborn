@@ -40,7 +40,9 @@ it with the fresh cache before bisecting upstream's draw paths.
 - D: portable: runtime `27af3e4`, `gamebuild/lasgame.dll` from `build/gb_test3` (id `7ee336c335c45ef7`, built with the
   portable's older PGO profile: no `llvm-profdata` here), shaders precompiled 2026-11-29, `xcde_env.ini` has
   `XCDE_STG_RENAME=1` / `XCDE_STG_HOIST=1`. Backup of the pre-merge deploy: `backup-before-upstream-merge\`.
-- Bench exe folders: `mrg` = current branch build; `nat` = pre-merge `d3370e3`, run with
+- Bench exe folders (the only ones left; `bench.sh` and `bench_vis.sh` now default to `mrg`; the pre-merge `base`,
+  `diag` and `test` exes and all older runs/shots were deleted 2026-11-29: they no longer match the deployed game
+  library): `mrg` = current branch build; `nat` = pre-merge `d3370e3`, run with
   `BENCH_GAMELIB=C:/Users/Galderak/Documents/Development/Monado-Reborn/build/gb_test2/lasgame.dll`. Note: the bench
   cache is optimized for the *merged* translator only, so `nat` runs now compile at O0 (precompile for it first if you
   compare against it).
