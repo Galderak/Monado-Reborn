@@ -45,6 +45,8 @@ struct KThread {
     int64_t det_deadline;  // virtual ns, -1 none
     uint32_t last_svc;     // [XCDE] watchdog: last SVC number, its caller (lr) and when (host ns)
     uint64_t last_lr, last_svc_ns;
+    uint32_t crit_waker;   // [XCDE] XCDE_CRIT: the thread whose signal last woke this one (0: a host thread / timeout)
+    bool crit_presents;    // [XCDE] XCDE_CRIT: this thread presents frames
 };
 
 typedef struct KSharedMem {
@@ -79,4 +81,12 @@ void kernel_signal(KObject *o);  // caller holds g_klock
 KEvent *kernel_create_event_pair(uint32_t *writable, uint32_t *readable);
 KThread *kernel_current_thread(void);
 void kernel_dump_threads(FILE *out);  // [XCDE] watchdog: one line per thread (state, last SVC, wait address)
+// [XCDE] XCDE_CRIT=<first>-<last present> (critical path recording, tools/diag/crit_path.py). kernel_crit_present: a
+// guest thread presents (nvnQueuePresentTexture). kernel_crit_host: the calling guest thread blocks outside the kernel
+// (cause one of CRIT_HOST_*) or, with 0, runs again; a no-op on host threads and while nothing is recorded.
+enum { CRIT_HOST_RQ_FULL = 1, CRIT_HOST_RQ_WAIT = 2, CRIT_HOST_GPU = 3, CRIT_HOST_LIMITER = 4 };
+void kernel_crit_present(void);
+void kernel_crit_host(uint32_t cause);
+void kernel_crit_host_why(uint32_t cause, const char *why);  // (why: a string literal, kept by pointer)
+extern volatile int g_crit_on;
 uint64_t kernel_heap_size(void);  // bytes from HEAP_BASE set by SetHeapSize

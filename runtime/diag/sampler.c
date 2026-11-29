@@ -12,6 +12,7 @@
 #include "diag.h"
 #include "../host/utf8_path.h"  // [XCDE] T278: UTF-8 paths through the wide APIs
 #include "../rt.h"
+#include "../gamelib.h"  // [XCDE] guest function names inside lasgame.dll
 
 #ifdef _WIN32
 #include <windows.h>
@@ -185,6 +186,39 @@ static const char *exe_symbol(uint64_t pc, bool *inside) {
     return e->name;
 }
 
+// (native tests link the sampler without the game library: no tables there; gamelib.c's definition wins otherwise)
+const GameLibTables *gamelib_tables(void) __attribute__((weak));
+const GameLibTables *gamelib_tables(void) { return NULL; }
+
+// [XCDE] The game library's functions (release layout: the game code is lasgame.dll, whose PDB names nothing useful):
+// its tables give each guest function's host entry, so a pc maps to the nearest entry at or below it ("f_<guest>").
+typedef struct { uint64_t host, guest; } LgFn;
+static LgFn *g_lg;
+static size_t g_nlg;
+static int lg_cmp(const void *a, const void *b) {
+    uint64_t x = ((const LgFn *)a)->host, y = ((const LgFn *)b)->host;
+    return x < y ? -1 : x > y;
+}
+static bool lasgame_symbol(uint64_t pc, uint64_t *guest) {
+    static int done;
+    if (!done) {
+        done = 1;
+        const GameLibTables *t = gamelib_tables();
+        if (t) {
+            size_t nm = (size_t)*t->main_count, ns = (size_t)*t->sdk_count;
+            g_lg = malloc((nm + ns) * sizeof *g_lg);
+            for (size_t i = 0; g_lg && i < nm; i++) g_lg[g_nlg++] = (LgFn){(uint64_t)(uintptr_t)t->main_fns[i], t->main_addrs[i]};
+            for (size_t i = 0; g_lg && i < ns; i++) g_lg[g_nlg++] = (LgFn){(uint64_t)(uintptr_t)t->sdk_fns[i], t->sdk_addrs[i]};
+            if (g_lg) qsort(g_lg, g_nlg, sizeof *g_lg, lg_cmp);
+        }
+    }
+    size_t lo = 0, hi = g_nlg;
+    while (lo < hi) { size_t m = (lo + hi) / 2; if (g_lg[m].host <= pc) lo = m + 1; else hi = m; }
+    if (!lo) return false;
+    *guest = g_lg[lo - 1].guest;
+    return true;
+}
+
 // pc -> "function" and "module" ([guest code] / [runtime] for the exe); system DLLs by their exports.
 static bool resolve(uint64_t pc, char *name, char *mname) {
     HMODULE hm = NULL;
@@ -203,6 +237,12 @@ static bool resolve(uint64_t pc, char *name, char *mname) {
         const char *sym = exe_symbol(pc, &inside);
         snprintf(name, 160, "%s%s", sym ? sym : "?exe", sym && !inside ? "+?" : "");
         snprintf(mname, 160, "%s", sym && !strncmp(sym, "f_", 2) ? "[guest code]" : "[runtime]");
+        return true;
+    }
+    uint64_t guest;
+    if (!_stricmp(mod, GAMELIB_NAME) && lasgame_symbol(pc, &guest)) {
+        snprintf(name, 160, "f_%llx", (unsigned long long)guest);
+        snprintf(mname, 160, "[guest code]");
         return true;
     }
     union { SYMBOL_INFO s; char buf[sizeof(SYMBOL_INFO) + 256]; } u = {0};
@@ -288,6 +328,26 @@ static void report(void) {
             bool exe = resolve(pc, name, mname);
             fprintf(f, "%6.2f %%  %s+%llx  %s  (thread %s)\n", 100.0 * pcs[best[i]].n / (total ? total : 1), exe ? "exe" : "pc",
                     (unsigned long long)(exe ? pc - base : pc), name, th[pcs[best[i]].th].name);
+        }
+        // [XCDE] XCDE_SAMPLE_FN=<guest hex>: samples inside that game-library function by host offset from its entry
+        // (the release game library has no line info: compile its unit with -gline-tables-only and the same flags,
+        // then objdump -d -l the function to map offsets to generated lines).
+        if (getenv("XCDE_SAMPLE_FN")) {
+            uint64_t want = strtoull(getenv("XCDE_SAMPLE_FN"), NULL, 16), entry = 0, next = ~0ull, g;
+            lasgame_symbol(0, &g);  // (builds the table)
+            for (size_t i = 0; i < g_nlg; i++)
+                if (g_lg[i].guest == want) { entry = g_lg[i].host; next = i + 1 < g_nlg ? g_lg[i + 1].host : ~0ull; break; }
+            enum { NO = 65536 };
+            static uint64_t hist[NO];
+            uint64_t in = 0;
+            for (uint64_t s2 = 0; entry && s2 < NPC; s2++)
+                if (pcs[s2].n && pcs[s2].pc >= entry && pcs[s2].pc < next && pcs[s2].pc - entry < NO) {
+                    hist[pcs[s2].pc - entry] += pcs[s2].n;
+                    in += pcs[s2].n;
+                }
+            fprintf(f, "\n## inside f_%llx by host offset (%llu samples)\n", (unsigned long long)want, (unsigned long long)in);
+            for (uint64_t o = 0; o < NO; o++)
+                if (hist[o]) fprintf(f, "%llx %llu\n", (unsigned long long)o, (unsigned long long)hist[o]);
         }
     }
     if (g_callers) {  // [XCDE] time in DLLs by the exe function that called into them, per busy thread

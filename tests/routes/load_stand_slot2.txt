@@ -1,0 +1,15 @@
+# xcde input v1
+# load the SECOND save slot (Gaur Plain manual save, below the autosave), then stand still.
+# Presses later than load_spin_slot2: in a visible run (audio on) the save list appears only at ~frame 1120.
+1 0 0 0 0 0
+820 1 0 0 0 0
+826 0 0 0 0 0
+960 1 0 0 0 0
+966 0 0 0 0 0
+1200 8000 0 0 0 0
+1206 0 0 0 0 0
+1250 1 0 0 0 0
+1256 0 0 0 0 0
+1330 1 0 0 0 0
+1336 0 0 0 0 0
+60000 0 0 0 0 0

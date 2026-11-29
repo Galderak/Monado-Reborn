@@ -92,6 +92,12 @@ typedef struct {
                             // dispatch's storage buffers - when found, stores too (copied back after the dispatch).
                             // runtime/nvn/vulkan/exec.c
     bool uses_gmem_store;   // writes global memory (STG)
+    bool uses_gmem_load;    // reads global memory (LDG, ATOM)
+    // [XCDE] T-STG-RENAME: a vertex program (no branches, loads, textures or transform feedback) every one of whose
+    // global-memory stores is proven to land at storage buffer vstore_slot + gl_VertexIndex * vstore_k + o with
+    // vstore_lo <= o and o + its size <= vstore_hi (translate.c vstore_analyze). vstore_k == 0: not proven.
+    uint32_t vstore_k, vstore_lo, vstore_hi;
+    int vstore_slot;
     bool uses_tint;        // fragment: reads the per-draw tint (buffer 19, float4[2]) applied to color target 0
     bool uses_rscale;       // reads the resolution-scale table (fragment/compute buffer 18): float4 [0] = render
                             // target scale, [1 + i] = allocation scale of texture i

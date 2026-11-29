@@ -1,0 +1,21 @@
+# xcde input v1
+# load the newest save (cursor default; 2026-11-29: the user's slot 3, Gaur Plain facing a cliff base), stand, then spin the camera right
+# Deterministic timing (2026-11-28, portable saves of that day): title menu from ~1500 with the cursor on Load Game,
+# save list from ~1760, Gaur Plain on screen by ~2450. Real-time runs reach the menu sooner: probe them separately.
+1 0 0 0 0 0
+820 1 0 0 0 0
+826 0 0 0 0 0
+960 1 0 0 0 0
+966 0 0 0 0 0
+1110 8000 0 0 0 0
+1116 0 0 0 0 0
+1240 1 0 0 0 0
+1246 0 0 0 0 0
+1600 1 0 0 0 0
+1606 0 0 0 0 0
+1850 1 0 0 0 0
+1856 0 0 0 0 0
+1950 1 0 0 0 0
+1956 0 0 0 0 0
+2600 0 0 0 20000 0
+60000 0 0 0 0 0

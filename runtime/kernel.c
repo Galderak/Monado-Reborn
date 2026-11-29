@@ -99,10 +99,121 @@ void kernel_timer_cancel(void *arg) {  // caller holds g_klock
 
 static void det_runnable(KThread *t) { t->det_state = 1; t->det_seq = g_det_seq++; }
 
+// ------------------------------------------------------------------ [XCDE] critical path recording (XCDE_CRIT)
+// XCDE_CRIT=<first>-<last present>: every state change and wake of the guest threads and every guest present over
+// those frames (presents counted from boot, nvnQueuePresentTexture), written to XCDE_CRIT_OUT (default crit.bin) at
+// the last one, for tools/diag/crit_path.py, which walks the chain of waits back from each present. Waits outside the
+// kernel on guest threads (render queue full, waiting for the render worker, GPU waits, the limiter: kernel_crit_host)
+// are "host" states with their cause. Ported from ../Monado 1d6a8c7 (itself from xcx-recomp; same file layout and
+// states; no virtual cores, so "core" never appears).
+// File: "CRIT", thread count, event count (u32 each); per thread handle, priority, flags (2 presents), 0 (u32 each);
+// then the CritEv records.
+typedef struct { uint64_t ts, obj; uint32_t a, b; uint16_t kind, st; uint32_t pad; } CritEv;
+enum { CRIT_STATE, CRIT_WAKE, CRIT_FRAME };  // a: thread; b: its waker (STATE), the waker (WAKE); st: new CS_* state
+enum { CS_OFF, CS_RUN, CS_CORE, CS_HOST, CS_SLEEP, CS_SYNC, CS_CV, CS_LOCK, CS_ADDR };
+#define CRIT_N (1u << 22)  // 128 MiB
+static CritEv *g_crit;
+static uint32_t g_crit_n;  // (atomic: host waits record without g_klock)
+static uint64_t g_crit_lo, g_crit_hi;
+volatile int g_crit_on;
+static KThread *g_threads;  // (defined below: every thread of this boot)
+
+static void crit_add(int kind, uint32_t a, uint32_t b, int st, uint64_t obj) {
+    uint32_t i = __atomic_fetch_add(&g_crit_n, 1, __ATOMIC_RELAXED);
+    if (i < CRIT_N) g_crit[i] = (CritEv){plat_now_ns(), obj, a, b, (uint16_t)kind, (uint16_t)st, 0};
+}
+static void crit_state(KThread *t, int st, uint64_t obj) {
+    if (g_crit_on && t) crit_add(CRIT_STATE, t->handle, t->crit_waker, st, obj);
+}
+
+// A host wait also carries why (a label such as exec.c's wait_why: interned, written as a "WHY " trailer after the
+// events) and the guest call site: obj = cause | why index << 8 | (guest lr - 0x7000000000) << 32, b = the caller's
+// return address (lr at [x29 + 8]) as the same offset (0xffffffff: outside the game's code).
+static const char *g_crit_whys[255];
+static int g_crit_nwhy;
+static pthread_mutex_t g_crit_why_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t crit_why_index(const char *why) {
+    if (!why) return 0;
+    int n = __atomic_load_n(&g_crit_nwhy, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; i++) if (g_crit_whys[i] == why) return (uint32_t)i + 1;
+    pthread_mutex_lock(&g_crit_why_lock);
+    uint32_t r = 0;
+    for (int i = 0; i < g_crit_nwhy && !r; i++) if (g_crit_whys[i] == why) r = (uint32_t)i + 1;
+    if (!r && g_crit_nwhy < 255) { g_crit_whys[g_crit_nwhy] = why; r = (uint32_t)++g_crit_nwhy; }
+    pthread_mutex_unlock(&g_crit_why_lock);
+    return r;
+}
+static uint32_t crit_guest_off(uint64_t a) { return a >= 0x7000000000ull && a < 0x7100000000ull ? (uint32_t)(a - 0x7000000000ull) : 0xffffffffu; }
+
+void kernel_crit_host_why(uint32_t cause, const char *why) {
+    if (!g_crit_on || !t_cur) return;
+    if (!cause) { crit_add(CRIT_STATE, t_cur->handle, 0, CS_RUN, 0); return; }
+    uint64_t lr = t_cur->cpu.x[30], fp = t_cur->cpu.x[29];
+    // (guest memory is mapped at its own addresses, as in nvnSyncWait's LARECOMP_LOG_SYNC trace of [x29 + 8])
+    uint64_t lr2 = fp >= 0x10000 && (fp & 7) == 0 ? *(uint64_t *)(uintptr_t)(fp + 8) : 0;
+    uint64_t obj = (cause & 0xff) | (uint64_t)crit_why_index(why) << 8 | (uint64_t)crit_guest_off(lr) << 32;
+    crit_add(CRIT_STATE, t_cur->handle, crit_guest_off(lr2), CS_HOST, obj);
+}
+void kernel_crit_host(uint32_t cause) { kernel_crit_host_why(cause, NULL); }
+
+void kernel_crit_present(void) {
+    static int parsed;
+    static uint64_t frame;
+    if (!parsed) {
+        parsed = 1;
+        const char *e = getenv("XCDE_CRIT");
+        unsigned long long lo, hi;
+        if (e && sscanf(e, "%llu-%llu", &lo, &hi) == 2 && lo < hi && (g_crit = malloc(CRIT_N * sizeof *g_crit))) {
+            g_crit_lo = lo, g_crit_hi = hi;
+            LOG("[crit] recording presents %llu-%llu\n", lo, hi);
+        }
+    }
+    frame++;
+    if (!g_crit || frame < g_crit_lo || frame > g_crit_hi || !t_cur) return;
+    t_cur->crit_presents = true;
+    g_crit_on = 1;
+    crit_add(CRIT_FRAME, t_cur->handle, 0, 0, frame);
+    if (frame < g_crit_hi) return;
+    g_crit_on = 0;
+    const char *path = getenv("XCDE_CRIT_OUT");
+    if (!path || !*path) path = "crit.bin";
+    pthread_mutex_lock(&g_klock);
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        uint32_t nt = 0, n = g_crit_n < CRIT_N ? g_crit_n : CRIT_N;
+        for (KThread *t = g_threads; t; t = t->anext) nt++;
+        fwrite("CRIT", 1, 4, f);
+        fwrite(&nt, 4, 1, f);
+        fwrite(&n, 4, 1, f);
+        for (KThread *t = g_threads; t; t = t->anext) {
+            uint32_t row[4] = {t->handle, (uint32_t)t->prio, t->crit_presents ? 2u : 0u, 0};
+            fwrite(row, 4, 4, f);
+        }
+        fwrite(g_crit, sizeof *g_crit, n, f);
+        uint32_t nw = (uint32_t)g_crit_nwhy;  // trailer: "WHY ", count, then each label as u16 length + bytes
+        fwrite("WHY ", 1, 4, f);
+        fwrite(&nw, 4, 1, f);
+        for (uint32_t i = 0; i < nw; i++) {
+            uint16_t len = (uint16_t)strlen(g_crit_whys[i]);
+            fwrite(&len, 2, 1, f);
+            fwrite(g_crit_whys[i], 1, len, f);
+        }
+        fclose(f);
+        LOG("[crit] %s: %u events, %u threads, presents %llu-%llu%s\n", path, n, nt, (unsigned long long)g_crit_lo,
+            (unsigned long long)g_crit_hi, g_crit_n >= CRIT_N ? " (buffer full: the last frames are incomplete)" : "");
+    } else {
+        LOG("[crit] cannot write %s\n", path);
+    }
+    pthread_mutex_unlock(&g_klock);
+    // (the buffer is kept: a thread that saw g_crit_on just before it cleared may still be writing its last event)
+}
+
 static KThread *det_pick(void);
 static void det_dispatch(void);
 
 static void wake(KThread *t) {
+    t->crit_waker = t_cur ? t_cur->handle : 0;  // [XCDE] XCDE_CRIT
+    if (g_crit_on) crit_add(CRIT_WAKE, t->handle, t->crit_waker, 0, 0);
     if (g_det && t->started) { if (t->det_state == 3) det_runnable(t); return; }
     pthread_cond_signal(&t->cond);
 }
@@ -488,6 +599,8 @@ static uint32_t block_current(int64_t timeout_ns) {
     struct timespec ts;
     if (timeout_ns >= 0) deadline(&ts, timeout_ns);
     waitlist_add(t);
+    if (g_crit_on)  // [XCDE] XCDE_CRIT
+        crit_state(t, t->wait_kind == WAIT_MUTEX ? CS_LOCK : t->wait_kind == WAIT_CONDVAR ? CS_CV : CS_ADDR, t->wait_addr);
     while (t->wait_kind != WAIT_NONE) {
         if (g_rt_unwind) {  // reboot: give up the wait (the thread unwinds when its svc returns)
             t->wait_kind = WAIT_NONE;
@@ -513,6 +626,7 @@ static uint32_t block_current(int64_t timeout_ns) {
         }
     }
     waitlist_remove(t);
+    crit_state(t, CS_RUN, 0);  // [XCDE] XCDE_CRIT
     return t->wait_result;
 }
 
@@ -669,6 +783,7 @@ static uint32_t svc_wait_synchronization(uint64_t handles_ptr, int32_t count, in
     KThread *t = t_cur;
     uint32_t *hs = (uint32_t *)(uintptr_t)handles_ptr;
     uint32_t r;
+    bool waited = false;  // [XCDE] XCDE_CRIT: a sync state was recorded
     if (ENV("LARECOMP_VSYNC_BT")) {  // (debug) who waits for the display's vsync event: the game's frame loop
         extern uint32_t vi_vsync_handle(void);
         static int shown;
@@ -692,6 +807,7 @@ static uint32_t svc_wait_synchronization(uint64_t handles_ptr, int32_t count, in
         t->in_sync_wait = true;
         t->snext = g_syncwaiters;
         g_syncwaiters = t;
+        if (g_crit_on && !waited) crit_state(t, CS_SYNC, hs[0]), waited = true;
         bool ok = kwait(timeout < 0 ? -1 : timeout, &ts);
         for (KThread **p = &g_syncwaiters; *p; p = &(*p)->snext)
             if (*p == t) { *p = t->snext; break; }
@@ -699,6 +815,7 @@ static uint32_t svc_wait_synchronization(uint64_t handles_ptr, int32_t count, in
         if (!ok) { r = R_TIMEOUT; goto out; }
     }
 out:
+    if (waited) crit_state(t, CS_RUN, 0);
     pthread_mutex_unlock(&g_klock);
     return r;
 }
@@ -869,6 +986,7 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
 #endif
             break;
         }
+        if (g_crit_on) { pthread_mutex_lock(&g_klock); crit_state(t_cur, CS_SLEEP, (uint64_t)ns); pthread_mutex_unlock(&g_klock); }
         for (uint64_t end = plat_now_ns() + (uint64_t)ns, now; !g_rt_unwind && (now = plat_now_ns()) < end;) {
             uint64_t d = end - now < 50000000 ? end - now : 50000000;
 #ifdef _WIN32
@@ -880,6 +998,7 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
 #endif
             g_blocked_ns += plat_now_ns() - now;
         }
+        if (g_crit_on) crit_state(t_cur, CS_RUN, 0);
         break;
     }
     case 0x0C: {  // GetThreadPriority(_, handle)

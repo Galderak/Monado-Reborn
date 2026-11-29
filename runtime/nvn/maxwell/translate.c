@@ -1889,6 +1889,7 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         else if (type > 1 || op > 8 || op == 3 || op == 4 || (type == 1 && (op == 1 || op == 2))) fail(c, "atom op %d type %d", op, type);
         else {
             c->info->uses_gmem = true;
+            c->info->uses_gmem_load = true;
             c->uses_gmem_store = true;
             c->info->uses_gmem_store = true;  // (T134: later draws are ordered after this one)
             char addr[256];
@@ -1907,6 +1908,7 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         int size = (int)bits(w, 48, 3);
         int64_t off = sbits(w, 20, 24);
         c->info->uses_gmem = true;
+        if (!store) c->info->uses_gmem_load = true;
         char addr[256];
         if (a == RZ) sprintf(addr, "ulong(%lld)", (long long)off);
         else if (wide) sprintf(addr, "((ulong(%s) << 32 | ulong(%s)) + ulong(%lld))", R(a + 1), R(a), (long long)off);
@@ -2900,6 +2902,156 @@ static bool try_emit_structured(Ctx *c, const uint8_t *code8, size_t end, bool d
     return ok;
 }
 
+// [XCDE] T-STG-RENAME: prove where a vertex program's global-memory stores land. XCDE's skinning "palette writers"
+// (point draws, rasterizer discard) store one 48-byte matrix per vertex at a storage buffer's address + the vertex
+// index * 48; the executor may then give each such draw a scratch slice of its own (exec.c) when it knows exactly
+// which bytes the draw writes. A forward walk over the code (no branches: straight-line only) tracks, per register,
+// whether it holds k * VertexIndex + c, the low word of storage buffer slot s + that, or the matching high word (the
+// IADD.CC / IADD.X pair over the driver constant buffer's sbuf entry, c[0][0x110 + 16 s]). Every STG must address
+// such a pair; anything else unknown, a load or a predicated / unmodelled write to a tracked register gives up.
+// What it models is what the GLSL emitters above do (the carry `cc` is written only by IADD, IADD32I, IADD3, ISCADD
+// and XMAD with their CC bits).
+enum { VS_UNK, VS_VID, VS_XLO, VS_SBLO, VS_SBHI };
+typedef struct { uint8_t kind, slot; uint32_t k, c, imm; } VsVal;
+
+static void vstore_analyze(ShaderInfo *info, const uint64_t *code, size_t end) {
+    static VsVal zero;
+    VsVal r[256];
+    for (int i = 0; i < 256; i++) r[i] = zero;
+    VsVal cc = zero;  // (kind VS_SBLO: the carry of that low word)
+    int slot = -1;
+    uint32_t k = 0, lo = ~0u, hi = 0;
+    int stores = 0;
+    static _Thread_local int vs_dbg = -1;  // XCDE_VSTORE_DEBUG=1: log where a program fails the proof
+    if (vs_dbg < 0) vs_dbg = getenv("XCDE_VSTORE_DEBUG") != NULL;
+#define VS_FAIL() do { if (vs_dbg) rt_logf("[vstore] gives up at pc %x (%016llx, line %d)\n", (unsigned)(i * 8), \
+                                           (unsigned long long)code[i], __LINE__); info->vstore_k = 0; return; } while (0)
+#define VS_SET(reg, val) do { if ((reg) != RZ) r[(reg)] = (val); } while (0)
+#define VS_CLOBBER(reg, n) do { for (int q_ = 0; q_ < (n); q_++) if ((reg) + q_ < RZ) r[(reg) + q_] = zero; } while (0)
+    for (size_t i = 0; i < end; i++) {
+        if (i % 4 == 0) continue;
+        uint64_t w = code[i];
+        int d = (int)bits(w, 0, 8), a = (int)bits(w, 8, 8);
+        int pr = (int)bits(w, 16, 3);
+        bool prn = bits(w, 19, 1);
+        if (pr == PT && prn) continue;  // never executes
+        bool guarded = !(pr == PT && !prn);
+        VsVal v = zero;
+        if (OPM(0xe300000000000000ull, 0xfff0000000000000ull)) {  // EXIT: the end of the straight-line code (what
+            if (!guarded) break;                                    // follows, e.g. the self-branch padding, never runs)
+            continue;
+        } else if ((w >> 57) == (0xe2ull >> 1) || OPM(0xf0f8000000000000ull, 0xfff8000000000000ull) ||
+                   OPM(0xf0a8000000000000ull, 0xfff8000000000000ull)) {
+            VS_FAIL();  // branches / the SSY stack / KIL / BAR before the end: not straight-line
+        } else if (OPM(0x50b0000000000000ull, 0xfff8000000000000ull)) {
+            continue;  // NOP
+        } else if (OPM(0xeed0000000000000ull, 0xfff8000000000000ull) || OPM(0xeed8000000000000ull, 0xfff8000000000000ull)) {
+            if (!bits(w, 51, 1)) VS_FAIL();  // LDG
+            int size = (int)bits(w, 48, 3);
+            int64_t off = sbits(w, 20, 24);
+            if (!bits(w, 45, 1) || a >= RZ - 1) VS_FAIL();  // (32-bit address)
+            const VsVal *l = &r[a], *h = &r[a + 1];
+            if (l->kind != VS_SBLO || h->kind != VS_SBHI || l->slot != h->slot || l->k != h->k || l->c != h->c || !l->k) VS_FAIL();
+            if (slot >= 0 && (l->slot != slot || l->k != k)) VS_FAIL();
+            slot = l->slot; k = l->k;
+            int64_t at = (int64_t)l->c + off;
+            uint32_t n = size < 4 ? (size < 2 ? 1u : 2u) : size == 4 ? 4u : size == 5 ? 8u : 16u;
+            if (at < 0 || at + n > 0x10000000) VS_FAIL();
+            if ((uint32_t)at < lo) lo = (uint32_t)at;
+            if ((uint32_t)at + n > hi) hi = (uint32_t)at + n;
+            stores++;
+            continue;
+        } else if (OPM(0xefd8000000000000ull, 0xfff8000000000000ull)) {  // ALD
+            int n = 1 + (int)bits(w, 47, 2);
+            uint32_t addr = (uint32_t)bits(w, 20, 10);
+            for (int q = 0; q < n; q++) {
+                VsVal x = zero;
+                if (!guarded && a == RZ && addr + 4 * q == 0x2FC) { x.kind = VS_VID; x.k = 1; }
+                VS_SET(d + q, x);
+            }
+            continue;
+        } else if (OPM(0x3600000000000000ull, 0xfec0000000000000ull)) {  // XMAD, imm16 B
+            bool ha = bits(w, 53, 1), psl = bits(w, 36, 1), mrg = bits(w, 37, 1), ext = bits(w, 38, 1);
+            bool sa = bits(w, 48, 1), sb = bits(w, 49, 1), wcc = bits(w, 47, 1);
+            int cmode = (int)bits(w, 50, 3), cr = (int)bits(w, 39, 8);
+            uint32_t imm = (uint32_t)bits(w, 20, 16);
+            if (wcc) cc = zero;
+            bool plain = !guarded && !mrg && !ext && !sa && !sb && !wcc && cmode == 0 && r[a].kind == VS_VID;
+            if (plain && !ha && !psl && cr == RZ) {  // (a & 0xFFFF) * imm
+                v.kind = VS_XLO; v.k = r[a].k; v.c = r[a].c; v.imm = imm;
+            } else if (plain && ha && psl && cr != RZ && r[cr].kind == VS_XLO && r[cr].k == r[a].k && r[cr].c == r[a].c &&
+                       r[cr].imm == imm) {  // ((a >> 16) * imm << 16) + (a & 0xFFFF) * imm = a * imm
+                v.kind = VS_VID; v.k = r[a].k * imm; v.c = r[a].c * imm;
+            }
+            VS_SET(d, v);
+            continue;
+        } else if (OPM(0x4c10000000000000ull, 0xfff8000000000000ull)) {  // IADD, cbuf B
+            bool na = bits(w, 49, 1), nb = bits(w, 48, 1), x = bits(w, 43, 1), wcc = bits(w, 47, 1);
+            int bank = (int)bits(w, 34, 5);
+            uint32_t off = (uint32_t)bits(w, 20, 14) * 4;
+            bool sbw = bank == 0 && off >= 0x110 && off < 0x210 && (off - 0x110) % 16 <= 4;  // sbuf entry lo / hi word
+            int s = (int)((off - 0x110) / 16);
+            VsVal ncc = zero;
+            if (!guarded && !na && !nb && sbw && (off - 0x110) % 16 == 0 && !x && wcc && r[a].kind == VS_VID) {
+                v.kind = VS_SBLO; v.slot = (uint8_t)s; v.k = r[a].k; v.c = r[a].c;
+                ncc = v;
+            } else if (!guarded && !na && !nb && sbw && (off - 0x110) % 16 == 4 && x && a == RZ && cc.kind == VS_SBLO && cc.slot == s) {
+                v = cc; v.kind = VS_SBHI;
+            }
+            if (wcc) cc = ncc;  // (the GLSL writes cc only with the CC bit; IADD.X alone just reads it)
+            VS_SET(d, v);
+            continue;
+        } else if (OPM(0x1c00000000000000ull, 0xfe00000000000000ull)) {  // IADD32I
+            bool wcc = bits(w, 52, 1), x = bits(w, 53, 1), neg = bits(w, 56, 1);
+            uint32_t imm = (uint32_t)bits(w, 20, 32);
+            if (wcc) cc = zero;
+            if (!guarded && !wcc && !x && !neg && r[a].kind == VS_VID && imm < 0x1000000) { v = r[a]; v.c += imm; }
+            VS_SET(d, v);
+            continue;
+        } else if (OPM(0x5c98000000000000ull, 0xfff8000000000000ull)) {  // MOV, reg B
+            if (!guarded && bits(w, 39, 4) == 0xF) v = r[(int)bits(w, 20, 8)];
+            VS_SET(d, v);
+            continue;
+        } else if (OPM(0xef90000000000000ull, 0xfff8000000000000ull)) {  // LDC
+            int size = (int)bits(w, 48, 3);
+            VS_CLOBBER(d, size == 5 ? 2 : size >= 6 ? 4 : 1);
+            continue;
+        }
+        // everything else: no global-memory access allowed; the destination (up to four registers: wide forms) is
+        // unknown afterwards, and the carry too if this is one of the other emitters that write it
+        if (OPM(0x5c10000000000000ull, 0xfff8000000000000ull) || OPM(0x3810000000000000ull, 0xfef8000000000000ull) ||
+            OPM(0x5cc0000000000000ull, 0xfff0000000000000ull) || OPM(0x4cc0000000000000ull, 0xfff0000000000000ull) ||
+            OPM(0x38c0000000000000ull, 0xfef0000000000000ull) || OPM(0x5b00000000000000ull, 0xff00000000000000ull) ||
+            OPM(0x4e00000000000000ull, 0xfe00000000000000ull) || OPM(0x5100000000000000ull, 0xff80000000000000ull) ||
+            OPM(0x5c18000000000000ull, 0xfff8000000000000ull) || OPM(0x4c18000000000000ull, 0xfff8000000000000ull) ||
+            OPM(0x3818000000000000ull, 0xfef8000000000000ull))
+            cc = zero;  // (IADD reg / imm, IADD3, XMAD reg / cbuf forms, ISCADD)
+        bool single = OPM(0x5980000000000000ull, 0xff80000000000000ull) || OPM(0x4980000000000000ull, 0xff80000000000000ull) ||
+                      OPM(0x5180000000000000ull, 0xff80000000000000ull) || OPM(0x3280000000000000ull, 0xfe80000000000000ull) ||  // FFMA
+                      OPM(0x5c68000000000000ull, 0xfff8000000000000ull) || OPM(0x4c68000000000000ull, 0xfff8000000000000ull) ||
+                      OPM(0x3868000000000000ull, 0xfef8000000000000ull) ||  // FMUL
+                      OPM(0x5c58000000000000ull, 0xfff8000000000000ull) || OPM(0x4c58000000000000ull, 0xfff8000000000000ull) ||
+                      OPM(0x3858000000000000ull, 0xfef8000000000000ull) ||  // FADD
+                      OPM(0x4c98000000000000ull, 0xfff8000000000000ull) || OPM(0x3898000000000000ull, 0xfef8000000000000ull) ||
+                      OPM(0x0100000000000000ull, 0xfff0000000000000ull) ||  // MOV cbuf / imm, MOV32I
+                      OPM(0x1e00000000000000ull, 0xfe00000000000000ull) || OPM(0x0c00000000000000ull, 0xfc00000000000000ull) ||
+                      OPM(0x0800000000000000ull, 0xfc00000000000000ull);  // FMUL32I, FFMA32I, FADD32I
+        VS_CLOBBER(d, single ? 1 : 4);
+    }
+#undef VS_FAIL
+#undef VS_SET
+#undef VS_CLOBBER
+    if (!stores || slot < 0 || !k) {
+        if (vs_dbg) rt_logf("[vstore] no proven store (%d stores, slot %d, k %u, %zu words)\n", stores, slot, k, end);
+        info->vstore_k = 0;
+        return;
+    }
+    info->vstore_slot = slot;
+    info->vstore_k = k;
+    info->vstore_lo = lo;
+    info->vstore_hi = hi;
+}
+
 ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, const ShaderKey *key) {
     ShaderInfo *info = calloc(1, sizeof *info);
     info->stage = stage;
@@ -3030,6 +3182,17 @@ ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, c
     free(c->stk_tgt);
     c->stk_tgt = NULL;
     if (c->fail) { free(c->body.buf); free(c); return info; }
+    if (stage == STAGE_VERTEX && c->glsl && !(key && key->xfb_n) && info->uses_gmem_store &&  // (branches: checked there)
+        !info->uses_gmem_load && !info->ntex)
+        vstore_analyze(info, (const uint64_t *)code, end);  // [XCDE] T-STG-RENAME
+    else if (stage == STAGE_VERTEX && info->uses_gmem_store && getenv("XCDE_VSTORE_DEBUG")) {
+        rt_logf("[vstore] not analysed: glsl %d branch %d xfb %d load %d ntex %d\n", (int)c->glsl, (int)any_branch,
+                (int)(key && key->xfb_n), (int)info->uses_gmem_load, info->ntex);
+        for (size_t i = 0; any_branch && i < end; i++) {
+            uint64_t w = ((const uint64_t *)code)[i];
+            if (i % 4 && (w >> 60) == 0xe) rt_logf("[vstore]   flow pc %zx: %016llx (of %zu words)\n", i * 8, (unsigned long long)w, end);
+        }
+    }
     if (c->glsl) return glsl_finish(c, flow_mode, dbg);
 
     // ---------------------------------------------------------- MSL source
