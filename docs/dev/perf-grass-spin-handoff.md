@@ -4,6 +4,17 @@ Branch `perf/grass-camera-spin` (off `custom`). Goal (user): hold the FPS cap (6
 with the grass draw distance at Ultra; a proper code fix, no quick hacks; headless test runs of about 1 minute each,
 no long runs.
 
+## Cleanup (2026-11-29, end of the seventh session)
+
+All recordings and profiling output of this work were deleted at the user's request: `build/bench/runs/` (run logs,
+`XCDE_CRIT` recordings, CPU samples), `build/bench/shots/` (incl. the `mo_*` shimmer references), the shader dumps in
+`build/bench/handoff/`, and the bench exe folders (`mrg`, `nat`, `bs`, `crit`, `envf`). Run names, folders and dump paths
+mentioned below no longer exist; the numbers in this doc are what is left. Kept: the bench shader cache
+(`build/bench/cache`), the game library `build/gb_test4` (id `92e9a97a5c3a0e3a`, matches the current exe) and
+`build/gb_res4`, the D: backups, and the tools in the code (all off by default). The bench scripts now default to
+`BENCH_EXE=cur`: before a run, `mkdir build/bench/cur` and copy `build/xcde.exe` + `xcde.pdb` into it (they stop with
+a message when it is missing).
+
 ## Measurement rules (learned the hard way, 2026-11-29) - read before any perf run
 
 1. **Reproduce the user's overlay first.** Before reporting any fps, run once the way the user plays and check the
