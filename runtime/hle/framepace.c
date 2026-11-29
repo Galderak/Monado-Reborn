@@ -884,7 +884,11 @@ void xcde_limiter_spin(void) {
                     if (wake - now > 2000000) wake = now + 2000000;  // short naps: the loop re-checks in between
                     static int logged;
                     if (!logged++) LOG("[limiter] frame interval %.2f ms: sleeping until %.2f ms before each frame end\n", lo / 1e6, wake_margin / 1e6);
+                    extern volatile int g_crit_on;
+                    extern void kernel_crit_host(uint32_t cause);
+                    if (g_crit_on) kernel_crit_host(4);  // [XCDE] XCDE_CRIT: CRIT_HOST_LIMITER (runtime/kernel.h)
                     plat_sleep_until_ns(wake);
+                    if (g_crit_on) kernel_crit_host(0);
                     g_limiter_slept_ns += plat_now_ns() - now;
                     lim_turns_since_sleep = 0;
                     return;

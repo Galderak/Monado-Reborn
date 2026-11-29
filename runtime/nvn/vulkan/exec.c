@@ -233,7 +233,10 @@ void vk_wait_seq(uint64_t seq) {
     uint64_t t0 = plat_now_ns();
     const char *was = g_rq_where;
     vk_rq_at(wait_why ? wait_why : "GPU wait");
+    bool crit = g_crit_on;  // [XCDE] XCDE_CRIT: a guest thread waiting for the GPU (a no-op on the render worker)
+    if (crit) kernel_crit_host(CRIT_HOST_GPU);
     VkResult r = vkWaitSemaphores(g_vk.dev, &wi, 10ull * 1000000000ull);
+    if (crit) kernel_crit_host(0);
     if (tl_rq_worker) g_rq_where = was;
     uint64_t dt = plat_now_ns() - t0;
     stat_wait_ns += dt;
@@ -11086,6 +11089,11 @@ bool backend_async(void) {
 static void scan_fences(uint64_t handle, uint64_t ticket, int depth);
 static uint64_t rq_push_result(int kind, uint64_t a, uint64_t result_seq) {
     fast_mutex_lock(&rq_lock);
+    if (g_crit_on && (rq_tail - rq_head >= RQ_N || (kind == RJ_PRESENT && rq_presents >= 2))) {  // [XCDE] XCDE_CRIT
+        kernel_crit_host(CRIT_HOST_RQ_FULL);
+        while (rq_tail - rq_head >= RQ_N || (kind == RJ_PRESENT && rq_presents >= 2)) fast_cond_wait(&rq_done_cv, &rq_lock);
+        kernel_crit_host(0);
+    }
     while (rq_tail - rq_head >= RQ_N || (kind == RJ_PRESENT && rq_presents >= 2)) fast_cond_wait(&rq_done_cv, &rq_lock);
     if (kind == RJ_EXEC) scan_fences(a, rq_tail + 1, 0);  // (under the lock: its syncs carry this job's ticket before anyone waits)
     rq[rq_tail % RQ_N] = (RJob){kind, a, result_seq};
@@ -11097,11 +11105,16 @@ static uint64_t rq_push_result(int kind, uint64_t a, uint64_t result_seq) {
 }
 
 static uint64_t rq_push(int kind, uint64_t a) { return rq_push_result(kind, a, 0); }
+// [XCDE] XCDE_CRIT: the frame mark on the presenting guest thread sits in these entry points from nvnQueuePresentTexture,
+// not in objects.c: objects.c is a shader-signature input (tools/build/shader_sig.py), so a hook there would mark every
+// precompiled cache stale. (The non-Windows synchronous path calls backend_present directly and records no marks.)
 uint64_t backend_queue_present_fenced(NvnTexture *t, uint64_t *seq) {
+    kernel_crit_present();
     return rq_push_result(RJ_PRESENT, (uint64_t)(uintptr_t)t, (uint64_t)(uintptr_t)seq);
 }
 
 uint64_t backend_present_fenced_sync(NvnTexture *t) {
+    kernel_crit_present();
     backend_present(t); renderer_submit(); return renderer_fence_seq();
 }
 
@@ -11123,7 +11136,10 @@ bool backend_is_stalled(void) {
 
 void backend_wait_ticket(uint64_t ticket) {  // (guest threads) the worker has run every job up to that one
     fast_mutex_lock(&rq_lock);
+    bool crit = g_crit_on && rq_done < ticket;  // [XCDE] XCDE_CRIT: a host wait on the render worker
+    if (crit) kernel_crit_host(CRIT_HOST_RQ_WAIT);
     while (rq_done < ticket) fast_cond_wait(&rq_done_cv, &rq_lock);
+    if (crit) kernel_crit_host(0);
     fast_mutex_unlock(&rq_lock);
 }
 void backend_drain(void) {
@@ -11156,7 +11172,7 @@ static void scan_fences(uint64_t handle, uint64_t ticket, int depth) {
 
 void backend_queue_execute(uint64_t handle) { rq_push(RJ_EXEC, handle); }
 uint64_t backend_queue_fence(uint64_t guest_sync) { return rq_push(RJ_FENCE, guest_sync); }
-void backend_queue_present(NvnTexture *t) { rq_push(RJ_PRESENT, (uint64_t)(uintptr_t)t); }
+void backend_queue_present(NvnTexture *t) { kernel_crit_present(); rq_push(RJ_PRESENT, (uint64_t)(uintptr_t)t); }
 void backend_queue_destroy(NvnTexture *t) { rq_push(RJ_DESTROY, (uint64_t)(uintptr_t)t); }
 
 void backend_execute(uint64_t handle) {
