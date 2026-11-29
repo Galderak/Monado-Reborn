@@ -1,0 +1,3 @@
+# xcde input v1
+# no input at all: with DRIVE_SLOT / XCDE_BOOT_SAVE the game loads the save from the title in code, then stands still
+1 0 0 0 0 0

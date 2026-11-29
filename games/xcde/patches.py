@@ -587,6 +587,25 @@ for _site, (_word, _emit, _note) in TITLE_EXIT_PATCHES.items():
     PATCHES[_site] = Patch(_word, _emit, 'LINUX-033', _note)
 
 
+# Test shortcut (runtime/hle/boot_save.c, docs/dev/boot-save-notes.md): XCDE_BOOT_SAVE=N loads save slot N from the
+# title in code. Both hooks sit on a state function's first instruction (before its stack frame) and do nothing
+# when the switch is unset.
+def _boot_save_list(gen, addr):
+    # Slot N selected: run the native load confirmation (f_70003986a0, the same sequence object in x0) in place of
+    # the list's idle state, as a tail call; it installs the following native states itself.
+    return ('{ extern _Bool xcde_boot_save_list(Cpu *c); extern void f_70003986a0(Cpu *c); '
+            'if (xcde_boot_save_list(c)) { f_70003986a0(c); return; } } ' + _plain(gen, addr))
+
+
+BOOT_SAVE_PATCHES = {
+    0x70003c4710: (0xf81e0ff3, _prefix('xcde_boot_save_title'), 'title menu idle state; select and confirm Load Game'),
+    0x70003970f0: (0xd104c3ff, _boot_save_list, 'save/load list idle state; select slot N, native load confirmation'),
+}
+for _site, (_word, _emit, _note) in BOOT_SAVE_PATCHES.items():
+    assert _site not in PATCHES, f'Conflicting boot save patch at {_site:#x}'
+    PATCHES[_site] = Patch(_word, _emit, 'BOOT-SAVE', _note)
+
+
 # LINUX-033 r2 (runtime/hle/system_exit.c): keep all six System menu rows and attach the resource's unused seventh
 # native widget as Exit; the original controller still owns selection, permissions and cleanup.
 def _system_construct(gen, addr):

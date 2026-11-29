@@ -794,7 +794,13 @@ static void fill_state(Cpu *c) {
     if (ry > 16000) b |= 1ull << 21;
     if (rx > 16000) b |= 1ull << 22;
     if (ry < -16000) b |= 1ull << 23;
-    { extern uint64_t renderer_present_count(void); diag_input(renderer_present_count(), &b, &lx, &ly, &rx, &ry); }  // [XCDE] T029
+    {   // [XCDE] T029; XCDE_BOOT_SAVE: route frames count from the confirmed load, no replay input before it
+        extern uint64_t renderer_present_count(void);
+        extern uint64_t xcde_boot_save_buttons(uint64_t frame);
+        uint64_t presented = renderer_present_count(), route = diag_route_frame(presented);
+        if (route != UINT64_MAX) diag_input(route, &b, &lx, &ly, &rx, &ry);
+        b |= xcde_boot_save_buttons(presented);  // logos / Press Any Button
+    }
     if (getenv("XCDE_MOUSE_TEST")) rx = clamp_axis(rx + mrx), ry = clamp_axis(ry + mry);  // (tests: the mouse on top of a replay)
     {   // (tests: XCDE_RX_RAW=<frame>:<value>:<frames>,... - the right stick's x set to <value>, unclamped)
         static int n = -1;

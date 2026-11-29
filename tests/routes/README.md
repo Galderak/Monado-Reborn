@@ -12,3 +12,30 @@ Buttons: A=1 B=2 X=4 Y=8 L=0x40 R=0x80 ZL=0x100 ZR=0x200 Plus=0x400 Minus=0x800,
 
 `input_sample.txt` is a minimal example route (A, Plus and stick up on the title); it holds no game data. Routes that
 load a save (`load_*`, `save_a`, `menu_*`, `battle_*`) expect `DRIVE_SAVE=<folder with save_0/>`.
+
+## Loading a save without the menus (`XCDE_BOOT_SAVE`)
+
+New test runs load their save in code, not through title and save-list presses (which land on the wrong slot when the
+boot is slower or faster): `DRIVE_SAVE=<folder> DRIVE_SLOT=<n> scripts/drive_env.sh <route> <shots> <secs> <name>`
+(`XCDE_BOOT_SAVE=<n>`: 0 = autosave, 1.. = manual saves as the Load Game list shows them; `XCDE_BOOT_STORY=1` for the
+Future Connected list). An empty slot ends the run with a FATAL. How it works: `runtime/hle/boot_save.c`,
+`docs/dev/boot-save-notes.md`.
+
+With the switch, **route frames, `XCDE_SHOTS` frames and `XCDE_EXIT_AFTER_SHOTS` count from the confirmed load** (route
+frame 0), so boot time never shifts a route. Routes hold only the test input: `boot_idle.txt` (stand still),
+`boot_spin.txt` (turn the camera right from 300), `boot_walk.txt` (`load_walk`'s circles from 300). The old `load_*`
+routes still press through the menus: don't combine them with `DRIVE_SLOT`.
+
+Measured 2026-11-29 (deterministic, hidden, 1280x720, portable saves, slot 1 = Gaur Plain):
+
+| Phase | Frames | Time (one run alone) |
+|---|---|---|
+| Boot, logos, Press Any Button, title, load list | load confirmed at presented frame 771 | ~15 s |
+| Loading screen | route frames 0..~200 | ~8 s |
+| Field up (location banner) | route frame ~250 | |
+| Field, deterministic mode | ~9.5 fps | ~35 s per 300 frames |
+
+The deterministic mode (`drive_env.sh` always sets it) turns off the vertex cache, occlusion culling, async render and
+background shader builds for reproducible frames, hence the low field frame rate: expect long runs. Two runs of
+`boot_walk` gave identical hashes on all 1344 frames. Runs in parallel share the GPU: fine for checks, never for
+anything performance-related.
