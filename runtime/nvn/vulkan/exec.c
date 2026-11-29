@@ -5689,9 +5689,13 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
     if (vc_chunk < 0) { const char *e = getenv("XCDE_VC_CHUNK"); vc_chunk = !e || atoi(e) != 0; }
     uint64_t lo = req_lo, hi = req_hi;
     if (vc_chunk) {
-        uint64_t clo = req_lo & ~(VC_CHUNK - 1), chi = clo + VC_CHUNK;
+        // [XCDE] T-VC-SPAN: a range that crosses a chunk boundary is rounded out to whole chunks too. Without this, the
+        // Gaur Plain field at Ultra grass bound one CPU-written ~2.3 MB stream at ~45 offsets a page apart; each window
+        // was an entry of its own, and every written page was copied into all of them (~21,000 page copies, ~83 MB over
+        // PCIe a frame: GPU 18.5-22.7 ms, 47 fps on an RTX 4090). Rounded, the windows share two or three entries.
+        uint64_t clo = req_lo & ~(VC_CHUNK - 1), chi = (req_hi + VC_CHUNK - 1) & ~(VC_CHUNK - 1);
         if (chi > gmem_size) chi = gmem_size;
-        if (req_hi <= chi) { lo = clo; hi = chi; }
+        if (chi - clo <= VC_MAX_RANGE) { lo = clo; hi = chi; }
     }
     uint64_t pend = vk_pending_seq();
     uint64_t h = (lo * 0x9E3779B97F4A7C15ull) ^ (hi * 0xC2B2AE3D27D4EB4Full);
@@ -5702,6 +5706,23 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
         if (c->buf && c->lo == lo && c->hi == hi) { e = c; break; }
         if (!c->buf && free_slot == ~0u) free_slot = slot;
         if (c->buf && c->used_seq < pend && (old_slot == ~0u || c->used_seq < vc_tab[old_slot].used_seq)) old_slot = slot;
+    }
+    if (!e && vc_chunk && lo != hi) {
+        // [XCDE] T-VC-SPAN: an entry up to 3 chunks larger on either side that holds the whole range serves it too
+        // (the sliding windows over one stream otherwise still made ~6 entries, each copying the same written pages)
+        for (int d = 1; d <= 6 && !e; d++)
+            for (int dl = 0; dl <= d && dl <= 3 && !e; dl++) {
+                int dh = d - dl;
+                if (dh > 3 || (uint64_t)dl * VC_CHUNK > lo) continue;
+                uint64_t xl = lo - (uint64_t)dl * VC_CHUNK, xh = hi + (uint64_t)dh * VC_CHUNK;
+                if (xh > gmem_size || xh - xl > VC_MAX_RANGE) continue;
+                uint64_t xhash = (xl * 0x9E3779B97F4A7C15ull) ^ (xh * 0xC2B2AE3D27D4EB4Full);
+                uint32_t xs = (uint32_t)(xhash ^ (xhash >> 32)) & (VC_TAB - 1);
+                for (int probe = 0; probe < 16; probe++, xs = (xs + 1) & (VC_TAB - 1)) {
+                    VcEnt *c = &vc_tab[xs];
+                    if (c->buf && c->lo == xl && c->hi == xh) { e = c; lo = xl; hi = xh; break; }  // (no stop at a hole: drops leave them)
+                }
+            }
     }
     if (!e) {  // a new range: its own device-local buffer (gen 0: copied whole at the submission)
         if (vc_npend == VC_TAB) return false;
@@ -5795,6 +5816,19 @@ void vc_flush(void) {
     prof_vc_scan_ns += SDL_GetTicksNS() - t0;
     VkCommandBuffer cb = VK_NULL_HANDLE;
     bool stage = atomic_load(&vc_lag) && vc_stage_on();
+    {   // DIAG XCDE_VC_DUMP=<frame>: each pending entry of that frame's flushes, with the pages it will copy
+        static long dump_at = -2;
+        if (dump_at == -2) { const char *e = getenv("XCDE_VC_DUMP"); dump_at = e ? atol(e) : -1; }
+        if (dump_at >= 0 && renderer_present_count() == (uint64_t)dump_at)
+            for (int i = 0; i < vc_npend; i++) {
+                VcEnt *e = &vc_tab[vc_pend[i]];
+                uint64_t dirty = 0;
+                for (uint64_t p = e->lo / VC_PAGE; p < e->hi / VC_PAGE; p++)
+                    if (!(vc_page_gpu && vc_page_gpu[p] == 1) && !(e->gen && vc_page_gen[p] <= e->gen)) dirty++;
+                LOG("[vcdump] %llx..%llx %llu KB gen %u dirty %llu pages\n", (unsigned long long)(e->lo + HEAP_BASE),
+                    (unsigned long long)(e->hi + HEAP_BASE), (unsigned long long)((e->hi - e->lo) >> 10), e->gen, (unsigned long long)dirty);
+            }
+    }
     for (int i = 0; i < vc_npend; i++) {
         VcEnt *e = &vc_tab[vc_pend[i]];
         VkBufferCopy cp[256];
