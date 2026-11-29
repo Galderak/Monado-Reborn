@@ -14,18 +14,26 @@ frame times over route frames 600-2900 (`tools/diag/rt_summary.py <log> <anchor+
 BENCH_END=3000 BENCH_HIDDEN=1 BENCH_NOAUDIO=1 BENCH_WINDOWED=1 bench_vis.sh tests/routes/boot_{idle,spin}.txt 150 <tag>
 "fps=unlimited"`; switches off with `XCDE_STG_RENAME=0 XCDE_STG_HOIST=0`. Runs 35-41 s each.
 
-| Run | median ms | p99 ms | pre-merge (`9b7c74e`, visible) |
-|---|---|---|---|
-| standing, rename/hoist on (x2) | 8.21 / 7.45 | 10.70 / 10.42 | 10.6 / 11.4 |
-| standing, off | 8.73 | 12.02 | 12.3 / 13.1 |
-| turning (`boot_spin`), on (x2) | 9.58 / 9.69 | 13.45 / 14.19 | - |
-| turning, off | 10.30 | 14.19 | 10.9 / 13.1 (old route) |
+**The reference place is slot 1** (`XCDE_BOOT_SAVE=1` = `bfsgame00`, the second row of the Load list: Gaur Plain looking
+out over the open field; the user's "second save slot"). Slot 2 (`bfsgame01`) faces a cliff base and is much lighter:
+not the reference. Slot 1 loads slower: field up at route frame ~1000; measure route frames 1300-3600, `BENCH_END=3700`,
+~50 s a run.
 
-- Standing in the field now holds ~120-130 fps (the merge took ~2.5-3.5 ms off). **Turning does not hold 120:**
-  ~104 fps median with the switches, p99 ~14 ms (~70 fps). The goal is now the turning case.
-- Rename/hoist still help ~0.6-0.7 ms turning, ~0.5-1.3 ms standing (run-to-run noise ~0.8 ms standing).
-- The overlay while turning: GPU busy ~7.7 ms of a 9.5 ms frame, GPU 81 %: not purely GPU-bound; ~45-97 pipeline
-  "build waits" (~100 ms) per field window even with a current cache.
+| Slot 1, open field | median ms | p99 ms | pre-merge (`9b7c74e`, visible, same view) |
+|---|---|---|---|
+| standing, rename/hoist on (x2) | 10.79 / 10.68 | 12.26 / 12.56 | 10.6 / 11.4 |
+| standing, off | 11.75 | 13.19 | 12.3 / 13.1 |
+| turning (`boot_spin`), on (x2) | 9.82 / 9.79 | 13.30 / 13.08 | - |
+| turning, off | 10.91 | 13.92 | 10.9 / 13.1 |
+
+(Slot 2, cliff base, for reference: standing 7.5-8.2 ms with the switches, turning 9.6-9.7 / p99 13.5-14.2.)
+
+- **The merge changed almost nothing in the open field:** ~93 fps standing with the switches (10.7 ms vs 10.6
+  pre-merge), ~85 fps off. Turning averages ~102 fps (the turn sweeps through lighter views) with p99 ~13 ms (~76 fps).
+  120 (8.3 ms) is held in neither case: the gap is ~2.4 ms standing.
+- Rename/hoist still save ~1.0-1.1 ms (standing and turning), consistent across runs (noise ~0.1 ms here).
+- Overlay in the field: GPU busy ~8.0-8.9 ms of a 10-11 ms frame, GPU ~79 %: CPU and GPU both matter (as in the
+  third session: CPU and GPU take turns, frame lag off).
 - Not done: a visible fullscreen confirmation (turning is clearly under 120 headless), GPU pass profile / CPU sampler of
   the turning case (next step to pick the fix), the D: deploy of this build (needs the new lasgame.dll + re-precompile check).
 

@@ -41,6 +41,8 @@ background shader builds for reproducible frames, hence the low field frame rate
 Real-time perf runs (2026-11-29, `build/bench/handoff/bench_vis.sh` with `BENCH_HIDDEN=1 BENCH_NOAUDIO=1
 BENCH_WINDOWED=1 XCDE_BOOT_SAVE=2 BENCH_END=3000`, 4K Ultra, `fps=unlimited`, warm shader cache): the load is confirmed
 at presented frame ~3690 (~16 s, the uncapped title spins fast), the field is up within ~2 s, and route frames
-600-3000 take ~18 s: **35-41 s a run**, exit on the shot. Slot 2 = `bfsgame01` (Gaur Plain, cliff base). Two runs of
+600-3000 take ~18 s: **35-41 s a run**, exit on the shot. Slot 2 = `bfsgame01` (Gaur Plain, cliff base). Slot 1 =
+`bfsgame00` (Gaur Plain looking out over the open field, the grass-perf reference) loads slower: field up at route
+frame ~1000; route frames 1300-3600 with `BENCH_END=3700` take **~50 s a run**. Two runs of
 `boot_walk` gave identical hashes on all 1344 frames. Runs in parallel share the GPU: fine for checks, never for
 anything performance-related.
