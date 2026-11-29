@@ -571,6 +571,19 @@ Review follow-ups on the two commits above (the Windows runtime is still not exe
   appeared are never grouped together, so the title's menu stays at its 16:9 place and the quest bar at the edge.
   A menu's icon and its label in one row are never kept apart (the quest screen's "Y Categories" icon sat higher),
   and the row's background, drawn without a size, now moves with them.
+- 16:10 (2026-11-29): the arts palette's "!" badges, and the palette's slots right of the centre, no longer jump between
+  the bottom edge and their 16:9 place in battle (120 fps, real-time runs of the new `tests/routes/boot_battle_arts.txt`:
+  128-185 such switches a fight before, 0 after). Several causes, all in `runtime/ui_scale.h`: the slots right of the
+  centre are drawn before any piece they go with, so they were at 16:9 for the palette's first frame each time it was
+  shown, and so never "on the edge since they appeared" - an effect drawn as is over the palette then took them into
+  its group (fixed by remembering pieces that went away while on an edge, by taking a scaled neighbour's anchor when
+  the two together are no window, and by counting a piece on its edge for 400 ms as established there); a badge with
+  its glow made the palette's group 363+ px tall, a "window" (a group of stacked pieces on the bottom edge is now a window
+  only with a piece as tall as one); a new badge touching an enemy's marker over it went with the marker (a new piece
+  above the band and on an established edge piece now goes with that piece first); and damage numbers, which the game
+  steps at 30 fps, were never taken for markers at 120 fps (the "3 moves in 6 frames" test now counts frames of 30
+  fps). Checked with an offline replay of `XCDE_UI_SCALE_TRACE` traces through the header (identical decisions to the
+  game with the old code). Left: an enemy standing still just over the palette can still pull a badge off the edge.
 - Verified in hidden scripted runs at 1280x800 (and 1280x720 as control): field, battle (reticle on the enemy), main
   menu (unchanged, in the 16:9 box), an area switch (the load screen is black across the whole window). Unit tests:
   `test_ui_scale`, `test_settings_roundtrip`, `test_output_scale`, `tests/unit/test_patches.py`.

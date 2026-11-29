@@ -23,7 +23,9 @@ Future Connected list). An empty slot ends the run with a FATAL. How it works: `
 
 With the switch, **route frames, `XCDE_SHOTS` frames and `XCDE_EXIT_AFTER_SHOTS` count from the confirmed load** (route
 frame 0), so boot time never shifts a route. Routes hold only the test input: `boot_idle.txt` (stand still),
-`boot_spin.txt` (turn the camera right from 300), `boot_walk.txt` (`load_walk`'s circles from 300). The old `load_*`
+`boot_spin.txt` (turn the camera right from 300), `boot_walk.txt` (`load_walk`'s circles from 300),
+`boot_battle_arts.txt` (slot 2 of `save/`, a cave fight: target with L / R at 300, engage, then the d-pad and A use arts
+every 3 s - the arts palette, its "!" badges and damage numbers; at the FPS option's 120 multiply its frames by 4). The old `load_*`
 routes still press through the menus: don't combine them with `DRIVE_SLOT`.
 
 Measured 2026-11-29 (deterministic, hidden, 1280x720, portable saves, slot 1 = Gaur Plain):

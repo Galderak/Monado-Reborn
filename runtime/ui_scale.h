@@ -92,9 +92,15 @@ static inline bool ui_scale_in_band_(const float b[4], float w, float h) {  // (
 // dialogue boxes, the area banner, markers over people and enemies, the reticle - scaled piece by piece they came apart
 // (a panel and its text with different anchors) and moved off what they mark. A group that crosses the middle of the
 // width and covers half the height or more is a window (a menu) and is not scaled either.
+// (of the height: on the bottom edge, a group reaching no higher than UI_SCALE_STACK_TOP is a window only with a piece
+// UI_SCALE_WINDOW_PIECE tall - ui_scale_frame_begin_dt)
+#define UI_SCALE_WINDOW_PIECE 0.5f
+#define UI_SCALE_STACK_TOP 0.3f
+static inline bool ui_scale_window_(const float b[4], float w, float h) {
+    return b[0] < w * 0.5f && b[2] > w * 0.5f && b[3] - b[1] >= h * 0.5f;
+}
 static inline bool ui_scale_hud_group_(const float b[4], float w, float h) {
-    if (!ui_scale_in_band_(b, w, h)) return false;
-    return !(b[0] < w * 0.5f && b[2] > w * 0.5f && b[3] - b[1] >= h * 0.5f);
+    return ui_scale_in_band_(b, w, h) && !ui_scale_window_(b, w, h);
 }
 typedef struct {
     bool valid;
@@ -153,7 +159,7 @@ static inline bool ui_scale_group_anchor(UiScaleGroup *g, const float box[4], fl
 #define UI_SCALE_EDGE_HOLD 45  // (30 fps frames: 1.5 s)
 #define UI_SCALE_FLAT_SET 2    // (30 fps frames: a piece shown as is, or on its edge, this long keeps that against the other kind)
 #define UI_SCALE_FRAME_MS (1000.0f / 30.0f)
-#define UI_SCALE_MOVES 3  // (moves in the last 6 frames that make a marker)
+#define UI_SCALE_MOVES 3  // (moves in the last 6 frames of 30 fps that make a marker)
 // an effect: a box that is a window on its own (across the middle, half the height or more), not still or just shown
 static inline bool ui_scale_is_fx_(const float b[4], bool still, bool young, float w, float h) {
     return (!still || young) && b[0] < w * 0.5f && b[2] > w * 0.5f && b[3] - b[1] >= h * 0.5f;
@@ -180,7 +186,7 @@ typedef struct {
     bool fx;         // an effect (ui_scale_is_fx_): in no group, not scaled
     bool world;      // a marker in the world (it or an element it continues kept moving without changing size)
     bool was_world;  // (the element it continues was one)
-    uint8_t moves;   // its moves over the last frames (bit 0: this one)
+    uint32_t moves;  // its moves over the last frames (bit 0: this one)
     float dx, dy;    // its move since the last frame
     float org[2];    // its centre when it appeared (a marker travels from there; a wobbling badge stays)
     bool scaled;     // this frame's decision (for later draws in the same frame)
@@ -193,7 +199,7 @@ typedef struct {
     bool scaled;     // its group is scaled (the HUD on the frame's edges)
     bool world;
     bool fx;         // an effect (ui_scale_is_fx_)
-    uint8_t moves;
+    uint32_t moves;
     float edge_hold; // how long its edge anchor has been held against its group (UI_SCALE_EDGE_HOLD)
     float cx, cy;    // the group's anchor when it differs from the one held, and for how long it has
     float settle;
@@ -206,6 +212,12 @@ typedef struct {
     float edge_ay;
     float edge_t;    // how long it has been on that edge without a break
 } UiScalePrev;      // (times in 30 fps frames)
+// A HUD piece established on the top or bottom edge that is gone (UiScaleFrame.ghost): a new piece at exactly its box
+// is that piece shown again and starts on that edge. The arts palette is hidden and shown again (a battle's end and
+// the next one, menus, a talent art): its slots right of the centre are drawn before any piece they go with, and were
+// drawn at their 16:9 place for that first frame (16:10: a flash, then on the edge).
+#define UI_SCALE_GHOSTS 256  // (the slots' rings shake: many boxes each)
+typedef struct { float box[4]; float ax, ay; uint32_t stamp; } UiScaleGhost;
 typedef struct {
     UiScaleItem cur[UI_SCALE_MAX_ITEMS];  // this frame's elements so far
     int ncur;
@@ -217,6 +229,10 @@ typedef struct {
     bool dlg;        // GitHub #241: a non-cutscene bottom dialogue speaker bar was seen this frame
     bool dlg_prev;   // ...or last frame (the "A" icon and dialogue text draw before the bar)
     bool menu;       // a menu's draws (ui_scale_menu_group_): set once by the caller, its own frame state
+    float u;         // the last frame's length in frames of 30 fps (0: 1)
+    UiScaleGhost ghost[UI_SCALE_GHOSTS];  // (HUD only) the last pieces gone while established on an edge
+    int nghost;
+    uint32_t gclock;
 } UiScaleFrame;
 
 // GitHub #241: non-cutscene gameplay dialogue lays out its speaker name (y ~491..543), speaker name bar (y ~535..574,
@@ -291,6 +307,11 @@ static inline bool ui_scale_side_(const float *a, const float *b, float m) {
     float gx = fmaxf(a[0], b[0]) - fminf(a[2], b[2]);  // (the gap across; negative: overlapping)
     return hmin > 0 && oy >= 0.5f * hmin && gx <= m && gx >= -2.0f;
 }
+// one over the other (overlapping across, at most m apart down the height): a "!" badge on the arts palette
+static inline bool ui_scale_rests_on_(const float *a, const float *b, float m) {
+    float ox = fminf(a[2], b[2]) - fmaxf(a[0], b[0]), gy = fmaxf(a[1], b[1]) - fminf(a[3], b[3]);
+    return ox > 0 && gy <= m;
+}
 static inline bool ui_scale_same_(const float *a, const float *b) {
     return fabsf(a[0] - b[0]) < 0.25f && fabsf(a[1] - b[1]) < 0.25f && fabsf(a[2] - b[2]) < 0.25f && fabsf(a[3] - b[3]) < 0.25f;
 }
@@ -298,6 +319,7 @@ static inline bool ui_scale_same_(const float *a, const float *b) {
 static inline void ui_scale_frame_begin_dt(UiScaleFrame *f, float w, float h, float dt_ms) {
     // (the frame's length in 30 fps frames: 1 at 30 fps, 0.25 at 120; a hitch counts as at most 4)
     float u = dt_ms > 0 ? fminf(dt_ms / UI_SCALE_FRAME_MS, 4.0f) : 1.0f;
+    f->u = u;
     static int parent[UI_SCALE_MAX_ITEMS], owner[UI_SCALE_MAX_ITEMS];
     static float gb[UI_SCALE_MAX_ITEMS][4];
     static UiScalePrev next[UI_SCALE_MAX_ITEMS];
@@ -349,15 +371,33 @@ static inline void ui_scale_frame_begin_dt(UiScaleFrame *f, float w, float h, fl
         // (a menu's panels reach into the band - the quest screen's, over its button bar - and are no HUD)
         if (p && p->flat_life && p->life >= UI_SCALE_FLAT_SET && (f->menu || (!band[i] && !on_band)) && !wf[i] && !it[i].fx)
             gst[i] |= 1;
-        if (p && p->edge_life && p->life >= UI_SCALE_FLAT_SET && it[i].scaled) gst[i] |= 2;
+        // (or on it for UI_SCALE_SETTLE without a break: the arts palette's slots, once drawn as is for a frame as the
+        // palette appeared, were never established on the edge again - an effect drawn as is over the palette then
+        // took the slots right of its centre into its group, and they dropped to their 16:9 place under it)
+        if (p && (p->edge_life || p->edge_t >= UI_SCALE_SETTLE) && p->life >= UI_SCALE_FLAT_SET && it[i].scaled) gst[i] |= 2;
     }
-    for (int pass = 0; pass < 2; pass++)
+    // (HUD, pass -1: a new piece lying over a piece established on its edge goes with that one first - the "!" badges
+    // over the arts, shown beside an effect drawn as is over the palette, went with the effect: dropped to 16:9)
+    for (int pass = f->menu ? 0 : -3; pass < 2; pass++)
         for (int i = 0; i < n; i++)
             for (int j = i + 1; j < n; j++) {
                 if (wf[i] || wf[j] || it[i].fx || it[j].fx) continue;
                 if (ui_scale_backdrop_(f, it[i].box, w, h) || ui_scale_backdrop_(f, it[j].box, w, h)) continue;
                 int a = ui_scale_find_(parent, i), b = ui_scale_find_(parent, j);
-                if (a == b || (pass == 0 && ((gst[a] | gst[b]) & (f->menu ? 1 : 2)))) continue;
+                if (a == b) continue;
+                if (pass < 0) {  // (a new piece drawn on that edge this frame, above the edge band: one in it - the
+                                 // title's Extra Story, over the copyright's plate - goes with the menu drawn as is
+                                 // beside it. Run three times: a badge reaches the palette through its glow rings)
+                    bool ea = (gst[a] & 2) && !(gst[a] & 1) && !gst[b] && !band[j] && it[j].scaled && it[j].ay == it[i].ay;
+                    bool eb = (gst[b] & 2) && !(gst[b] & 1) && !gst[a] && !band[i] && it[i].scaled && it[i].ay == it[j].ay;
+                    if (!(ea || eb) || !it[i].scaled || (it[i].ay != 0 && it[i].ay != h) ||
+                        !ui_scale_near_(it[i].box, it[j].box, m_mid))
+                        continue;
+                    if (eb) { int t = a; a = b; b = t; }
+                    parent[b] = a; gst[a] |= gst[b];
+                    continue;
+                }
+                if (pass == 0 && ((gst[a] | gst[b]) & (f->menu ? 1 : 2))) continue;
                 // (a menu's row - an icon beside its label - is one piece: never kept apart. The quest screen's "Y"
                 // took the top edge alone on its first frame while "Categories" beside it stayed, and so for good)
                 bool row = f->menu && ui_scale_side_(it[i].box, it[j].box, m_mid);
@@ -366,11 +406,17 @@ static inline void ui_scale_frame_begin_dt(UiScaleFrame *f, float w, float h, fl
                               !ui_scale_near_(it[i].box, it[j].box, band[i] && band[j] ? m : m_mid) && !ui_scale_stacked_(it[i].box, it[j].box, w, h)) continue;
                 parent[b] = a; gst[a] |= gst[b];
             }
-    for (int i = 0; i < n; i++) { gb[i][0] = gb[i][1] = 1e30f; gb[i][2] = gb[i][3] = -1e30f; }
+    // (and each group's tallest piece: a HUD group on the bottom edge is a window only with a piece as tall as one. The
+    // "!" badges over the arts - 160-190 px pieces at 350-550, pulsing, with glow rings up to 315 px tall around them -
+    // made the palette's group 363+ px tall, a "window": the badges, their glow and the slots under them dropped to
+    // 16:9. Not at the top: there the party list, the enemy's markers and its name bar chain across the frame)
+    static float gmh[UI_SCALE_MAX_ITEMS];
+    for (int i = 0; i < n; i++) { gb[i][0] = gb[i][1] = 1e30f; gb[i][2] = gb[i][3] = -1e30f; gmh[i] = 0; }
     for (int i = 0; i < n; i++) {
         int g = ui_scale_find_(parent, i);
         gb[g][0] = fminf(gb[g][0], it[i].box[0]); gb[g][1] = fminf(gb[g][1], it[i].box[1]);
         gb[g][2] = fmaxf(gb[g][2], it[i].box[2]); gb[g][3] = fmaxf(gb[g][3], it[i].box[3]);
+        gmh[g] = fmaxf(gmh[g], it[i].box[3] - it[i].box[1]);
     }
     // a marker mostly inside a larger element - text in its speech bubble, the reticle's centre in its frame, an icon
     // in a HUD panel - takes that element's anchor (the largest such element)
@@ -399,6 +445,9 @@ static inline void ui_scale_frame_begin_dt(UiScaleFrame *f, float w, float h, fl
         float ax, ay;
         ui_scale_hud_anchor(gb[g], w, h, &ax, &ay, &inx, &iny);
         bool scaled = !wf[g] && !it[g].fx && ui_scale_group_ok_(f, gb[g], w, h);  // (markers, effects and what is away from the edges: as drawn)
+        if (!f->menu && !scaled && !wf[g] && !it[g].fx && gb[g][3] > h * (1 - UI_SCALE_EDGE) &&
+            gb[g][1] >= h * UI_SCALE_STACK_TOP && gmh[g] < h * UI_SCALE_WINDOW_PIECE)
+            scaled = true;  // (a "window" of pieces stacked on the bottom edge: the HUD's)
         if (gst[g] & 1) scaled = false;  // (a group with pieces established as drawn stays so: the title's menu and the lines shown under it after it)
         if (f->menu && scaled) { ay = gb[g][3] <= h * UI_SCALE_MENU_TOP ? 0 : h; iny = false; }  // (a menu: the edge of its band)
         UiScalePrev *o = &next[i];
@@ -433,7 +482,11 @@ static inline void ui_scale_frame_begin_dt(UiScaleFrame *f, float w, float h, fl
         bool used_edge = it[i].scaled && ((it[i].ay == 0 && it[i].box[1] < h * UI_SCALE_EDGE) ||
                                           (it[i].ay == h && it[i].box[3] > h * (1 - UI_SCALE_EDGE)));
         bool on_edge = it[i].scaled && (it[i].ay == 0 || it[i].ay == h);
-        o->edge_life = on_edge && (!p || (p->edge_life && p->edge_ay == it[i].ay));
+        // (a piece drawn as is for its first moments only - less than UI_SCALE_FLAT_SET, so not established as drawn -
+        // and then on its edge counts as on it since it appeared: a "!" badge drawn as is on its first frame, beside a
+        // marker over it, had no edge hold under its glow)
+        o->edge_life = on_edge && (!p || (p->edge_life && p->edge_ay == it[i].ay) ||
+                                   (p->flat_life && p->life < UI_SCALE_FLAT_SET));
         o->flat_life = !it[i].scaled && (!p || p->flat_life);
         o->edge_t = on_edge && p && p->edge_ay == it[i].ay ? p->edge_t + u : 0;
         o->edge_ay = it[i].ay;
@@ -442,12 +495,43 @@ static inline void ui_scale_frame_begin_dt(UiScaleFrame *f, float w, float h, fl
         bool kept = !used_edge && on_edge && (!p || p->edge_life || p->edge_t >= UI_SCALE_SETTLE) && (root_edge[ui_scale_find_(parent, i)] & (it[i].ay == h ? 1 : 2)) &&
                     (it[i].still || it[i].match < 0 || small);
         bool agrees = o->scaled && o->ay == it[i].ay;  // (the same edge: a new anchor across it is taken at once)
-        if ((used_edge || kept) && !agrees && !wf[i] && !it[i].fx && !(gst[ui_scale_find_(parent, i)] & 1)) {
+        // (in a group with pieces established as drawn too, for a piece on the edge since it appeared: "!" badges over
+        // the palette, with an enemy's markers standing still just above them, dropped to 16:9 each time a glow linked
+        // them to the markers)
+        bool held_flat = (gst[ui_scale_find_(parent, i)] & 1) && !(kept && p && p->edge_life && !band[i]);
+        if ((used_edge || kept) && !agrees && !wf[i] && !it[i].fx && !held_flat) {
             float k = (p ? p->edge_hold : 0) + u;
             if (k <= UI_SCALE_EDGE_HOLD) {
                 o->ax = it[i].ax; o->ay = it[i].ay; o->inx = o->iny = false; o->scaled = true;
                 o->edge_hold = k;
             }
+        }
+    }
+    if (!f->menu) {  // the ghosts (UiScaleGhost): a piece shown again is no ghost; a piece gone while on its edge is one
+        static bool cont[UI_SCALE_MAX_ITEMS];
+        for (int k = 0; k < f->nprev; k++) cont[k] = false;
+        for (int i = 0; i < n; i++) {
+            if (it[i].match >= 0 && it[i].match < f->nprev) cont[it[i].match] = true;
+            for (int g = 0; it[i].match < 0 && g < f->nghost; g++)  // (shown again: new this frame)
+                if (ui_scale_same_(it[i].box, f->ghost[g].box)) f->ghost[g--] = f->ghost[--f->nghost];
+        }
+        f->gclock++;
+        for (int k = 0; k < f->nprev; k++) {
+            const UiScalePrev *q = &f->prev[k];
+            // (not a piece in the edge band: on its edge from its first frame anyway - the minimap's icons, coming and
+            // going all the time, pushed the palette's slots out)
+            if (cont[k] || !q->scaled || q->world || q->fx || q->edge_t < UI_SCALE_SETTLE || q->ay != q->edge_ay ||
+                (q->ay != 0 && q->ay != h) || ui_scale_in_band_(q->box, w, h))
+                continue;
+            int g = 0;
+            while (g < f->nghost && !ui_scale_same_(q->box, f->ghost[g].box)) g++;
+            if (g == f->nghost) {
+                if (f->nghost < UI_SCALE_GHOSTS) f->nghost++;
+                else for (int o = g = 0; o < f->nghost; o++) if (f->ghost[o].stamp < f->ghost[g].stamp) g = o;
+            }
+            UiScaleGhost *gh = &f->ghost[g];
+            for (int c = 0; c < 4; c++) gh->box[c] = q->box[c];
+            gh->ax = q->ax; gh->ay = q->ay; gh->stamp = f->gclock;
         }
     }
     for (int i = 0; i < n; i++) f->prev[i] = next[i];
@@ -559,9 +643,13 @@ static inline bool ui_scale_frame_anchor(UiScaleFrame *f, const float box[4], fl
         bool moved = p && !still && fabsf((box[2] - box[0]) - (p->box[2] - p->box[0])) < 0.5f &&
                      fabsf((box[3] - box[1]) - (p->box[3] - p->box[1])) < 0.5f && (fabsf(dx) > 0.2f || fabsf(dy) > 0.2f);
         // (in the edge band it is the HUD's: the party list slides in at a battle's start; a marker there is rare)
-        c->moves = (uint8_t)((p ? p->moves << 1 : 0) | moved);
+        c->moves = (p ? p->moves << 1 : 0) | (uint32_t)moved;
         int nm = 0;
-        for (int k = 0; k < 6; k++) nm += (c->moves >> k) & 1;
+        // (over 6 frames of 30 fps, as the game animates: at the FPS option's 120 a damage number steps every 4th
+        // frame, and in 6 frames it moved once or twice - never a marker, it went with the arts palette under it)
+        int nwin = (int)(6.0f / (f->u > 0 ? f->u : 1.0f) + 0.5f);
+        nwin = nwin < 6 ? 6 : nwin > 32 ? 32 : nwin;
+        for (int k = 0; k < nwin; k++) nm += (c->moves >> k) & 1;
         c->was_world = p && p->world;
         // (and it has gone more than 6 px of 720 from where it appeared: the "!" badges over the arts wobble by half a
         // pixel every other frame, and two draws of a slot's glow 4 px apart matched each other - "markers", dropped
@@ -582,6 +670,13 @@ static inline bool ui_scale_frame_anchor(UiScaleFrame *f, const float box[4], fl
             res = true;
         }
     } else {
+        // just appeared: a HUD piece gone while on its edge, shown again (UiScaleGhost) -> that edge
+        for (int g = 0; !f->menu && g < f->nghost; g++)
+            if (ui_scale_same_(box, f->ghost[g].box)) {
+                *ax = f->ghost[g].ax; *ay = f->ghost[g].ay;
+                if (cur_idx >= 0) { f->cur[cur_idx].scaled = true; f->cur[cur_idx].ax = *ax; f->cur[cur_idx].ay = *ay; }
+                return true;
+            }
         // just appeared: inside a HUD element of the last frame -> its anchor
         float box_area = (box[2] - box[0]) * (box[3] - box[1]);
         float bestin = 0.6f * box_area;
@@ -621,12 +716,31 @@ static inline bool ui_scale_frame_anchor(UiScaleFrame *f, const float box[4], fl
                 float m_edge = h * 0.065f, m_mid = h * 0.017f;
                 // (beside a piece drawn as is since it appeared, not over it: it goes with that one - the title's lines under its
                 // menu, each shown a frame after the last; at the edge for that frame, they flickered as they faded in)
+                // (first, above the edge band and lying over a piece established on its edge: with that one - the "!"
+                // badges over the arts, touching a marker drawn as is over them, were drawn at their 16:9 place for
+                // their first frames; as ui_scale_frame_begin_dt's pass -1)
+                int over = -1;
+                for (int i = 0; i < f->nprev && !band; i++) {
+                    const UiScalePrev *q = &f->prev[i];
+                    if (q->world || q->fx || !q->scaled || (q->ay != 0 && q->ay != h) || q->edge_ay != q->ay) continue;
+                    if (!(q->edge_life || q->edge_t >= UI_SCALE_SETTLE) || q->life < UI_SCALE_FLAT_SET) continue;
+                    if (ui_scale_rests_on_(box, q->box, h * 0.017f)) { over = i; break; }
+                }
+                if (over >= 0) {
+                    *ax = f->prev[over].ax; *ay = f->prev[over].ay;
+                    if (cur_idx >= 0) { f->cur[cur_idx].scaled = true; f->cur[cur_idx].ax = *ax; f->cur[cur_idx].ay = *ay; }
+                    return true;
+                }
                 bool by_flat = false;
                 for (int i = 0; i < f->nprev && !by_flat; i++) {
                     const UiScalePrev *q = &f->prev[i];
                     by_flat = q->flat_life && !q->world && !q->fx && ui_scale_near_(box, q->box, m_mid) &&
                               ui_scale_overlap_(box, q->box) <= 0;
                 }
+                // (the two together need not reach the edge band, only not be a window: the arts palette's slots right
+                // of the centre are drawn before its centre ring, the piece in the band - beside the scaled slots left
+                // of it but out of the band with them, they were drawn at their 16:9 place on the palette's first frame
+                // at every battle's start, then lost the edge's established state, edge_life)
                 int near_p = -1;
                 for (int i = 0; i < f->nprev && !by_flat; i++) {
                     if (f->prev[i].world || !f->prev[i].scaled) continue;
@@ -634,7 +748,7 @@ static inline bool ui_scale_frame_anchor(UiScaleFrame *f, const float box[4], fl
                     float mg = (band && ui_scale_in_band_(pb, w, h)) ? m_edge : m_mid;
                     if (!ui_scale_near_(box, pb, mg) && !ui_scale_stacked_(box, pb, w, h)) continue;
                     float u[4] = {fminf(box[0], pb[0]), fminf(box[1], pb[1]), fmaxf(box[2], pb[2]), fmaxf(box[3], pb[3])};
-                    if (!ui_scale_hud_group_(u, w, h)) continue;
+                    if (ui_scale_window_(u, w, h)) continue;
                     near_p = i; break;
                 }
                 if (by_flat) {
@@ -649,7 +763,7 @@ static inline bool ui_scale_frame_anchor(UiScaleFrame *f, const float box[4], fl
                         float mg = (band && ui_scale_in_band_(cb, w, h)) ? m_edge : m_mid;
                         if (!ui_scale_near_(box, cb, mg) && !ui_scale_stacked_(box, cb, w, h)) continue;
                         float u[4] = {fminf(box[0], cb[0]), fminf(box[1], cb[1]), fmaxf(box[2], cb[2]), fmaxf(box[3], cb[3])};
-                        if (!ui_scale_hud_group_(u, w, h)) continue;
+                        if (ui_scale_window_(u, w, h)) continue;
                         near_c = i; break;
                     }
                     if (near_c >= 0) {
