@@ -19,6 +19,13 @@ no long runs.
    `BENCH_HIDDEN` / `BENCH_WINDOWED` / `BENCH_NOAUDIO`: fullscreen 4K, the user's FPS cap, audio, `xcde_env.ini`),
    with a screenshot of the overlay at the end of each run. Headless differs (standing, switches on: visible 8.65 ms
    median vs hidden windowed 9.60 ms): use it only for A/B direction, never for "fps you will see".
+   **Fixed 2026-11-29 (`runtime/host/env_file.c`):** the game now reads `xcde_env.ini` itself, first thing in `main`
+   (next to `XCDE_INI`, else `<install>` from `<install>\build\xcde.exe`, else `MONADO_DATA_ROOT`, else the working
+   folder; variables already set win). Log line `[env] <file>: applied ...`. Verified like RecompLauncher's Steam
+   shortcut (`build\xcde.exe --game <dump>` from another folder, no switches in the environment): all three applied,
+   117 fps / GPU busy 7.88 ms visible at the open-field spot. Deployed to D: (backup `backup-before-env-file\`).
+   Note for such tests: runs with `XCDE_INPUT_REPLAY` ignore the player's `xcde.ini` unless `XCDE_INI` names it
+   (`settings_load`), so the first try ran at the 30 fps default.
 4. **The user's "save 2" = the second row of the Load list = `XCDE_BOOT_SAVE=1`** (0 = autosave): Gaur Plain open
    field facing the stone arch and waterfall. Slot 2 is a cliff base.
 5. Say which switches a number was measured with, every time ("switches on/off", frame lag on/off).
