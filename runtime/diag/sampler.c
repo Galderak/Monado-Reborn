@@ -186,6 +186,10 @@ static const char *exe_symbol(uint64_t pc, bool *inside) {
     return e->name;
 }
 
+// (native tests link the sampler without the game library: no tables there; gamelib.c's definition wins otherwise)
+const GameLibTables *gamelib_tables(void) __attribute__((weak));
+const GameLibTables *gamelib_tables(void) { return NULL; }
+
 // [XCDE] The game library's functions (release layout: the game code is lasgame.dll, whose PDB names nothing useful):
 // its tables give each guest function's host entry, so a pc maps to the nearest entry at or below it ("f_<guest>").
 typedef struct { uint64_t host, guest; } LgFn;

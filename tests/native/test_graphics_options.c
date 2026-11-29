@@ -2,6 +2,10 @@
 #include "../../runtime/graphics_options.h"
 // [XCDE] T275: runtime/log.c is not linked into this focused test.
 void rt_logf(const char *fmt, ...) { (void)fmt; }
+// (graphics.c's XCDE_GRAPHICS_LIVE grass_lod= key: settings and the foliage preset are not linked here either)
+#include "../../runtime/settings.h"
+Settings g_settings;
+void xcde_foliage_set_preset(int preset) { (void)preset; }
 #include <assert.h>
 #include <stdlib.h>
 int main(void) {
