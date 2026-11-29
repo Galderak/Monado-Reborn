@@ -4,7 +4,26 @@ Branch `perf/grass-camera-spin` (off `custom`). Goal (user): hold the FPS cap (6
 with the grass draw distance at Ultra; a proper code fix, no quick hacks; headless test runs of about 1 minute each,
 no long runs.
 
-## Seventh session (2026-11-29): post-merge re-measure with a fresh cache - read this first
+## Measurement rules (learned the hard way, 2026-11-29) - read before any perf run
+
+1. **Reproduce the user's overlay first.** Before reporting any fps, run once the way the user plays and check the
+   overlay (fps, GPU busy, waiting for GPU) matches their screenshot. If it does not, the setup differs: find out why
+   before measuring anything else.
+2. **How the user starts the game decides the switches.** `xcde_env.ini` (`XCDE_STG_RENAME`, `XCDE_STG_HOIST`,
+   `XCDE_FRAME_LAG`) is applied **only by the launcher** (`Play Monado.bat` -> `xcde_launcher.exe`, `apply_env`).
+   `Steam Monado.bat` starts `build\xcde.exe` directly: none of those switches are set, and the game never reads
+   `xcde_env.ini` itself. The user played via the Steam bat on 2026-11-29 (`build\last_game.log` was a day old: the
+   launcher rewrites it every start), so they saw the switches-off numbers: 85 fps / GPU busy 11.47 ms, reproduced
+   here visibly with the switches off at 87 fps / 11.20 ms. With the switches (launcher): 114 fps / 8.03 ms.
+3. **Perf numbers come from visible fullscreen runs at the user's settings** (`bench_vis.sh` without
+   `BENCH_HIDDEN` / `BENCH_WINDOWED` / `BENCH_NOAUDIO`: fullscreen 4K, the user's FPS cap, audio, `xcde_env.ini`),
+   with a screenshot of the overlay at the end of each run. Headless differs (standing, switches on: visible 8.65 ms
+   median vs hidden windowed 9.60 ms): use it only for A/B direction, never for "fps you will see".
+4. **The user's "save 2" = the second row of the Load list = `XCDE_BOOT_SAVE=1`** (0 = autosave): Gaur Plain open
+   field facing the stone arch and waterfall. Slot 2 is a cliff base.
+5. Say which switches a number was measured with, every time ("switches on/off", frame lag on/off).
+
+## Seventh session (2026-11-29): post-merge re-measure with a fresh cache
 
 Build: runtime at `3c3cb63` (merge + `XCDE_BOOT_SAVE`) in `build/bench/bs/`, game library `build/gb_test4/lasgame.dll`
 (id `92e9a97a5c3a0e3a`, portable PGO profile; needed for the boot-save hooks). Shader cache current (`404a9308`, no
@@ -89,7 +108,10 @@ frame for fresh, non-overlapping bytes in the same 4 MB chunk.
 limits are unchanged. Result: 0 ring waits (17 wraps). Deterministic shots old vs new (slot 1, turning, route frames
 1100/1130/1160, 4 wraps in the new run): pixel-identical.
 
-| open field, headless, uncapped | before | fix, lag off | fix, lag on |
+(Headless runs, switches on: good for the before/after direction only. Visible at the user's settings, cap 120,
+switches + frame lag on: median 8.65 ms, overlay 114 fps / GPU busy 8.03 ms; walking 8.50 ms, 120 fps.)
+
+| open field, headless, uncapped, switches on | before | fix, lag off | fix, lag on |
 |---|---|---|---|
 | standing median / p99 ms | 10.7 / 12.4 | 9.42 / 11.02 | **8.73 / 10.76** |
 | turning median / p99 ms | 9.8 / 13.2 | 8.45 / 11.29 | **8.06 / 11.13** |
