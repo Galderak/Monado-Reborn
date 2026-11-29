@@ -4,6 +4,44 @@ Branch `perf/grass-camera-spin` (off `custom`). Goal (user): hold the FPS cap (6
 with the grass draw distance at Ultra; a proper code fix, no quick hacks; headless test runs of about 1 minute each,
 no long runs.
 
+## Third session (2026-11-28 evening): read this first
+
+**The numbers further down were measured in the wrong place.** `load_spin_slot2` presses the Load menu at fixed
+frames; in real-time runs it loaded the autosave (a canyon on Bionis' Leg), only the deterministic captures reached
+Gaur Plain. In the real field (the user's screenshot: standing still, 4K, DLSS native, Ultra, cap 120) it ran at
+47 fps, GPU 18.5-22.7 ms a frame. Hidden window, windowed mode, audio and the overlay made no difference.
+
+Fixed (`9b7c74e`, T-VC-SPAN): the vertex cache made ~45 overlapping device-local entries for one CPU-written 2.3 MB
+stream the game binds at sliding offsets, and copied every written page into each (~83 MB over PCIe a frame). Ranges
+are now rounded to whole 1 MB chunks and a miss reuses a containing entry. `XCDE_VC_DUMP=<frame>` lists the entries.
+
+Field, standing still, 4K Ultra, DLSS native, visible fullscreen (median / p99 frame ms, frames 1900-2850):
+
+| Build | median | p99 | GPU / frame |
+|---|---|---|---|
+| `13b1a1a`, switches off | 21.1 | 26.6 | 18.5-22.7 |
+| `9b7c74e`, switches off | 12.3 | 13.1 | 9.8 |
+| `9b7c74e` + `XCDE_STG_RENAME=1 XCDE_STG_HOIST=1` | 10.6 | 11.4 | 8.6 |
+| same + `XCDE_FRAME_LAG=1` | 9.9 | 11.0 | 7.5 |
+| `9b7c74e`, switches off, DLSS Quality | 10.3 | 11.1 | 9.7 |
+
+Camera turning (`load_standspin_slot2`, frames 2450-3200): 18.6 / 41.4 -> 10.9 / 13.1 ms (switches off).
+
+What is left between ~10 ms and 8.3 ms:
+- **CPU (game render thread t83):** with frame lag the CPU side is the limit (~10 ms a frame). Half of t83 is one
+  game function, `f_700065e9f0`: the MPF grass instance builder (per instance: cell hash jitter, sinf / cosf through
+  import stubs, a loop over bender points with distance tests, writes to the per-draw instance stream). Ultra's 3x
+  radius makes it 9x the work. Candidate: a native replacement (T-FOLIAGE-HLE), four loop variants in one function.
+- **GPU:** 8.6 ms with rename/hoist: G-buffer pass 1.6 ms, DLSS (native) 1.3, grass segments ~0.8 (the grass
+  transform-feedback writers still break passes, T136), the rest spread over ~300 passes. It hardly scales with
+  resolution (Quality: 9.7 vs 9.8 ms), so per-pass / per-draw fixed costs dominate.
+- **CPU and GPU take turns** without frame lag (~2 ms a frame serial). `XCDE_FRAME_LAG=1` overlaps them but is off by
+  default upstream (`9fc1ebd`, effect corruption #171) and raised GPU time without the switches.
+
+Tools: `build/bench/handoff/bench_vis.sh` (visible fullscreen, reads the portable's `xcde_env.ini` like the
+launcher), routes `tests/routes/load_stand_slot2.txt` / `load_standspin_slot2.txt` (later presses). The sampler now
+names guest functions inside `lasgame.dll` (`4705974`). Check a screenshot of where every measured run is.
+
 **Status (second session, 2026-11-28): implemented, behind switches.** `XCDE_STG_RENAME=1 XCDE_STG_HOIST=1`: the
 skinning palette writers are renamed into a scratch ring and run ahead of the scene pass (section "Result" below).
 Gaur Plain 4K Ultra, camera turning: mean 113 -> 140-142 fps uncapped, 119 fps at the 120 cap. Deterministic captures
