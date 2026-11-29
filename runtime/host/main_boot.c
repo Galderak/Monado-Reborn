@@ -21,6 +21,7 @@
 #include "../settings.h"
 #include "../services/game_files.h"  // [XCDE] T280
 #include "utf8_path.h"  // [XCDE] T278: UTF-8 paths through the wide APIs
+#include "env_file.h"  // [XCDE] xcde_env.ini read by the game itself
 
 const char *g_romfs_dir;
 
@@ -221,6 +222,9 @@ int main(int argc, char **argv) {
     }
 #endif
     if (argc >= 6 && !strcmp(argv[1], "--minidump")) return diag_minidump_helper(argc, argv);  // [XCDE] T028: crash helper process
+    // [XCDE] the launcher's xcde_env.ini variables, whatever started the game (a Steam shortcut, a .bat, by hand):
+    // before the precompile commands too, so their shader signature sees the same switches as the game (env_file.c)
+    xcde_env_file_apply();
 #ifdef XCDE_GFX
     if (argc >= 3 && !strcmp(argv[1], "--precompile")) {  // [XCDE] T187: fill the shader cache from the RomFS, then exit
         extern int vk_precompile_main(const char *root);
@@ -235,6 +239,7 @@ int main(int argc, char **argv) {
 #endif
     plat_init();
     setvbuf(stderr, NULL, _IONBF, 0);
+    rt_logf("%s", xcde_env_file_log_line());  // (applied above, logged once logging is up)
     bool game_opt = argc >= 2 && !strcmp(argv[1], "--game");  // [XCDE] the same dump folder by name, from a launcher
     int first = game_opt ? 2 : 1;
     static char ini_dump[1024];

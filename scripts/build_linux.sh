@@ -46,7 +46,7 @@ objects=()
 rt=(loader dispatch kernel ipc fnprof log platform/linux services/fs services/romfs_virtual services/game_files services/am services/acc services/time
     services/hid_set services/kbicons services/misc services/audio services/hwopus hle/heaps hle/pl hle/vi hle/nvn_boot
     hle/fibers hle/input hle/party hle/bindings hle/movie hle/framepace hle/foliage_distance hle/foliage_pool hle/graphics hle/cheats_options hle/cheats_combat hle/cheats_rewards hle/cheats_enemy_health hle/title_exit hle/boot_save hle/system_exit hle/desktop_exit_caption hle/expanded_saves hle/expanded_save_scan hle/quickstep_native hle/quickstep_picker hle/quickstep_save hle/quickstep_slot hle/quickstep_stats hle/quickstep_stats_ui hle/quickstep_ui_memory hle/collision_bvh
-    host/stubs host/settings_ini
+    host/stubs host/settings_ini host/env_file
     host/gamelib_static host/main_boot diag/diag diag/sampler diag/watchdog diag/crashdump paths)
 nvn=(astc cmdbuf formats maxwell/translate objects output_scale smaa_data tegra vulkan/device vulkan/exec vulkan/post
      vulkan/precompile vulkan/precompile_sig vulkan/shaders vulkan/textures vulkan/temporal vulkan/fsr4 vulkan/vkq)

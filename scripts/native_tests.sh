@@ -37,6 +37,8 @@ $Z -std=c11 -Wall -Wextra -Werror -o build/test/test_gpu_probe.exe tests/native/
 build/test/test_gpu_probe.exe
 $Z -std=c11 -Wall -Wextra -Werror -o build/test/test_settings_roundtrip.exe tests/native/test_settings_roundtrip.c runtime/host/settings_ini.c runtime/hle/cheats_options.c runtime/hle/graphics.c runtime/hle/foliage_distance.c
 build/test/test_settings_roundtrip.exe build/test/settings-roundtrip.ini
+$Z -std=gnu11 -O0 -Wall -Wextra -Iruntime -o build/test/test_env_file.exe tests/native/test_env_file.c runtime/host/env_file.c  # [XCDE] xcde_env.ini read by the game
+build/test/test_env_file.exe
 # [XCDE] window size presets shared by the launcher and the F1 menu (runtime/window_size.h).
 $Z -std=c11 -Wall -Wextra -Werror -o build/test/test_window_size.exe tests/native/test_window_size.c
 build/test/test_window_size.exe

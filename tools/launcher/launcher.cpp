@@ -564,7 +564,7 @@ static const char *const k_en[][2] = {
     {"Variables de entorno", "Environment variables"},
     {"Se pasan al juego al iniciar. Ejemplo: XCDE_RSC_PIXEL=1 (se aplica la próxima vez que pulses JUGAR).",
      "Passed to the game when it starts. Example: XCDE_RSC_PIXEL=1 (applied the next time you press PLAY)."},
-    {"Se guardan en xcde_env.ini (también puedes editarlas ahí).", "Saved in xcde_env.ini (you can also edit them there)."},
+    {"Se guardan en xcde_env.ini (también puedes editarlas ahí). El juego también las lee al iniciarse sin el lanzador (un acceso directo de Steam).", "Saved in xcde_env.ini (you can also edit them there). The game also reads them when started without the launcher (a Steam shortcut)."},
     {"Añadir variable", "Add variable"}, {"Nombre", "Name"}, {"Valor", "Value"}, {"Quitar", "Remove"},
     {"No hay variables de entorno.", "No environment variables."},
     {"Nombre no válido: usa letras, números y _ (sin empezar por un número).",
@@ -2256,11 +2256,11 @@ static void tab_diagnostics() {
     ImGui::SameLine();
     if (ImGui::Button(en ? "Open saves folder" : "Abrir partidas")) open_or_create_folder("save");
 
-    // [XCDE] environment variables for the game: NAME=VALUE rows, saved to xcde_env.ini and applied when PLAY starts
+    // [XCDE] environment variables for the game: NAME=VALUE rows, saved to xcde_env.ini and applied when PLAY starts (the game also reads the file itself: runtime/host/env_file.c)
     // the game (or the shader precompiler). Useful for the XCDE_* diagnostic switches (e.g. XCDE_RSC_PIXEL=1).
     ImGui::SeparatorText(T("Variables de entorno"));
     ImGui::TextWrapped(T("Se pasan al juego al iniciar. Ejemplo: XCDE_RSC_PIXEL=1 (se aplica la próxima vez que pulses JUGAR)."));
-    ImGui::TextDisabled(T("Se guardan en xcde_env.ini (también puedes editarlas ahí)."));
+    ImGui::TextDisabled(T("Se guardan en xcde_env.ini (también puedes editarlas ahí). El juego también las lee al iniciarse sin el lanzador (un acceso directo de Steam)."));
     int focus_row = -1;  // (an existing blank row is reused instead of adding another one)
     bool env_changed = false;
     ImGui::BeginDisabled(g.nenv >= NENV);
