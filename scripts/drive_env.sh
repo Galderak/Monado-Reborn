@@ -5,8 +5,11 @@
 #   DRIVE_EXE=<exe>  run another exe (default build/xcde_dev.exe, copied from build/xcde.exe when older or missing)
 #   DRIVE_SAVE=<dir> start from a copy of that save folder (holding save_0/...), e.g. saves/colony9_20261019_1235;
 #                    without it the run gets an empty save folder. The user's save/ is never used by a drive.
+#   DRIVE_SLOT=<n>   load that slot of DRIVE_SAVE straight from the title in code (XCDE_BOOT_SAVE: 0 = autosave,
+#                    1.. = manual saves); the route then needs no title or save-list presses.
 cd "$(dirname "$0")/.."
 export PATH="/c/msys64/ucrt64/bin:$PATH"
+[ -n "$DRIVE_SLOT" ] && export XCDE_BOOT_SAVE=$DRIVE_SLOT
 ROUTE=$1; SHOTS=$2; SECS=${3:-90}; NAME=${4:-drive}
 EXE=${DRIVE_EXE:-build/xcde_dev.exe}
 if [ -z "$DRIVE_EXE" ] && { [ ! -f "$EXE" ] || [ build/xcde.exe -nt "$EXE" ]; }; then
