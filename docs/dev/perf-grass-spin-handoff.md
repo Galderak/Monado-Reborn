@@ -4,7 +4,75 @@ Branch `perf/grass-camera-spin` (off `custom`). Goal (user): hold the FPS cap (6
 with the grass draw distance at Ultra; a proper code fix, no quick hacks; headless test runs of about 1 minute each,
 no long runs.
 
-## Fifth session (2026-11-28, night): upstream merged - read this first
+## Sixth session (2026-11-29): stale shader cache after the merge - read this first
+
+**Next task: re-measure performance after the upstream merge** (none of the numbers below are current), with a fresh
+shader cache. Load the `recomp-test-runs` skill first (time budget, per-run estimates, cache check).
+
+**What happened.** After the merge the user saw a shimmer along cliff bases while turning (tan 2x2 specks in the
+grass at the cliff edge, new positions every frame). Cause: **a stale precompiled shader cache**, not a code bug.
+Since upstream #272 (issue #261, `runtime/nvn/vulkan/shaders.c` `vk_spirv`), a SPIR-V cache miss during gameplay is
+compiled **unoptimized (O0)** under a separate key and stays that way. The merge changed the translator (#283), so
+every shader missed the cache precompiled for the old translator; at O0 the fp16 grass shaders round differently and
+alpha edges flip. The user re-precompiled; verified clean (cliff-strip flicker 18.63 vs 20.55 speckled, 18.88 pre-merge).
+A file-level bisect pointed at #283's `translate.c`, but *any* change to the translator's output brought the specks
+back, whatever it meant: that pattern is the stale-cache signature. (Also ruled out along the way: the merge's
+default-on switches, resolution caps, rename/hoist, cliff batching, texture-upload sampling, descriptor reuse.)
+
+The fifth session's "captures no longer identical run to run" was measured on the same stale bench cache. Re-check
+it with the fresh cache before bisecting upstream's draw paths.
+
+**Before every run: check the cache is current** for the build under test, for the bench and for the D: portable.
+- `cd D:/Recomps/monado-fix-portable && <exe> --precompile-status D:/Recomps/monado-fix-portable/targets`. Run it
+  **from the portable folder**: its `xcde.ini` / `xcde_env.ini` are signature inputs, and from `build/bench` it says
+  "stale" even when current.
+- Stale: ask the user to re-precompile (launcher), or `<exe> --precompile <targets>` (~90 s full).
+- Bench: `build/bench/cache` now holds the user's fresh cache (signature `404a9308d39a34e7`, copied 2026-11-29),
+  current for `build/bench/mrg/xcde.exe` and the D: deploy. After a translator change, refresh it the same way
+  (copy `spirv.pack`, `spirv.idx`, `vk_pipelines.bin`, `variants.bin`, `precompile_done.txt` from the portable when
+  the exes match) or precompile for the bench.
+- `LARECOMP_VK_OPT=1` forces optimized compiles on misses (diagnostic: slower first frames).
+- In a run log, `[shader] spirv cache: N hits, M compiled` appears every 50 misses: no such line means < 50 compiles.
+
+**State of builds**
+- Branch at `27af3e4` (merge + re-timed `load_spin_slot2`). No code changes this session (a NaN-safe-math experiment
+  in `translate.c` was reverted; it made no difference).
+- D: portable: runtime `27af3e4`, `gamebuild/lasgame.dll` from `build/gb_test3` (id `7ee336c335c45ef7`, built with the
+  portable's older PGO profile: no `llvm-profdata` here), shaders precompiled 2026-11-29, `xcde_env.ini` has
+  `XCDE_STG_RENAME=1` / `XCDE_STG_HOIST=1`. Backup of the pre-merge deploy: `backup-before-upstream-merge\`.
+- Bench exe folders: `mrg` = current branch build; `nat` = pre-merge `d3370e3`, run with
+  `BENCH_GAMELIB=C:/Users/Galderak/Documents/Development/Monado-Reborn/build/gb_test2/lasgame.dll`. Note: the bench
+  cache is optimized for the *merged* translator only, so `nat` runs now compile at O0 (precompile for it first if you
+  compare against it).
+
+**Tools added**
+- Route `tests/routes/load_spin_slot3.txt`: loads the newest save (the user's slot 3, Gaur Plain facing a cliff base)
+  and spins from frame 2600. Deterministic: title menu ~1500, save list ~1760, field by ~2450.
+- `build/bench/handoff/bench.sh` takes `BENCH_GAMELIB=<dll>` (gitignored, like the rest of that folder).
+- `build/bench/handoff/flicker_shots.py <outdir> <first> <last> <tagA> <tagB> [box]`: second temporal difference
+  `|f(t+1) - 2f(t) + f(t-1)|` over consecutive deterministic shots (cancels steady panning, keeps shimmer); default box
+  is the cliff strip `0,780,2400,900` at 4K; writes heat maps and a flip-book GIF. `zoomtags.py` (crops one frame from
+  several runs), `pixdiff_shots.py` (pixel diff). Run with the repo `.venv` python (PIL only, no numpy there).
+- Reference shots kept: `build/bench/shots/mo_old` (pre-merge), `mo_new` (speckled), `mo_fresh` (fixed), frames 2640+.
+
+**Measured run times (deterministic capture, `load_spin_slot3`):** boot to frame ~2060 (title menus) ~29 s, field to
+2640 ~20 s, each 4K PNG ~1.1 s: 8 shots ~65 s per run, 20 shots ~78 s. A runtime-only rebuild is under a minute; a game
+library build is ~2.5 min (only when `tools/build/game_id.py` inputs change).
+
+**For the perf re-measure**
+- The real-time visible routes `load_stand_slot2` / `load_standspin_slot2` are **not re-timed** for the current saves:
+  probe them first, and check a screenshot of where each measured run is (third session: numbers were once taken in
+  the wrong place).
+- Another session is building `XCDE_BOOT_SAVE` (direct load from the title into slot N) in
+  `.claude/worktrees/boot-save` (branch `feat/boot-save`). Once it lands, use it instead of menu presses (saves ~50 s
+  a run and removes the route re-timing problem).
+- Compare: merged build with rename/hoist on vs off, and against the pre-merge numbers in the tables below (only with
+  a fresh cache on both sides).
+- Open, not started: a boot-time warning when the cache is stale, and/or re-optimizing O0 shaders in the background
+  (possibly an upstream issue: O0 SPIR-V renders differently here, not just slower); the critical-path port
+  (`XCDE_CRIT` from `../Monado` `1d6a8c7`); FMA detection via cpuid in `runtime/hle/foliage_build.c`.
+
+## Fifth session (2026-11-28, night): upstream merged
 
 - `main` = upstream `4e1a943` (draw batching / MDI, scoped barriers, EDS3, discard passes without attachments, repeat-draw
   fast path, per-stage descriptor reuse, PGO refresh, collision BVH, FSR4). Merged into `custom` (`88b7d22`), then
