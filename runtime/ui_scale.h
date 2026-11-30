@@ -393,10 +393,12 @@ static inline float ui_scale_band_frac_(const float b[4], float w, float h) {
 // The objects at a frame's end (u: its length in frames of 30 fps): each one's edge for the next frame.
 #define UI_SCALE_OBJ_MOVING 15.0f  // (30 fps frames, 0.5 s: moving longer, an object follows something)
 #define UI_SCALE_OBJ_IDLE 900.0f   // (30 fps frames, 30 s: an object not drawn that long is forgotten)
-// moved / panel end once the object has been still / drawn no tall piece for UI_SCALE_OBJ_CALM, and its edge is then
-// decided again at once. Pressing L3 enlarges the minimap in its own object (a tall, scrolling map): it became a panel /
-// a mover and stayed at its 16:9 place for good after shrinking back (16:10, the user's report). The ring that follows
-// the target moves all the time it is shown, a menu's panel draws its tall piece every frame: both keep the flag.
+// moved ends once the object has been still for UI_SCALE_OBJ_CALM, panel in the first frame it draws no tall piece, and
+// its edge is then decided again at once. Pressing L3 enlarges the minimap in its own object (a tall, scrolling map): it
+// became a panel / a mover and stayed at its 16:9 place for good after shrinking back (16:10, the user's report); then,
+// with the flag held 1 s, the time under the minimap (that object's only piece once the map shrank) sat at its 16:9
+// place for that second and jumped (the user's XCDE_UI_EDGE_LOG). The ring that follows the target moves all the time
+// it is shown, a menu's panel draws its tall piece every frame: both keep the flag.
 #define UI_SCALE_OBJ_CALM 30.0f    // (30 fps frames, 1 s)
 static inline void ui_scale_objects_frame_(UiScaleFrame *f, float w, float h, float u) {
     // the HUD's first object: on the top edge for 2 s or more, wide, drawn this frame - the first so drawn (the
@@ -452,7 +454,7 @@ static inline void ui_scale_objects_frame_(UiScaleFrame *f, float w, float h, fl
             if (o->moved) { o->moved = false; recover = true; }
         }
         o->flat = o->curh >= h * UI_SCALE_OBJ_PANEL ? 0 : o->flat + u;
-        if (o->panel && o->flat >= UI_SCALE_OBJ_CALM) { o->panel = false; recover = !o->moved; }
+        if (o->panel && o->flat > 0) { o->panel = false; recover = !o->moved; }
         // (back in the box it last sat still in on an edge, not moving, with no tall piece: both flags end now. The
         // minimap shrinking back after L3 sat at its 16:9 place for UI_SCALE_OBJ_CALM, then jumped: the user)
         if (o->home_any && (o->moved || o->panel) && !moving && o->curh < h * UI_SCALE_OBJ_PANEL) {

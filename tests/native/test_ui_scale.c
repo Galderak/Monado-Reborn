@@ -799,19 +799,27 @@ int main(void) {
         // ...L3 enlarges the minimap in its own object (16:10, the user's report: back at its 16:9 place for good once it
         // shrank): a tall piece (a panel) for 2 s, then a scrolling first piece (a mover) for 2 s - each time the
         // small minimap is back on the top edge the frame after it is back in its box (1 s later, the user's report),
-        // and stays there
-        for (int l3_case = 0; l3_case < 2; l3_case++) {
+        // and stays there. Case 2, the user's XCDE_UI_EDGE_LOG (1280x800, 120 fps): the object holding the time under
+        // the minimap draws the enlarged map (290,-211-1255,736, 684 px tall), then only the time's strip
+        // (1144,155-1255,211: never its box before) - it sat at its 16:9 place for the 1 s fallback, then jumped
+        for (int l3_case = 0; l3_case < 3; l3_case++) {
             float l3x, l3y;
             int l3_back = -1;
             for (int k = 0; k < 600; k++) {
                 bool big = k < 240;
                 float scroll = 0.5f * (float)k;
                 float l3b[4] = {1102, 2, 1278, 178};
+                float l3icon[4] = {1175, 75, 1204, 104};
                 if (big && l3_case == 0) { l3b[0] = 640; l3b[1] = 40; l3b[2] = 1240; l3b[3] = 560; }
                 if (big && l3_case == 1) { l3b[0] = 1102 - scroll; l3b[2] = 1278 - scroll; }
+                if (big && l3_case == 2) { l3b[0] = 290; l3b[1] = -211; l3b[2] = 1255; l3b[3] = 736; }
+                if (!big && l3_case == 2 && k < 420) {
+                    const float strip[4] = {1144, 155, 1255, 211}, txt[4] = {1160, 170, 1240, 200};
+                    memcpy(l3b, strip, sizeof l3b);
+                    memcpy(l3icon, txt, sizeof l3icon);
+                }
                 ui_scale_frame_begin_dt(&f, W, H, dt120);
                 bool l3sc = ui_scale_object_anchor(&f, l3b, W, H, O_MAP, true, &l3x, &l3y);
-                float l3icon[4] = {1175, 75, 1204, 104};
                 bool l3isc = ui_scale_object_anchor(&f, l3icon, W, H, O_MAP, true, &l3x, &l3y);
                 float l3party[4] = {4, 46, 158, 175}, l3px, l3py;          // (the party list, drawn after it: the
                 bool l3psc = ui_scale_object_anchor(&f, l3party, W, H, O_PARTY, true, &l3px, &l3py);  // HUD stays the HUD)
