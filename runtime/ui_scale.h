@@ -185,6 +185,8 @@ typedef struct {
     bool still;      // the same box as that one
     bool fx;         // an effect (ui_scale_is_fx_): in no group, not scaled
     bool world;      // a marker in the world (it or an element it continues kept moving without changing size)
+    bool layer;      // drawn in the world layer (before the frame's HUD: UiScaleFrame.hud_seen)
+    bool layer_on;   // ...and left as drawn for it (the last frame had a world layer)
     bool was_world;  // (the element it continues was one)
     uint32_t moves;  // its moves over the last frames (bit 0: this one)
     float dx, dy;    // its move since the last frame
@@ -199,6 +201,7 @@ typedef struct {
     bool scaled;     // its group is scaled (the HUD on the frame's edges)
     bool world;
     bool fx;         // an effect (ui_scale_is_fx_)
+    bool layer;      // (UiScaleItem.layer)
     uint32_t moves;
     float edge_hold; // how long its edge anchor has been held against its group (UI_SCALE_EDGE_HOLD)
     float cx, cy;    // the group's anchor when it differs from the one held, and for how long it has
@@ -230,6 +233,7 @@ typedef struct {
     bool dlg_prev;   // ...or last frame (the "A" icon and dialogue text draw before the bar)
     bool menu;       // a menu's draws (ui_scale_menu_group_): set once by the caller, its own frame state
     float u;         // the last frame's length in frames of 30 fps (0: 1)
+    bool hud_seen, hud_seen_prev;  // this / the last frame drew a HUD piece established on its edge (the world layer ends)
     UiScaleGhost ghost[UI_SCALE_GHOSTS];  // (HUD only) the last pieces gone while established on an edge
     int nghost;
     uint32_t gclock;
@@ -345,6 +349,10 @@ static inline void ui_scale_frame_begin_dt(UiScaleFrame *f, float w, float h, fl
             if (j != i && !it[j].world && ui_scale_banner_(it[j].box, w, h) && ui_scale_overlap_(it[i].box, it[j].box) >= 0.6f * a)
                 wf[i] = false;
     }
+    // (the world layer - enemy icons and bars, damage numbers, drawn before the HUD: in no group either, but not kept as
+    // markers: a HUD piece may take that box later)
+    static bool wmot[UI_SCALE_MAX_ITEMS];
+    for (int i = 0; i < n; i++) { wmot[i] = wf[i]; wf[i] = wf[i] || it[i].layer_on; }
     for (int i = 0; i < n; i++) parent[i] = i;
     // (the HUD's elements: within the margin when both are in the frame's edge band, else nearly touching - the target
     // reticle is 22 px under the enemy's name bar, and that would pull it to the top when the camera rests)
@@ -448,11 +456,15 @@ static inline void ui_scale_frame_begin_dt(UiScaleFrame *f, float w, float h, fl
         if (!f->menu && !scaled && !wf[g] && !it[g].fx && gb[g][3] > h * (1 - UI_SCALE_EDGE) &&
             gb[g][1] >= h * UI_SCALE_STACK_TOP && gmh[g] < h * UI_SCALE_WINDOW_PIECE)
             scaled = true;  // (a "window" of pieces stacked on the bottom edge: the HUD's)
+        if (it[i].layer_on) scaled = false;
+        // (a marker out of the edge band stays as drawn, also lying in a piece of the bottom HUD: damage numbers over
+        // a badge's glow went down with the palette and back)
+        if (wf[i] && !band[i] && gb[g][3] > h * (1 - UI_SCALE_EDGE)) scaled = false;
         if (gst[g] & 1) scaled = false;  // (a group with pieces established as drawn stays so: the title's menu and the lines shown under it after it)
         if (f->menu && scaled) { ay = gb[g][3] <= h * UI_SCALE_MENU_TOP ? 0 : h; iny = false; }  // (a menu: the edge of its band)
         UiScalePrev *o = &next[i];
         for (int k = 0; k < 4; k++) o->box[k] = it[i].box[k];
-        o->inx = inx; o->iny = iny; o->scaled = scaled; o->world = wf[i]; o->fx = it[i].fx; o->moves = it[i].moves;
+        o->inx = inx; o->iny = iny; o->scaled = scaled; o->layer = it[i].layer; o->world = wmot[i]; o->fx = it[i].fx; o->moves = it[i].moves;
         o->ax = ax; o->ay = ay; o->cx = ax; o->cy = ay; o->settle = 0; o->age = 0; o->edge_hold = 0;
         for (int k = 0; k < 4; k++) o->gb[k] = gb[g][k];
         const UiScalePrev *p = it[i].match >= 0 && it[i].match < f->nprev ? &f->prev[it[i].match] : NULL;
@@ -540,6 +552,8 @@ static inline void ui_scale_frame_begin_dt(UiScaleFrame *f, float w, float h, fl
     f->chain.valid = false;
     f->bubble = false;
     f->dlg_prev = f->dlg;
+    f->hud_seen_prev = f->hud_seen;
+    f->hud_seen = false;
     f->dlg = false;
 }
 // (a frame of 30 fps: the unit tests, and callers without a clock)
@@ -660,6 +674,21 @@ static inline bool ui_scale_frame_anchor(UiScaleFrame *f, const float box[4], fl
         // Categories", a few px a frame - was taken for one and flipped between its edge and 16:9 every frame)
         c->world = !f->menu && (c->was_world || (nm >= UI_SCALE_MOVES && travelled)) && !band && !ui_scale_banner_(box, w, h);
         c->scaled = false; c->ax = 0; c->ay = 0;
+        // The game draws the world's markers - enemy icons and HP bars, damage numbers, the target reticle - as one batch
+        // before its HUD (the minimap first). The layer ends at a HUD piece established on the top edge, or
+        // (once there was a layer last frame) at the first piece continuing one of the last frame's HUD pieces; a piece
+        // before that is the world's and is left as drawn whether it moves or not (an enemy standing still: its icons
+        // were taken for HUD, chained to the name bar or the arts palette, and jumped between the edge and 16:9). Only
+        // with a layer last frame: without one (the title, a cutscene's end) the HUD establishes itself first.
+        bool est = p && p->scaled && !p->world && !p->fx && (p->edge_life || p->edge_t >= UI_SCALE_SETTLE) &&
+                   p->edge_ay == 0 && p->box[1] < h * UI_SCALE_EDGE;  // (the top's: the minimap, drawn first)
+        bool cont_hud = p && !p->layer && !p->world && !p->fx;
+        if (!f->menu && !f->hud_seen && (est || (f->hud_seen_prev && cont_hud))) f->hud_seen = true;
+        c->layer = !f->menu && !f->hud_seen;
+        // (out of the edge band only: pieces flying into the party list or the minimap are drawn before the markers too,
+        // and go with that HUD)
+        c->layer_on = c->layer && f->hud_seen_prev && !band;
+        if (c->layer_on) return false;
     }
     if (fx) return false;  // (an effect: as drawn, and kept out of the draw-order chain)
     bool res = false;

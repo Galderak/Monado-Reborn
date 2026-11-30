@@ -203,8 +203,9 @@ int main(void) {
     float sbx[8], sby[8];
     for (int k = 0; k < UI_SCALE_SETTLE + 2; k++) frame(sb, 8, sbx, sby);
     assert(all_(0, 6, false) && sc[6] && sc[7] && sbx[6] == W && sby[6] == 0 && sbx[7] == W && sby[7] == 0);
-    // (without a panel first the same text is the edge's HUD)
-    frame(sb + 3, 1, sbx, sby); frame(sb + 3, 1, sbx, sby);
+    // (without a panel first the same text is the edge's HUD - after a frame more: drawn before the minimap, it was in
+    // the world layer, ui_scale_frame_anchor)
+    frame(sb + 3, 1, sbx, sby); frame(sb + 3, 1, sbx, sby); frame(sb + 3, 1, sbx, sby);
     assert(sc[0]);
 
     // GitHub #241: non-cutscene dialogue text appearing in gameplay must scale on its very first frame (no 100% flash)
@@ -704,6 +705,18 @@ int main(void) {
         dn_last = sc[20];
     }
     assert(!sc[20] && dn_flips <= 1);  // (a marker once it travelled: left as drawn, and stays so)
+    // the world layer: an enemy's icon, standing still just over the palette (2 px over the selector), drawn before the
+    // HUD as the game does - before the minimap. Still, it was taken for HUD and went down with the palette and back
+    f = fresh;
+    float wl[24][4];
+    const float wl_icon[4] = {610, 470, 650, 506}, wl_map[4] = {1102, 2, 1278, 178};
+    memcpy(wl[0], wl_icon, sizeof wl_icon);
+    memcpy(wl[1], wl_map, sizeof wl_map);
+    memcpy(wl[2], pal_rt, sizeof pal_rt[0] * 20);
+    for (int k = 0; k < 120; k++) {
+        frame_dt((const float (*)[4])wl, 22, prx, pry, dt120);
+        if (k >= 40) assert(!sc[0] && sc[1] && pry[1] == 0 && all_(2, 22, true));
+    }
 
     puts("test_ui_scale: ok");
     return 0;

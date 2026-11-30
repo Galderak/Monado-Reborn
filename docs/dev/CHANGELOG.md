@@ -584,6 +584,12 @@ Review follow-ups on the two commits above (the Windows runtime is still not exe
   steps at 30 fps, were never taken for markers at 120 fps (the "3 moves in 6 frames" test now counts frames of 30
   fps). Checked with an offline replay of `XCDE_UI_SCALE_TRACE` traces through the header (identical decisions to the
   game with the old code). Left: an enemy standing still just over the palette can still pull a badge off the edge.
+- 16:10 (2026-11-29, later): icons over enemies (and HP bars, damage numbers) no longer jump between an edge and their
+  place before they are targeted. An enemy standing still has still icons, taken for HUD and chained into the name bar
+  or the arts palette. The game draws the world's markers as one batch before its HUD (the minimap first): a piece out
+  of the edge band drawn before the frame's HUD (a piece established on the top edge, or one continuing a HUD piece of
+  the last frame) is left as drawn, and a moving marker out of the band is never moved with the bottom HUD. Play runs
+  at 120 fps: 31-76 such switches a fight -> 2-8.
 - Verified in hidden scripted runs at 1280x800 (and 1280x720 as control): field, battle (reticle on the enemy), main
   menu (unchanged, in the 16:9 box), an area switch (the load screen is black across the whole window). Unit tests:
   `test_ui_scale`, `test_settings_roundtrip`, `test_output_scale`, `tests/unit/test_patches.py`.
