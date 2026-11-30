@@ -38,7 +38,7 @@ static TitleExitStrings *strings(void) {
     pthread_mutex_lock(&title_lock);
     if (!title_strings) {
         title_strings = hle_alloc(sizeof *title_strings);
-        memcpy(title_strings->label, "Exit to desktop", sizeof "Exit to desktop");
+        memcpy(title_strings->label, "Exit to Desktop", sizeof "Exit to Desktop");  // title case like the other rows
         memcpy(title_strings->title, "Exit game?", sizeof "Exit game?");
         memcpy(title_strings->body, "Exit to desktop? Unsaved progress will be lost.",
                sizeof "Exit to desktop? Unsaved progress will be lost.");

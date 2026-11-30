@@ -34,7 +34,7 @@ static SystemExitStrings *strings(void) {
     pthread_mutex_lock(&system_lock);
     if (!text) {
         text = hle_alloc(sizeof *text);
-        strcpy(text->row, "Exit to desktop");
+        strcpy(text->row, "Exit to Desktop");  // title case like the other rows
         strcpy(text->title, "Exit game?");
         strcpy(text->body, "Exit to desktop? Unsaved progress will be lost.");
         strcpy(text->help, "Exit to desktop. Unsaved progress will be lost.");
