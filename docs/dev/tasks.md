@@ -1970,6 +1970,14 @@ Detalle: `docs/PERFORMANCE_UI.md`. Evidencia: `docs/evidence/2026-11-04-performa
   still just over the palette (its markers chained to a badge's glow) can pull a badge off the edge; the party list and
   a mid-height popup on the right still switch corners sometimes (as before). Unit tests: the palette shown again, a
   badge with its glow, a badge beside a marker, a damage number at 120 fps.
+  **Icons over enemies jumped before being targeted (2026-11-29, user report after the fix above).** Still enemy
+  icons were HUD to the grouping. Draw order separates them: the world's markers come as one batch before the HUD
+  (minimap first; a few pieces flying into the party list / minimap even before them). `UiScaleItem.layer`: drawn before
+  the frame's first piece established on the top edge or continuing a last-frame HUD piece; acted on (`layer_on`: as
+  drawn, in no group) only out of the edge band and when the last frame had such a piece (`hud_seen_prev`). Also a
+  moving marker out of the band takes no bottom-edge anchor from a piece it lies in. Replay: enemy-icon switches 56/19/
+  110/33 (old) -> 7/4/37/41; play runs 31-76 -> 2-8, palette still 0. Left: damage numbers can start on the edge for a
+  few frames once; the party list's status icons drop with a huge top group (as before). Unit test: the world layer.
   **Menus at the screen edges (2026-11-27)**, per [menu-edges-plan.md](menu-edges-plan.md). On 16:10 a menu's draws
   (while `ui_menu`) go through the grouping too, with their own frame state (`UiScaleFrame.menu`, exec.c
   `ui_scale_element(..., menu)`), at the game's size (no HUD size, no Hide HUD). Menu rules (`ui_scale_menu_group_`):
