@@ -851,6 +851,32 @@ int main(void) {
             ui_scale_objext_note(&amx, P, corner, 6000, ex);
             assert(!ui_scale_menu_object_keeps(ex, W, H));
         }
+        // ...and the HUD fading out once the map's menu rules are on: the minimap's object (on the top edge for seconds)
+        // keeps that edge in the menu's draws; the map's own objects - drawn a few frames by the HUD's rules - do not
+        {
+            enum { O_HINTS = 50, O_AMAP_ICON = 51 };
+            float hmx, hmy;
+            const float mapbox[4] = {1102, 2, 1278, 178};
+            assert(ui_scale_hud_object_held(&f, O_MAP, mapbox, W, H, &hmx, &hmy) && hmy == 0);
+            assert(!ui_scale_hud_object_held(&f, 999, mapbox, W, H, &hmx, &hmy));                // (unknown)
+            // the button hints beside the minimap (new, 2 s) and a map icon in the top band (5 frames before the backdrop)
+            const float hints[4] = {960, 10, 1090, 60}, micon[4] = {700, 30, 730, 60};
+            for (int k = 0; k < 240; k++) {
+                ui_scale_frame_begin_dt(&f, W, H, dt120);
+                ui_scale_object_anchor(&f, mapbox, W, H, O_MAP, true, &hmx, &hmy);
+                ui_scale_object_anchor(&f, hints, W, H, O_HINTS, true, &hmx, &hmy);
+                if (k >= 235) ui_scale_object_anchor(&f, micon, W, H, O_AMAP_ICON, true, &hmx, &hmy);
+            }
+            ui_scale_frame_begin_dt(&f, W, H, dt120);
+            assert(ui_scale_hud_object_held(&f, O_HINTS, hints, W, H, &hmx, &hmy) && hmy == 0);
+            assert(!ui_scale_hud_object_held(&f, O_AMAP_ICON, micon, W, H, &hmx, &hmy));   // (too young)
+            assert(!ui_scale_hud_object_held(&f, 40, mapbox, W, H, &hmx, &hmy));           // (the map's panel)
+            // the HUD state is not touched in the menu: still held after it, unless the object was gone a while
+            for (int k = 0; k < 8; k++) ui_scale_frame_begin_dt(&f, W, H, dt120);  // (0.07 s without the hints)
+            assert(ui_scale_hud_object_held(&f, O_HINTS, hints, W, H, &hmx, &hmy));
+            for (int k = 0; k < 80; k++) ui_scale_frame_begin_dt(&f, W, H, dt120);  // (0.7 s more)
+            assert(!ui_scale_hud_object_held(&f, O_HINTS, hints, W, H, &hmx, &hmy));
+        }
 #undef OBJ_PIECE
     }
 

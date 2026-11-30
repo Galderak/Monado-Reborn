@@ -8221,6 +8221,17 @@ static bool ui_scale_element(CmdRec *r, bool indexed, int ntex, float *ax, float
     static UiScaleObjExts obj_ext;
     float oext[4];
     if (any_obj) ui_scale_objext_note(&obj_ext, uo[1], box, renderer_present_count(), oext);
+    // (a menu's draw of a HUD object established on an edge - the minimap fading out as the Area Map opens - keeps the
+    // HUD's edge and stays out of the menu's groups: ui_scale.h ui_scale_hud_object_held)
+    if (menu && any_obj && ui_scale_hud_object_held(&ufs[0], uo[1], box, fw, fh, ax, ay)) {
+        if (edge_log && renderer_present_count() < ui_edge_trace_until && el_lines < 20000) {
+            el_lines++;
+            LOG("[ui-edge] f %llu menu draw of HUD object %llx held %s | box %.0f %.0f %.0f %.0f\n",
+                (unsigned long long)renderer_present_count(), (unsigned long long)uo[1], *ay <= 0.5f ? "top" : "bottom",
+                box[0], box[1], box[2], box[3]);
+        }
+        return true;
+    }
     int el_n0 = uf->ncur;
     bool ok = has_obj ? ui_scale_object_anchor(uf, box, fw, fh, uo[1], uo[2] != 0, ax, ay)
                       : ui_scale_frame_anchor(uf, box, fw, fh, ax, ay);

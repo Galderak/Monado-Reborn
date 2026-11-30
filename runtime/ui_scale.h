@@ -259,6 +259,7 @@ typedef struct {
     float ax;             // its anchor across (a corner or the centre)
     float pend;           // how long the new edge has disagreed
     float idle;           // how long it has not been drawn
+    float age;            // how long it has been drawn without a gap (ui_scale_hud_object_held)
 } UiScaleObj;
 typedef struct {
     UiScaleItem cur[UI_SCALE_MAX_ITEMS];  // this frame's elements so far
@@ -398,10 +399,12 @@ static inline void ui_scale_objects_frame_(UiScaleFrame *f, float w, float h, fl
         UiScaleObj *o = &f->obj[i];
         if (!o->cur_any) {  // (not drawn: keeps what it had, to come back with it)
             o->idle += u;
+            if (o->idle > UI_SCALE_OBJ_MOVING) o->age = 0;
             if (o->idle > UI_SCALE_OBJ_IDLE) f->obj[i--] = f->obj[--f->nobj];
             continue;
         }
         o->idle = 0;
+        o->age += u;
         // the first piece: the same size as last frame's and moved -> how far (a panel sliding in moves a little, the
         // reticle over its enemy all the time)
         if (o->last_any && o->first_any) {
@@ -1000,6 +1003,27 @@ static inline bool ui_scale_object_anchor(UiScaleFrame *f, const float box[4], f
     if (!o->edge || o->layer || !screen || o->panel) return false;
     *ax = o->ax; *ay = o->edge == 2 ? 0 : h;
     return true;
+}
+
+// A menu's draw of an object the HUD has been showing on an edge (hud: the HUD's frame state, read only): that edge.
+// Opening the Area Map, the minimap and the button hints on the right fade out while the menu rules are already on
+// (the map's blurred backdrop): their objects reach out of the band (the minimap's 226 px), so the menu rules left
+// them as drawn - at 16:9 - and they jumped back to the edge as the map closed (16:10, the user's report). The HUD's
+// state is not touched while a menu is open: they keep the edge they had. Only an object drawn UI_SCALE_OBJ_HUD_AGE
+// without a gap: a menu's own objects are drawn by the HUD's rules for a few frames before its backdrop.
+#define UI_SCALE_OBJ_HUD_AGE 30.0f  // (30 fps frames: 1 s)
+static inline bool ui_scale_hud_object_held(const UiScaleFrame *hud, uint64_t id, const float box[4], float w, float h,
+                                            float *ax, float *ay) {
+    if (ui_scale_is_full_frame(box, w, h)) return false;
+    for (int i = 0; i < hud->nobj; i++) {
+        const UiScaleObj *o = &hud->obj[i];
+        if (o->id != id) continue;
+        if (!o->screen || o->layer || o->moved || o->panel || !o->decided || !o->edge || o->age < UI_SCALE_OBJ_HUD_AGE)
+            return false;
+        *ax = o->ax; *ay = o->edge == 2 ? 0 : h;
+        return true;
+    }
+    return false;
 }
 
 // The extent of each game UI object (cmdbuf.c record_draw), from every UI draw, HUD or menu: its box this frame so far,
