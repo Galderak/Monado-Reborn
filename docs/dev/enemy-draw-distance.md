@@ -14,7 +14,7 @@ High and Ultra, where Ultra still holds 120 fps in the field. Test save: the use
 | 4. Trace run: radii logged at map setup and on a live change | done |
 | 5. Screenshots Original vs Ultra (same spot) | done: Ultra shows far enemies |
 | 6. Perf: user's view, then Original / High / Ultra, visible fullscreen | done: Ultra holds 120 at save 2 |
-| 7. Deploy to D:, user checks pop-in in play | next |
+| 7. Deploy to D:, user checks pop-in in play | deployed 2026-11-30 (`1c1a23c`, backup `backup-before-enemy-range\`); waiting on the user's play test |
 
 ## How enemies appear (static analysis, 2026-11-30)
 
