@@ -102,6 +102,12 @@ static inline const char *monado_gfx_tooltip(int i, bool en) {
                              "behind thin objects (ropes, railings) while the camera moves."
                            : "Original / Desactivado / Activado: el SSAO temporal del juego. Clásica: su SSAO por frame, sin la estela\n"
                              "tenue detrás de objetos finos (cuerdas, barandillas) al mover la cámara.";
+    case GFX_EFFECTS_RES: return en ? "Resolution of the game's half-resolution passes: transparent effects (glows, smoke, sparks),\n"
+                                      "bloom, ambient occlusion, god rays, reflections, blur. High: up to 2x instead of 1.25x -\n"
+                                      "sharper effects at high resolutions, costs GPU time. Applies at the next start."
+                                    : "Resolución de los pases a media resolución del juego: efectos transparentes (brillos, humo, chispas),\n"
+                                      "bloom, oclusión ambiental, rayos de luz, reflejos, desenfoque. Alta: hasta 2x en vez de 1,25x -\n"
+                                      "efectos más nítidos a alta resolución, cuesta tiempo de GPU. Se aplica al reiniciar.";
     default: return nullptr;
     }
 }

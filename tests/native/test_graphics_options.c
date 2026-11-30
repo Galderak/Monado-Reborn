@@ -40,5 +40,12 @@ int main(void) {
         assert(!mask && l.value[GFX_AO]==1 && l.value[GFX_REFLECTIONS]==1 && l.value[GFX_BLOOM]==2);
         assert(l.value[GFX_GODRAYS]==1 && l.value[GFX_CLOUD]==1 && !l.value[GFX_SHAFTS]);
     }
+    {   // T-ORB-EDGE: effects resolution High is a runtime scale cap only; the retired "full" still loads as Original
+        GraphicsOptions e={0};
+        assert(gfx_load_key(&e,"effects_resolution","high") && e.value[GFX_EFFECTS_RES]==GFX_EFFECTS_HIGH);
+        assert(gfx_load_key(&e,"effects_resolution","full") && e.value[GFX_EFFECTS_RES]==0);
+        e.value[GFX_EFFECTS_RES]=GFX_EFFECTS_HIGH;memcpy(dest,source,sizeof source);gfx_overlay(dest,gfx_pack(&e));
+        assert(!memcmp(dest,source,sizeof source)); // no lib_nx field written
+    }
     puts("Graphics choices, authored-copy restoration and invalid-address guards: OK");
 }

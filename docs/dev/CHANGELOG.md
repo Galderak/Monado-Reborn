@@ -616,3 +616,27 @@ Review follow-ups on the two commits above (the Windows runtime is still not exe
   unprotected save. `copy_tree()` treats read errors and partial writes as failures.
 - Added `tests/native/test_fs_commit.c` (short writes, ENOSPC, failed fsync, journal kept on a failed commit), wired into
   `scripts/native_tests_linux.sh`, `scripts/native_tests.sh` and the Windows validation suite.
+
+## 2026-11-29 — collectible orb glow, Effects resolution High, "Exit to Desktop" (T-ORB-EDGE)
+
+- The field collectibles' blue glow looked too opaque at night (a filled egg-shaped haze with a burnt-white core).
+  Ruled out first by A/B on the user's install: frame lag (`XCDE_FRAME_LAG`) and our bloom replacements
+  (`XCDE_BLOOM_PREFILTER=0`, `XCDE_BLOOM_FILTER=0`) - no change. `XCDE_HUNT` then found two programs: `9dff9c25e62dd6ba`
+  is the depth-aware composite of the whole half-resolution effects buffer (shared, left alone) and `f8851c6328f738ac`
+  draws the orbs (sprite x vertex colour, alpha = sprite a x vertex a x mask `t1.a` x soft-particle fade).
+- `exec.c orb_edge_src` patches that program's translated GLSL (matched by content hash, own SPIR-V cache identity):
+  `XCDE_ORB_EDGE` (power on the sprite alpha, default 2), `XCDE_ORB_MASK` (power on the mask alpha - this is what shapes
+  the egg, default 1.3), `XCDE_ORB_ALPHA` (final alpha x, default 0.9), `XCDE_ORB_CORE` (soft knee on the HDR colour,
+  1 / (1 + max / L), dims the white core much more than the halo, default 0.8). Defaults tuned by eye by the user
+  (Gaur Plain, night, 4K). `EDGE=1 MASK=1 ALPHA=1 CORE=0` is the game's look. All four are precompile-signature inputs.
+  The program looks like a general particle material: other effects drawn with it change too.
+- Pitfall: a patch number written with `%g` gave `2f` for whole values, not a GLSL literal - the program failed to
+  compile and every draw with it was skipped (the orbs vanished). Patch literals use `%f`; the patched source was
+  compile-checked with `glslc` from the `XCDE_DUMP_FS_HASH` dump before each deploy.
+- "Effects resolution (restart)" is back in the launcher / F1 Effects group with Original (default, the 1.25x cap on
+  <= 640x360 targets) and High (2x, `textures.c subres_scale_cap`): at 4K the effects buffer is 1280x720 instead of
+  800x450, so glows and smoke are less blocky. The cap also covers bloom, AO, god rays, SSR and blur (GPU cost; the user
+  saw no fps loss on their NVIDIA card). `XCDE_SUBRES_SCALE_CAP` still overrides. Retired `full` still loads as Original.
+- The title / System menu row reads "Exit to Desktop" (title case like the other rows).
+- Tests: `test_graphics_options` (High round trip, `full` -> Original, no lib_nx writes), `test_precompile_sig`,
+  `tests/unit/test_precompile_incremental.py`.
