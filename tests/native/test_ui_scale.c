@@ -826,6 +826,31 @@ int main(void) {
             }
             assert(amap_moved <= 1);
         }
+        // ...and once its menu rules are on (the user's log, 1280x800 at 120 fps): the panel's frame and header bar are a
+        // zero-size draw at its corner (40,78: in the top band) drawn before the panel (51,115-379,666), the same object;
+        // the title "Area Map" and its ring are another object (0,0-490,82). By its object the corner stays, every frame;
+        // the title still goes to the top edge, the button bar's object to the bottom
+        {
+            UiScaleObjExts amx = {0};
+            const uint64_t P = 0x72d7fcf468ull, T = 0x72d7f819b8ull, B = 0x72d7f969a8ull;
+            const float corner[4] = {40, 78, 40, 78}, panel[4] = {51, 115, 379, 666}, title[4] = {85, 2, 224, 42},
+                        ring[4] = {0, 0, 490, 82}, bar[4] = {0, 680, 1280, 720};
+            float ex[4];
+            for (uint64_t fr = 4680; fr < 4760; fr++) {
+                ui_scale_objext_note(&amx, P, corner, fr, ex);
+                if (fr > 4680) assert(ui_scale_menu_object_keeps(ex, W, H));  // (the corner: as drawn)
+                ui_scale_objext_note(&amx, P, panel, fr, ex);
+                assert(ui_scale_menu_object_keeps(ex, W, H));
+                ui_scale_objext_note(&amx, T, ring, fr, ex);
+                ui_scale_objext_note(&amx, T, title, fr, ex);
+                assert(!ui_scale_menu_object_keeps(ex, W, H));                 // (the title: to the top edge)
+                ui_scale_objext_note(&amx, B, bar, fr, ex);
+                assert(!ui_scale_menu_object_keeps(ex, W, H));                 // (the button bar: to the bottom edge)
+            }
+            // an object back after a long gap starts its extent again (a corner alone, its first frame: not kept)
+            ui_scale_objext_note(&amx, P, corner, 6000, ex);
+            assert(!ui_scale_menu_object_keeps(ex, W, H));
+        }
 #undef OBJ_PIECE
     }
 

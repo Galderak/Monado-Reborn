@@ -1002,6 +1002,52 @@ static inline bool ui_scale_object_anchor(UiScaleFrame *f, const float box[4], f
     return true;
 }
 
+// The extent of each game UI object (cmdbuf.c record_draw), from every UI draw, HUD or menu: its box this frame so far,
+// joined with its last frame's. A menu's piece moves to its band's edge only if its whole object lies in that band
+// (ui_scale_menu_object_keeps). The Area Map's and Fast Travel's left panels draw their frame and header bar as a
+// zero-size draw at the panel's top-left corner (40,78 / 92,90 of 720: in the top band) before the panel's own pieces
+// (to 666): alone in the band, it switched between the top edge and its place every few frames as the map opened (the
+// user's log, 16:10, 120 fps). Their objects reach far out of the band; the title bar's object (0..490 x 0..82) and the
+// button bar's (0..1280 x 680..750) lie in theirs. Also kept in place: the map's icons near its top and bottom.
+#define UI_SCALE_OBJEXT 128
+#define UI_SCALE_OBJEXT_GAP 8  // (presented frames: an object not drawn longer starts its extent again)
+typedef struct { uint64_t id, frame; float cur[4], prev[4]; bool prev_any; } UiScaleObjExt;
+typedef struct { UiScaleObjExt e[UI_SCALE_OBJEXT]; int n; } UiScaleObjExts;
+static inline void ui_scale_objext_note(UiScaleObjExts *t, uint64_t id, const float box[4], uint64_t frame, float ext[4]) {
+    int i = 0;
+    while (i < t->n && t->e[i].id != id) i++;
+    if (i == t->n) {
+        if (t->n == UI_SCALE_OBJEXT) {  // (full: the longest unseen goes)
+            i = 0;
+            for (int k = 1; k < t->n; k++) if (t->e[k].frame < t->e[i].frame) i = k;
+        } else t->n++;
+        UiScaleObjExt z = {0};
+        z.id = id; z.frame = frame;
+        for (int k = 0; k < 4; k++) z.cur[k] = box[k];
+        t->e[i] = z;
+    } else {
+        UiScaleObjExt *e = &t->e[i];
+        if (e->frame != frame) {
+            e->prev_any = frame > e->frame && frame - e->frame <= UI_SCALE_OBJEXT_GAP;
+            for (int k = 0; k < 4; k++) { e->prev[k] = e->cur[k]; e->cur[k] = box[k]; }
+            e->frame = frame;
+        } else {
+            e->cur[0] = fminf(e->cur[0], box[0]); e->cur[1] = fminf(e->cur[1], box[1]);
+            e->cur[2] = fmaxf(e->cur[2], box[2]); e->cur[3] = fmaxf(e->cur[3], box[3]);
+        }
+    }
+    const UiScaleObjExt *e = &t->e[i];
+    for (int k = 0; k < 4; k++) ext[k] = e->cur[k];
+    if (e->prev_any) {
+        ext[0] = fminf(ext[0], e->prev[0]); ext[1] = fminf(ext[1], e->prev[1]);
+        ext[2] = fmaxf(ext[2], e->prev[2]); ext[3] = fmaxf(ext[3], e->prev[3]);
+    }
+}
+// true: a menu's piece stays as drawn - its object (ext) does not lie within the top or bottom band (ui_scale_menu_group_)
+static inline bool ui_scale_menu_object_keeps(const float ext[4], float w, float h) {
+    return !ui_scale_menu_group_(ext, w, h);
+}
+
 // Fold "scale by s around (ax, ay) in window pixels" into the draw's guest -> window mapping X = gx * sx + ox.
 static inline void ui_scale_fold(float s, float ax, float ay, float *sx, float *sy, float *ox, float *oy) {
     *sx *= s; *sy *= s;
