@@ -880,6 +880,15 @@ int main(void) {
 #undef OBJ_PIECE
     }
 
+    // menu pieces spanning the frame's height are stretched to the window's (the main menu's layer and its dark right
+    // side, the left panel, a full-screen tint); the Area Map's map, far past the frame, and a tall panel are not
+    {
+        const float layer[4] = {0, -15, 1356, 720}, lpanel[4] = {-68, 0, 640, 720}, tint[4] = {0, 0, 1280, 720},
+                    amap[4] = {97.6f, -198.5f, 1711.5f, 1053.5f}, stats[4] = {881, 66, 1267, 682};
+        assert(ui_scale_menu_fills_height(layer, H) && ui_scale_menu_fills_height(lpanel, H) && ui_scale_menu_fills_height(tint, H));
+        assert(!ui_scale_menu_fills_height(amap, H) && !ui_scale_menu_fills_height(stats, H));
+    }
+
     puts("test_ui_scale: ok");
     return 0;
 }
