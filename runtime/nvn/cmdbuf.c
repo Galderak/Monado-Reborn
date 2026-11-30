@@ -547,8 +547,9 @@ NVN(nvnCommandBufferDiscardColor) {
 NVN(nvnCommandBufferDiscardDepthStencil) { (void)c; }
 
 // ---- draws (all integer arguments fit in x1..x7)
-NVN(nvnCommandBufferDrawArrays) { Snap s = snap(c); CmdRec *r = record(c, CMD_DRAW_ARRAYS, 0, &s); r->x[3] = 0; r->x[4] = 1; }
-NVN(nvnCommandBufferDrawArraysInstanced) { Snap s = snap(c); record(c, CMD_DRAW_ARRAYS, 0, &s); }
+static CmdRec *record_draw(Cpu *c, uint32_t op, Snap *s);
+NVN(nvnCommandBufferDrawArrays) { Snap s = snap(c); CmdRec *r = record_draw(c, CMD_DRAW_ARRAYS, &s); r->x[3] = 0; r->x[4] = 1; }
+NVN(nvnCommandBufferDrawArraysInstanced) { Snap s = snap(c); record_draw(c, CMD_DRAW_ARRAYS, &s); }
 // Debug: LARECOMP_TRACE_COUNT=<n> logs the guest call chain of indexed draws with n indices.
 static void trace_draw(Cpu *c, uint64_t count) {
     static long want = -2;
@@ -567,19 +568,72 @@ static void trace_draw(Cpu *c, uint64_t count) {
     LOG("\n");
 }
 
+// [XCDE] UI objects (16:10 HUD at the edges, runtime/ui_scale.h UiScaleObj). The game draws its interface as a tree: a
+// root loop (main+0x764000) walks a list of top-level objects and calls each one's draw (main+0x75fc90, which keeps the
+// object in x19 and saves the caller's x19 - the object - at fp-8), which draws its children recursively. A UI draw (its
+// caller in the renderer, main+0x750000..0x770000) records that top-level object and whether it is a 2D screen layout
+// (the minimap, the party list, the arts palette, popups, the reticle: "ABCD" at +0x110, the screen at +0x108) or not
+// (enemy icons and HP bars, "!" bubbles, damage numbers, speech bubbles: world objects, never moved). Each object then
+// moves to its edge as one piece. XCDE_UI_OBJECTS=0: no capture (the draw-box rules alone, as before). XCDE_UI_ORIGIN_TRACE=1
+// also logs each new object's first 0x200 bytes (exec.c logs the object with each XCDE_UI_SCALE_TRACE line).
+#define UI_ROOT_LR 0x7000764024ull
+#define UI_OBJ_MAGIC 0x55494f42ull  // "UIOB": the record's extra holds {magic, object, flags}
+static int ui_objects_on(void) {
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) { const char *e = getenv("XCDE_UI_OBJECTS"); on = !(e && *e && atoi(e) == 0); }
+    return on;
+}
+static int ui_origin_trace(void) {
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) { const char *e = getenv("XCDE_UI_ORIGIN_TRACE"); on = e && *e && atoi(e) != 0; }
+    return on;
+}
+static inline bool ui_guest_ptr(uint64_t a) { return a >= 0x7000000000ull && a < 0x8000000000ull && !(a & 7); }
+static CmdRec *record_draw(Cpu *c, uint32_t op, Snap *s) {
+    uint64_t lr = c->x[30];
+    if (!ui_objects_on() || lr - 0x7000750000ull >= 0x20000ull) return record(c, op, 0, s);
+    uint64_t ob = 0, fp = c->x[29];
+    for (int i = 0; i < 32 && ui_guest_ptr(fp); i++) {
+        uint64_t next = *(uint64_t *)(uintptr_t)fp;
+        if (*(uint64_t *)(uintptr_t)(fp + 8) == UI_ROOT_LR) { ob = *(uint64_t *)(uintptr_t)(fp - 8); break; }
+        if (next <= fp) break;
+        fp = next;
+    }
+    if (!ui_guest_ptr(ob)) return record(c, op, 0, s);
+    CmdRec *r = record(c, op, 24, s);
+    uint64_t *o = (uint64_t *)r->extra;
+    uint64_t screen = *(const uint32_t *)(uintptr_t)(ob + 0x110) == 0x44434241u;  // "ABCD"
+    o[0] = UI_OBJ_MAGIC; o[1] = ob; o[2] = screen;
+    if (ui_origin_trace()) {  // (each new object once: its bytes)
+        static uint64_t seen[256];
+        static int nseen;
+        bool known = false;
+        for (int k = 0; k < nseen; k++) if (seen[k] == ob) { known = true; break; }
+        if (!known && nseen < 256) {
+            seen[nseen++] = ob;
+            char line[0x200 * 2 + 64];
+            int len = snprintf(line, sizeof line, "[ui-object] %llx screen %d: ", (unsigned long long)ob, (int)screen);
+            const unsigned char *t = (const unsigned char *)(uintptr_t)ob;
+            for (int k = 0; k < 0x200; k++) len += snprintf(line + len, sizeof line - len, "%02x", t[k]);
+            LOG("%s\n", line);
+        }
+    }
+    return r;
+}
+
 NVN(nvnCommandBufferDrawElements) {
     trace_draw(c, c->x[3]);
     Snap s = snap(c);
-    CmdRec *r = record(c, CMD_DRAW_ELEMENTS, 0, &s);
+    CmdRec *r = record_draw(c, CMD_DRAW_ELEMENTS, &s);
     r->x[4] = 0; r->x[5] = 0; r->x[6] = 1;  // base vertex, base instance, instances
 }
 NVN(nvnCommandBufferDrawElementsBaseVertex) {
     trace_draw(c, c->x[3]);
     Snap s = snap(c);
-    CmdRec *r = record(c, CMD_DRAW_ELEMENTS, 0, &s);
+    CmdRec *r = record_draw(c, CMD_DRAW_ELEMENTS, &s);
     r->x[5] = 0; r->x[6] = 1;
 }
-NVN(nvnCommandBufferDrawElementsInstanced) { trace_draw(c, c->x[3]); Snap s = snap(c); record(c, CMD_DRAW_ELEMENTS, 0, &s); }
+NVN(nvnCommandBufferDrawElementsInstanced) { trace_draw(c, c->x[3]); Snap s = snap(c); record_draw(c, CMD_DRAW_ELEMENTS, &s); }
 PLAIN(nvnCommandBufferDrawArraysIndirect, CMD_DRAW_ARRAYS_INDIRECT)
 PLAIN(nvnCommandBufferDrawElementsIndirect, CMD_DRAW_ELEMENTS_INDIRECT)
 NVN(nvnCommandBufferMultiDrawArraysIndirectCount) { (void)c; }

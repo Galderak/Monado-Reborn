@@ -728,6 +728,86 @@ int main(void) {
         if (k >= 40) assert(!sc[0] && !sc[1] && sc[2] && wby[2] == 0 && sc[3] && wby[3] == 0);
     }
 
+    // The game's UI objects (cmdbuf.c record_draw, ui_scale_object_anchor): a fight at 120 fps as XCDE_UI_ORIGIN_TRACE
+    // showed it - the world's objects first (an enemy's icons: not a screen layout; the target reticle: a screen layout
+    // drawn among them), then the HUD from the minimap on. Each HUD object goes to its edge as one piece and stays.
+    {
+        enum { O_ICONS = 1, O_RETICLE, O_MAP, O_PARTY, O_PAL };
+        float ob_box[16][4];
+        uint64_t ob_id[16];
+        bool ob_scr[16];
+        float obx[16], oby[16];
+        bool osc[16];
+        int on = 0;
+#define OBJ_PIECE(i, s, x0, y0, x1, y1) (ob_id[on] = (i), ob_scr[on] = (s), ob_box[on][0] = (x0), ob_box[on][1] = (y0), \
+                                         ob_box[on][2] = (x1), ob_box[on][3] = (y1), on++)
+        f = fresh;
+        for (int k = 0; k < 480; k++) {                                   // (the field for 2.7 s, then the fight)
+            bool fight = k >= 320;
+            float ty = k < 380 ? 40.0f : 40.0f + (float)(k - 380);       // (the reticle high on the screen, then moving)
+            float py = fight && k < 326 ? -60.0f + 10.0f * (k - 320) : 0.0f;  // (the party list sliding in at the fight's start)
+            on = 0;
+            OBJ_PIECE(O_ICONS, false, 600, 20, 640, 60);                 // an enemy's icon in the top band (still)
+            if (fight) OBJ_PIECE(O_RETICLE, true, 560, ty, 720, ty + 150);  // the reticle
+            else OBJ_PIECE(O_ICONS, false, 640, 20, 680, 60);
+            OBJ_PIECE(O_MAP, true, 1102, 2, 1278, 178);                  // the minimap
+            OBJ_PIECE(O_MAP, true, 1175, 75, 1204, 104);
+            OBJ_PIECE(O_PARTY, true, 4, 46 + py, 158, 175 + py);         // the party list
+            OBJ_PIECE(O_PAL, true, -1, 640, 639, 720);                   // the arts palette's object
+            OBJ_PIECE(O_PAL, true, 588, 550, 692, 654);
+            if (k >= 330 && k < 370) OBJ_PIECE(O_PAL, true, 378, 292, 693, 606);  // a badge's glow over it (315 px)
+            ui_scale_frame_begin_dt(&f, W, H, dt120);
+            for (int i = 0; i < on; i++) osc[i] = ui_scale_object_anchor(&f, ob_box[i], W, H, ob_id[i], ob_scr[i], &obx[i], &oby[i]);
+            assert(!osc[0]);                                             // (a world object: never)
+            assert(osc[2] && oby[2] == 0 && osc[3] && oby[3] == 0);      // (the minimap, as one)
+            assert(osc[4] && oby[4] == 0);                               // (the party list, from its first frame, sliding)
+            assert(osc[5] && oby[5] == H && osc[6] && oby[6] == H);      // (the palette)
+            if (on > 7) assert(osc[7] && oby[7] == H);                   // (...its glow with it)
+            if (fight) assert(!osc[1]);                                  // (the reticle: the world's, drawn before the minimap)
+        }
+        // ...a ring drawn with the HUD (after the minimap) that follows the targeted enemy, from the top band, drifting:
+        // left as drawn once it has moved longer than a panel slides in, and for good (the fight at 120 fps: 1 drop)
+        {
+            float ring_y = 61, rbx[2], rby[2];
+            bool rsc[2], drawn_flat = false;
+            for (int k = 0; k < 400; k++) {
+                ring_y += 0.2f;
+                float rb[2][4] = {{1102, 2, 1278, 178}, {324, ring_y, 541, ring_y + 211}};
+                uint64_t rid[2] = {O_MAP, 77};
+                ui_scale_frame_begin_dt(&f, W, H, dt120);
+                for (int i = 0; i < 2; i++) rsc[i] = ui_scale_object_anchor(&f, rb[i], W, H, rid[i], true, &rbx[i], &rby[i]);
+                assert(rsc[0] && rby[0] == 0);
+                assert(!rsc[1]);  // (5 % of it in the band: never on an edge - and it would leave one once it moved)
+                (void)drawn_flat;
+            }
+        }
+        // ...a popup half way down the right side (the field at 120 fps: 942,326-1287,412) whose first piece lies below
+        // the middle and the rest above: one edge for all its pieces from its first frame, and it keeps it
+        {
+            const float pp[4][4] = {{1102, 2, 1278, 178}, {1195, 375, 1287, 412}, {942, 326, 1286, 412}, {967, 365, 1076, 393}};
+            uint64_t pid[4] = {O_MAP, 88, 88, 88};
+            float ppx[4], ppy[4], first_y = -1;
+            bool psc[4];
+            for (int k = 0; k < 200; k++) {
+                ui_scale_frame_begin_dt(&f, W, H, dt120);
+                for (int i = 0; i < 4; i++) psc[i] = ui_scale_object_anchor(&f, pp[i], W, H, pid[i], true, &ppx[i], &ppy[i]);
+                assert(psc[1] && psc[2] && psc[3] && ppy[1] == ppy[2] && ppy[2] == ppy[3]);
+                if (first_y < 0) first_y = ppy[1];
+                assert(ppy[1] == first_y);
+            }
+        }
+        // ...a frame without the minimap (it went away): no world layer, nothing that was on an edge leaves it
+        on = 0;
+        OBJ_PIECE(O_PARTY, true, 4, 46, 158, 175);
+        OBJ_PIECE(O_PAL, true, -1, 640, 639, 720);
+        for (int k = 0; k < 3; k++) {
+            ui_scale_frame_begin_dt(&f, W, H, dt120);
+            for (int i = 0; i < on; i++) osc[i] = ui_scale_object_anchor(&f, ob_box[i], W, H, ob_id[i], ob_scr[i], &obx[i], &oby[i]);
+            if (k >= 1) assert(osc[0] && oby[0] == 0 && osc[1] && oby[1] == H);
+        }
+#undef OBJ_PIECE
+    }
+
     puts("test_ui_scale: ok");
     return 0;
 }

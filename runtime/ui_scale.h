@@ -221,6 +221,38 @@ typedef struct {
 // drawn at their 16:9 place for that first frame (16:10: a flash, then on the edge).
 #define UI_SCALE_GHOSTS 256  // (the slots' rings shake: many boxes each)
 typedef struct { float box[4]; float ax, ay; uint32_t stamp; } UiScaleGhost;
+// A top-level UI object of the game (cmdbuf.c record_draw: the object its draw hangs off, and whether it is a 2D screen
+// layout). Its pieces move as one: its edge is decided per frame from all of them, and changes only after the new one
+// has held for UI_SCALE_SETTLE. Never moved: a world object (enemy icons, "!" bubbles, damage numbers), an object drawn
+// before the HUD's first object - the game draws the world's things first, the target reticle among them, then the HUD
+// from the minimap on (UiScaleFrame.boundary) - and one that first appeared away from the edge band.
+#define UI_SCALE_OBJECTS 128
+typedef struct {
+    uint64_t id;
+    bool screen;          // a 2D screen layout (else a world object)
+    float cur[4], curh;   // this frame's box and tallest piece so far
+    bool cur_any;
+    float first[4];       // this frame's first piece (the object's own frame, panel or icon)
+    bool first_any;
+    float last[4], lasth; // the last frame's
+    bool last_any;
+    float pfirst[4];      // the last frame's first piece
+    float travel;         // how far the first piece has moved (same size) since it was seen (diagnostics)
+    float mtime;          // how long it has been moving
+    bool moved;           // moving longer than a panel sliding in (UI_SCALE_OBJ_MOVING): it follows something
+    bool layer;           // drawn before the HUD's first object this frame: the world's, left as drawn
+    int seq;              // the order of its first draw this frame
+    float top_age;        // how long it has been on the top edge (the boundary is the oldest there)
+    bool seq_first;       // (its first draw in its first frame: the provisional edge is taken there)
+    float dbox[4];        // its box when its edge was decided: a still object keeps it (a popup half way down a side)
+    bool eligible;        // first seen touching the edge band
+    bool decided;
+    int8_t edge;          // 0 none, 1 bottom, 2 top (what its pieces are drawn with)
+    int8_t logged;        // (the edge last reported: XCDE_UI_EDGE_LOG)
+    float ax;             // its anchor across (a corner or the centre)
+    float pend;           // how long the new edge has disagreed
+    float idle;           // how long it has not been drawn
+} UiScaleObj;
 typedef struct {
     UiScaleItem cur[UI_SCALE_MAX_ITEMS];  // this frame's elements so far
     int ncur;
@@ -237,6 +269,11 @@ typedef struct {
     UiScaleGhost ghost[UI_SCALE_GHOSTS];  // (HUD only) the last pieces gone while established on an edge
     int nghost;
     uint32_t gclock;
+    UiScaleObj obj[UI_SCALE_OBJECTS];     // (HUD only) the game's UI objects (ui_scale_object_anchor)
+    int nobj;
+    uint64_t boundary;  // the HUD's first object last frame (the minimap): the objects drawn before it are the world's
+    bool hud_started;   // ...drawn this frame
+    int objseq;
 } UiScaleFrame;
 
 // GitHub #241: non-cutscene gameplay dialogue lays out its speaker name (y ~491..543), speaker name bar (y ~535..574,
@@ -319,11 +356,104 @@ static inline bool ui_scale_rests_on_(const float *a, const float *b, float m) {
 static inline bool ui_scale_same_(const float *a, const float *b) {
     return fabsf(a[0] - b[0]) < 0.25f && fabsf(a[1] - b[1]) < 0.25f && fabsf(a[2] - b[2]) < 0.25f && fabsf(a[3] - b[3]) < 0.25f;
 }
+// how much of a box lies in the frame's edge band (0..1): an object takes an edge only with UI_SCALE_OBJ_BAND of it there
+// - the minimap ~40 %, the palette's ~34 %, the hints ~70 %; the ring that follows the targeted enemy, high on the
+// screen at a fight's start, 5 % (it grazed the band and rode the top edge for half a second)
+#define UI_SCALE_OBJ_BAND 0.2f
+static inline float ui_scale_band_frac_(const float b[4], float w, float h) {
+    float bw = b[2] - b[0], bh = b[3] - b[1];
+    if (!(bw > 0) || !(bh > 0)) return ui_scale_in_band_(b, w, h) ? 1.0f : 0.0f;
+    float ex = w * UI_SCALE_EDGE, ey = h * UI_SCALE_EDGE;
+    // (the inner part, out of every band: the rest is in one)
+    float ix = fmaxf(0, fminf(b[2], w - ex) - fmaxf(b[0], ex)), iy = fmaxf(0, fminf(b[3], h - ey) - fmaxf(b[1], ey));
+    return 1.0f - (ix * iy) / (bw * bh);
+}
+// The objects at a frame's end (u: its length in frames of 30 fps): each one's edge for the next frame.
+#define UI_SCALE_OBJ_MOVING 15.0f  // (30 fps frames, 0.5 s: moving longer, an object follows something)
+#define UI_SCALE_OBJ_IDLE 900.0f   // (30 fps frames, 30 s: an object not drawn that long is forgotten)
+static inline void ui_scale_objects_frame_(UiScaleFrame *f, float w, float h, float u) {
+    // the HUD's first object: on the top edge for 2 s or more, wide, drawn this frame - the first so drawn (the
+    // minimap; a reticle drawn before it is in the world layer from its first frame, and is never on an edge)
+    uint64_t bound = 0;
+    int bseq = 1 << 30;
+    for (int i = 0; i < f->nobj; i++) {
+        const UiScaleObj *o = &f->obj[i];
+        if (o->cur_any && o->screen && !o->layer && o->decided && o->edge == 2 && o->cur[1] < h * UI_SCALE_EDGE &&
+            o->cur[2] - o->cur[0] >= w * 0.1f && o->top_age >= UI_SCALE_EDGE_HOLD * 4.0f / 3.0f && o->seq < bseq) {
+            bound = o->id;
+            bseq = o->seq;
+        }
+    }
+    f->boundary = bound;
+    f->hud_started = false;
+    f->objseq = 0;
+    for (int i = 0; i < f->nobj; i++) {
+        UiScaleObj *o = &f->obj[i];
+        if (!o->cur_any) {  // (not drawn: keeps what it had, to come back with it)
+            o->idle += u;
+            if (o->idle > UI_SCALE_OBJ_IDLE) f->obj[i--] = f->obj[--f->nobj];
+            continue;
+        }
+        o->idle = 0;
+        // the first piece: the same size as last frame's and moved -> how far (a panel sliding in moves a little, the
+        // reticle over its enemy all the time)
+        if (o->last_any && o->first_any) {
+            const float *a = o->pfirst, *b = o->first;
+            if (fabsf((a[2] - a[0]) - (b[2] - b[0])) < 0.5f && fabsf((a[3] - a[1]) - (b[3] - b[1])) < 0.5f) {
+                float d = fabsf(0.5f * (a[0] + a[2] - b[0] - b[2])) + fabsf(0.5f * (a[1] + a[3] - b[1] - b[3]));
+                o->travel += d;
+                if (d > 0.05f) o->mtime += u;
+            }
+        }
+        // (moving for longer than a panel sliding in: the party list slides in for 6 frames at 120 fps, a ring drawn
+        // with the HUD follows the targeted enemy for as long as it is shown)
+        if (o->mtime > UI_SCALE_OBJ_MOVING) o->moved = true;
+        if (!o->last_any && !o->decided) o->eligible = ui_scale_band_frac_(o->cur, w, h) >= UI_SCALE_OBJ_BAND;
+        for (int k = 0; k < 4; k++) { o->last[k] = o->cur[k]; o->pfirst[k] = o->first[k]; }
+        o->lasth = o->curh; o->last_any = true;
+        // its edge now: a screen object, still, that started at the edges, whose box is HUD on an edge - not a window,
+        // unless only stacked pieces make it one (the arts palette with a badge's glow over it)
+        int8_t want = 0;
+        float ax = w * 0.5f, ay = h * 0.5f;
+        bool inx, iny;
+        if (o->screen && !o->layer && !o->moved && o->eligible) {
+            ui_scale_hud_anchor(o->last, w, h, &ax, &ay, &inx, &iny);
+            bool window = ui_scale_window_(o->last, w, h) && o->lasth >= h * UI_SCALE_WINDOW_PIECE;
+            if (!window && ui_scale_in_band_(o->last, w, h)) want = ay == 0 ? 2 : ay == h ? 1 : 0;
+        }
+        // (a box that has not changed keeps its edge: a popup across the middle of a side has one corner by its first
+        // piece and the other by all of them - drawn with both in its first frame)
+        bool changed = false;
+        for (int k = 0; k < 4; k++) changed |= fabsf(o->last[k] - o->dbox[k]) > h * (8.0f / 720);
+        if (!o->decided) {  // (its first frame: what it was drawn with, unless that was nothing)
+            if (!o->edge) o->edge = want;
+            o->pend = 0; o->decided = true;
+            for (int k = 0; k < 4; k++) o->dbox[k] = o->last[k];
+        } else if (o->moved) { o->edge = 0; o->pend = 0; }
+        else if (!changed) o->pend = 0;
+        else if (want != o->edge) {
+            o->pend += u;
+            if (o->pend >= UI_SCALE_SETTLE) {
+                o->edge = want; o->pend = 0;
+                for (int k = 0; k < 4; k++) o->dbox[k] = o->last[k];
+            }
+        } else {
+            o->pend = 0;
+            for (int k = 0; k < 4; k++) o->dbox[k] = o->last[k];
+        }
+        if (want == o->edge) o->ax = ax;
+        o->top_age = o->edge == 2 && !o->layer ? o->top_age + u : 0;
+        o->cur_any = o->first_any = false;
+        o->curh = 0;
+    }
+}
+
 // a new frame (or target) begins: group the elements of the one before, which was shown for dt_ms
 static inline void ui_scale_frame_begin_dt(UiScaleFrame *f, float w, float h, float dt_ms) {
     // (the frame's length in 30 fps frames: 1 at 30 fps, 0.25 at 120; a hitch counts as at most 4)
     float u = dt_ms > 0 ? fminf(dt_ms / UI_SCALE_FRAME_MS, 4.0f) : 1.0f;
     f->u = u;
+    if (!f->menu) ui_scale_objects_frame_(f, w, h, u);
     static int parent[UI_SCALE_MAX_ITEMS], owner[UI_SCALE_MAX_ITEMS];
     static float gb[UI_SCALE_MAX_ITEMS][4];
     static UiScalePrev next[UI_SCALE_MAX_ITEMS];
@@ -811,6 +941,55 @@ static inline bool ui_scale_frame_anchor(UiScaleFrame *f, const float box[4], fl
         if (res) { f->cur[cur_idx].ax = *ax; f->cur[cur_idx].ay = *ay; }
     }
     return res;
+}
+
+// A HUD draw that belongs to a game UI object (id, screen: cmdbuf.c record_draw): the object's anchor, the same for all
+// its pieces; false: left as drawn (a world object, a moving one, one away from the edges, a full-frame draw).
+static inline bool ui_scale_object_anchor(UiScaleFrame *f, const float box[4], float w, float h, uint64_t id, bool screen,
+                                          float *ax, float *ay) {
+    if (ui_scale_is_full_frame(box, w, h)) return false;
+    int i = 0;
+    while (i < f->nobj && f->obj[i].id != id) i++;
+    if (i == f->nobj) {
+        if (f->nobj == UI_SCALE_OBJECTS) {  // (full: the longest unseen one goes)
+            i = 0;
+            for (int k = 1; k < f->nobj; k++) if (f->obj[k].idle > f->obj[i].idle) i = k;
+        } else f->nobj++;
+        UiScaleObj z = {0};
+        f->obj[i] = z;
+        f->obj[i].id = id;
+    }
+    UiScaleObj *o = &f->obj[i];
+    o->screen = screen;
+    if (f->boundary && id == f->boundary) f->hud_started = true;
+    if (!o->cur_any) {  // (its first draw this frame)
+        for (int k = 0; k < 4; k++) o->cur[k] = box[k];
+        o->cur_any = true;
+        o->seq = f->objseq++;
+        o->layer = f->boundary && !f->hud_started;
+        o->seq_first = !o->decided;
+    }
+    else {
+        o->cur[0] = fminf(o->cur[0], box[0]); o->cur[1] = fminf(o->cur[1], box[1]);
+        o->cur[2] = fmaxf(o->cur[2], box[2]); o->cur[3] = fmaxf(o->cur[3], box[3]);
+    }
+    o->curh = fmaxf(o->curh, box[3] - box[1]);
+    if (!o->first_any) { for (int k = 0; k < 4; k++) o->first[k] = box[k]; o->first_any = true; }
+    if (!o->decided && o->seq_first) {  // (its first frame: by its first piece, for all its pieces in that frame)
+        o->seq_first = false;
+        o->edge = 0;
+        if (screen && !o->layer && ui_scale_band_frac_(o->cur, w, h) >= UI_SCALE_OBJ_BAND &&
+            !(ui_scale_window_(o->cur, w, h) && o->curh >= h * UI_SCALE_WINDOW_PIECE)) {
+            float x, y;
+            bool inx, iny;
+            ui_scale_hud_anchor(o->cur, w, h, &x, &y, &inx, &iny);
+            o->edge = y == 0 ? 2 : y == h ? 1 : 0;
+            o->ax = x;
+        }
+    }
+    if (!o->edge || o->layer || !screen) return false;
+    *ax = o->ax; *ay = o->edge == 2 ? 0 : h;
+    return true;
 }
 
 // Fold "scale by s around (ax, ay) in window pixels" into the draw's guest -> window mapping X = gx * sx + ox.

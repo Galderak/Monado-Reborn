@@ -592,6 +592,17 @@ Review follow-ups on the two commits above (the Windows runtime is still not exe
   at 120 fps: 31-76 such switches a fight -> 2-8. Then (user log, 1920x1200, Gaur Plain): icons in the edge band - high
   on the screen, at the sides, past them - still jumped; the rule now holds there too, and only a wide top piece (the
   minimap) ends the world layer. Field replay: 50-63 switches -> 0-6.
+- 16:10 (2026-11-29, evening): the HUD now moves by the game's own UI objects. Box-guessing kept finding new cases (the
+  user still saw art-icon badges and enemy icons jump, and edges were turned off with `XCDE_UI_EDGES=0`). The game draws
+  its interface as a tree: a root loop (main+0x764000) calls each top-level object's draw (main+0x75fc90), and every UI
+  draw now records that object and whether it is a 2D screen layout ("ABCD" at +0x110) or a world object (enemy icons,
+  "!" bubbles, damage numbers, speech bubbles: never moved) - `runtime/nvn/cmdbuf.c` `record_draw`. Each screen object
+  takes one edge for all its pieces (`ui_scale.h` `UiScaleObj`, `ui_scale_object_anchor`); objects drawn before the
+  HUD's first object (the minimap) are the world's (the target reticle is drawn among them); an object that keeps
+  moving (a ring that follows the targeted enemy) or has under 20 % of its box in the edge band never moves; a still
+  object keeps its edge. Traced 120 fps fight and field: every object one state for its whole life, 0 switches;
+  palette, party list, minimap, name bar, hints, popups on their edges; reticle and markers on their enemies. Menus and
+  draws outside the UI tree keep the box rules. `XCDE_UI_OBJECTS=0` turns the object path off.
 - Verified in hidden scripted runs at 1280x800 (and 1280x720 as control): field, battle (reticle on the enemy), main
   menu (unchanged, in the 16:9 box), an area switch (the load screen is black across the whole window). Unit tests:
   `test_ui_scale`, `test_settings_roundtrip`, `test_output_scale`, `tests/unit/test_patches.py`.
