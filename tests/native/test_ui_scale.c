@@ -797,11 +797,11 @@ int main(void) {
             }
         }
         // ...L3 enlarges the minimap in its own object (16:10, the user's report: back at its 16:9 place for good once it
-        // shrank): a tall piece (a panel) for 2 s, then a scrolling first piece (a mover) for 2 s - each time the
-        // small minimap is back on the top edge the frame after it is back in its box (1 s later, the user's report),
-        // and stays there. Case 2, the user's XCDE_UI_EDGE_LOG (1280x800, 120 fps): the object holding the time under
-        // the minimap draws the enlarged map (290,-211-1255,736, 684 px tall), then only the time's strip
-        // (1144,155-1255,211: never its box before) - it sat at its 16:9 place for the 1 s fallback, then jumped
+        // shrank). A tall piece (case 0), and the user's XCDE_UI_EDGE_LOG (case 2, 1280x800, 120 fps: the minimap's
+        // object - frame, icons, the time under it - draws the enlarged map, 290,-211-1255,736, 684 px tall, then only
+        // the time's strip 1144,155-1255,211): it has grown, not become a panel - on the top-right edge every frame,
+        // opening and closing (it dropped 40 px to its 16:9 place as the map opened, the user). A scrolling first piece
+        // (case 1, a mover for 2 s): back on the top edge the frame after it is back in its box, and stays there
         for (int l3_case = 0; l3_case < 3; l3_case++) {
             float l3x, l3y;
             int l3_back = -1;
@@ -825,11 +825,12 @@ int main(void) {
                 bool l3psc = ui_scale_object_anchor(&f, l3party, W, H, O_PARTY, true, &l3px, &l3py);  // HUD stays the HUD)
                 if (k >= 8) assert(l3psc && l3py == 0);
                 assert(l3sc == l3isc);                                     // (as one)
-                if (big && k >= 200) assert(!l3sc);                       // (enlarged: as drawn)
+                if (l3_case != 1) { assert(l3sc && l3y == 0 && l3x == W); continue; }  // (grown: never leaves the edge)
+                if (big && k >= 200) assert(!l3sc);                       // (scrolling: as drawn)
                 if (!big && l3sc && l3y == 0 && l3_back < 0) l3_back = k;
                 if (l3_back >= 0) assert(l3sc && l3y == 0);               // (back on the top edge, and it stays)
             }
-            assert(l3_back >= 240 && l3_back <= 240 + 2);                  // (back in its box: at once, not 1 s later)
+            if (l3_case == 1) assert(l3_back >= 240 && l3_back <= 240 + 2);  // (back in its box: at once, not 1 s later)
         }
         // ...a frame without the minimap (it went away): no world layer, nothing that was on an edge leaves it
         on = 0;

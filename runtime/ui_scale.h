@@ -251,7 +251,8 @@ typedef struct {
     float flat;           // how long it has drawn no piece UI_SCALE_OBJ_PANEL tall (UI_SCALE_OBJ_CALM: panel clears)
     float hbox[4];        // its box when it last sat still (UI_SCALE_OBJ_MOVING) on an edge: back in it, moved / panel end
     bool home_any;
-    bool layer;           // drawn before the HUD's first object this frame: the world's, left as drawn
+    float etime;          // how long it has held its edge (UI_SCALE_OBJ_HELD: it keeps it when it grows)
+    bool layer;          // drawn before the HUD's first object this frame: the world's, left as drawn
     int seq;              // the order of its first draw this frame
     float top_age;        // how long it has been on the top edge (the boundary is the oldest there)
     bool seq_first;       // (its first draw in its first frame: the provisional edge is taken there)
@@ -400,6 +401,15 @@ static inline float ui_scale_band_frac_(const float b[4], float w, float h) {
 // place for that second and jumped (the user's XCDE_UI_EDGE_LOG). The ring that follows the target moves all the time
 // it is shown, a menu's panel draws its tall piece every frame: both keep the flag.
 #define UI_SCALE_OBJ_CALM 30.0f    // (30 fps frames, 1 s)
+// An object that has held its edge UI_SCALE_OBJ_HELD and then draws a tall piece has grown, not become a menu's panel:
+// no panel, no window, no mover while it is so - it keeps its edge and anchor. L3 enlarges the minimap in its own object
+// (the frame, the icons, the time under it: 290,-211-1255,736, 684 px of 720, the user's XCDE_UI_EDGE_LOG at 1280x800):
+// as a panel it dropped 40 px to its 16:9 place as the map opened (16:10, the user). A menu's panel is a new object
+// whose tall piece comes in its first frames (the Area Map's), and stays one.
+#define UI_SCALE_OBJ_HELD 30.0f    // (30 fps frames, 1 s)
+static inline bool ui_scale_obj_grown_(const UiScaleObj *o, float tallest, float h) {
+    return o->decided && o->edge && o->etime >= UI_SCALE_OBJ_HELD && tallest >= h * UI_SCALE_OBJ_PANEL;
+}
 static inline void ui_scale_objects_frame_(UiScaleFrame *f, float w, float h, float u) {
     // the HUD's first object: on the top edge for 2 s or more, wide, drawn this frame - the first so drawn (the
     // minimap; a reticle drawn before it is in the world layer from its first frame, and is never on an edge)
@@ -435,7 +445,8 @@ static inline void ui_scale_objects_frame_(UiScaleFrame *f, float w, float h, fl
         // the first piece: the same size as last frame's and moved -> how far (a panel sliding in moves a little, the
         // reticle over its enemy all the time)
         bool moving = false;
-        if (o->last_any && o->first_any) {
+        bool grown = ui_scale_obj_grown_(o, o->curh, h);
+        if (o->last_any && o->first_any && !grown) {
             const float *a = o->pfirst, *b = o->first;
             if (fabsf((a[2] - a[0]) - (b[2] - b[0])) < 0.5f && fabsf((a[3] - a[1]) - (b[3] - b[1])) < 0.5f) {
                 float d = fabsf(0.5f * (a[0] + a[2] - b[0] - b[2])) + fabsf(0.5f * (a[1] + a[3] - b[1] - b[3]));
@@ -474,7 +485,9 @@ static inline void ui_scale_objects_frame_(UiScaleFrame *f, float w, float h, fl
         int8_t want = 0;
         float ax = w * 0.5f, ay = h * 0.5f;
         bool inx, iny;
-        if (o->screen && !o->layer && !o->moved && !o->panel && o->eligible) {
+        int8_t e0 = o->edge;
+        if (grown) { want = o->edge; ax = o->ax; }  // (grown: as it was)
+        else if (o->screen && !o->layer && !o->moved && !o->panel && o->eligible) {
             ui_scale_hud_anchor(o->last, w, h, &ax, &ay, &inx, &iny);
             bool window = ui_scale_window_(o->last, w, h) && o->lasth >= h * UI_SCALE_WINDOW_PIECE;
             if (!window && ui_scale_in_band_(o->last, w, h)) want = ay == 0 ? 2 : ay == h ? 1 : 0;
@@ -504,7 +517,8 @@ static inline void ui_scale_objects_frame_(UiScaleFrame *f, float w, float h, fl
             for (int k = 0; k < 4; k++) o->dbox[k] = o->last[k];
         }
         if (want == o->edge) o->ax = ax;
-        o->top_age = o->edge == 2 && !o->layer ? o->top_age + u : 0;
+        o->etime = o->edge && o->edge == e0 ? o->etime + u : 0;
+        o->top_age =o->edge == 2 && !o->layer ? o->top_age + u : 0;
         o->cur_any = o->first_any = false;
         o->curh = 0;
     }
@@ -1051,7 +1065,9 @@ static inline bool ui_scale_object_anchor(UiScaleFrame *f, const float box[4], f
     }
     // (a menu's panel: from this piece on, all its pieces as drawn - the ones before it in its first frame, its header
     // bar, were already drawn with the provisional edge)
-    if (screen && box[3] - box[1] >= h * UI_SCALE_OBJ_PANEL) { o->panel = true; o->edge = 0; o->pend = 0; }
+    if (screen && box[3] - box[1] >= h * UI_SCALE_OBJ_PANEL && !ui_scale_obj_grown_(o, box[3] - box[1], h)) {
+        o->panel = true; o->edge = 0; o->pend = 0;
+    }
     if (!o->edge || o->layer || !screen || o->panel) return false;
     *ax = o->ax; *ay = o->edge == 2 ? 0 : h;
     return true;
