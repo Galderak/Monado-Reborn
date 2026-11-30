@@ -8211,9 +8211,10 @@ static bool ui_scale_element(CmdRec *r, bool indexed, int ntex, float *ax, float
             if (!ob->decided || ob->edge == ob->logged) continue;
             static const char *const on[3] = {"none", "bottom", "top"};
             el_lines++;
-            LOG("[ui-edge] f %llu object %llx %s -> %s | box %.0f %.0f %.0f %.0f tallest %.0f screen %d moved %d travel %.1f eligible %d\n",
+            LOG("[ui-edge] f %llu object %llx %s -> %s | box %.0f %.0f %.0f %.0f tallest %.0f screen %d moved %d panel %d travel %.1f eligible %d\n",
                 (unsigned long long)renderer_present_count(), (unsigned long long)ob->id, on[ob->logged], on[ob->edge],
-                ob->last[0], ob->last[1], ob->last[2], ob->last[3], ob->lasth, ob->screen, ob->moved, ob->travel, ob->eligible);
+                ob->last[0], ob->last[1], ob->last[2], ob->last[3], ob->lasth, ob->screen, ob->moved, ob->panel, ob->travel,
+                ob->eligible);
             ob->logged = ob->edge;
         }
     }

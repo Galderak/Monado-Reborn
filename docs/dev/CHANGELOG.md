@@ -665,3 +665,22 @@ Review follow-ups on the two commits above (the Windows runtime is still not exe
   channels (`oHud` is a `vec4`). Linux's NGX path keeps R8 (`dlss_linux.cpp` checks for it). A Streamline message
   repeated every frame is logged three times only (`dlss.cpp` `sl_log`). `XCDE_TMP_NO_REACTIVE=1` still turns the
   mask off. User confirmed in play: console quiet, motion looks fine.
+
+## 2026-11-30 — 16:10: the L3-enlarged minimap keeps its edge (T283 follow-up)
+
+- Bug (user, 1280x800): pressing L3 (keyboard Left Shift) to enlarge the minimap sent the minimap to its 16:9 place
+  (40 px lower) for good; after the first fixes, the minimap and the time under it still dropped as the map opened.
+- Cause, from the user's `XCDE_UI_EDGE_LOG`: the minimap's game object (frame, icons, compass, the time under it)
+  draws the enlarged map itself (290,-211-1255,736 of 1280x720, 684 px tall). A piece that tall made the object a
+  menu panel (`UiScaleObj.panel`, left as drawn). The flags never cleared while the object kept drawing, and with the
+  minimap off the top edge the party list became the HUD's boundary, so the minimap counted as the world layer.
+- Fix (`runtime/ui_scale.h`): an object that has held its edge for 1 s (`UI_SCALE_OBJ_HELD`) and then draws a tall
+  piece has grown (`ui_scale_obj_grown_`): no panel, window or mover rules while so, it keeps its edge and anchor. A
+  menu's panel (the Area Map's) is a new object and stays one. Safety nets kept: `moved` ends after 1 s still,
+  `panel` in the first frame without a tall piece, and an object back in the box it last sat still in on an edge
+  (`hbox`) takes its edge at once; last frame's boundary object stays the boundary while it is drawn.
+  `XCDE_UI_EDGE_LOG` object lines now print `panel`.
+- Unit cases in `test_ui_scale` (a tall piece, the user's logged boxes, a scrolling first piece with the party list
+  drawn after it). User confirmed in play. Runtime only: game library id and shader cache unchanged.
+- Lesson: the first two attempts guessed from the code; the edge log (object ids and boxes) showed which object drew
+  what at once. Get it first for any HUD jump.

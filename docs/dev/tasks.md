@@ -2083,6 +2083,9 @@ Detalle: `docs/PERFORMANCE_UI.md`. Evidencia: `docs/evidence/2026-11-04-performa
   `ui_scale_hud_object_held`). The main menu's dark layer stopped 40 px under the top (pieces spanning the frame's height
   are stretched to the window's: `ui_scale_fills_height`, HUD and menu rules). User confirmed each in play; unit cases
   in `test_ui_scale`. CHANGELOG 2026-11-26 section.
+  **L3 enlarged minimap (2026-11-30, done).** The minimap's object draws the enlarged map itself; it became a panel and
+  dropped to 16:9 for good. Now an object held on its edge 1 s that draws a tall piece has grown and keeps its edge
+  (`ui_scale_obj_grown_`). User confirmed in play. CHANGELOG 2026-11-30 minimap section.
 - [ ] T284 **Enemy draw distance (F1 "Enemy draw distance": Original / High / Ultra).** Enemies pop in at each map's
   `FLD_maplist` `ene_disp_r` (80-120 in field maps, 255 in every Future Connected map). Two enemy managers keep it as
   floats from their map setup; `patches.py` T284 hooks both setups and `runtime/hle/graphics.c` scales the radius

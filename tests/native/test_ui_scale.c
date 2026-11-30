@@ -796,6 +796,42 @@ int main(void) {
                 assert(ppy[1] == first_y);
             }
         }
+        // ...L3 enlarges the minimap in its own object (16:10, the user's report: back at its 16:9 place for good once it
+        // shrank). A tall piece (case 0), and the user's XCDE_UI_EDGE_LOG (case 2, 1280x800, 120 fps: the minimap's
+        // object - frame, icons, the time under it - draws the enlarged map, 290,-211-1255,736, 684 px tall, then only
+        // the time's strip 1144,155-1255,211): it has grown, not become a panel - on the top-right edge every frame,
+        // opening and closing (it dropped 40 px to its 16:9 place as the map opened, the user). A scrolling first piece
+        // (case 1, a mover for 2 s): back on the top edge the frame after it is back in its box, and stays there
+        for (int l3_case = 0; l3_case < 3; l3_case++) {
+            float l3x, l3y;
+            int l3_back = -1;
+            for (int k = 0; k < 600; k++) {
+                bool big = k < 240;
+                float scroll = 0.5f * (float)k;
+                float l3b[4] = {1102, 2, 1278, 178};
+                float l3icon[4] = {1175, 75, 1204, 104};
+                if (big && l3_case == 0) { l3b[0] = 640; l3b[1] = 40; l3b[2] = 1240; l3b[3] = 560; }
+                if (big && l3_case == 1) { l3b[0] = 1102 - scroll; l3b[2] = 1278 - scroll; }
+                if (big && l3_case == 2) { l3b[0] = 290; l3b[1] = -211; l3b[2] = 1255; l3b[3] = 736; }
+                if (!big && l3_case == 2 && k < 420) {
+                    const float strip[4] = {1144, 155, 1255, 211}, txt[4] = {1160, 170, 1240, 200};
+                    memcpy(l3b, strip, sizeof l3b);
+                    memcpy(l3icon, txt, sizeof l3icon);
+                }
+                ui_scale_frame_begin_dt(&f, W, H, dt120);
+                bool l3sc = ui_scale_object_anchor(&f, l3b, W, H, O_MAP, true, &l3x, &l3y);
+                bool l3isc = ui_scale_object_anchor(&f, l3icon, W, H, O_MAP, true, &l3x, &l3y);
+                float l3party[4] = {4, 46, 158, 175}, l3px, l3py;          // (the party list, drawn after it: the
+                bool l3psc = ui_scale_object_anchor(&f, l3party, W, H, O_PARTY, true, &l3px, &l3py);  // HUD stays the HUD)
+                if (k >= 8) assert(l3psc && l3py == 0);
+                assert(l3sc == l3isc);                                     // (as one)
+                if (l3_case != 1) { assert(l3sc && l3y == 0 && l3x == W); continue; }  // (grown: never leaves the edge)
+                if (big && k >= 200) assert(!l3sc);                       // (scrolling: as drawn)
+                if (!big && l3sc && l3y == 0 && l3_back < 0) l3_back = k;
+                if (l3_back >= 0) assert(l3sc && l3y == 0);               // (back on the top edge, and it stays)
+            }
+            if (l3_case == 1) assert(l3_back >= 240 && l3_back <= 240 + 2);  // (back in its box: at once, not 1 s later)
+        }
         // ...a frame without the minimap (it went away): no world layer, nothing that was on an edge leaves it
         on = 0;
         OBJ_PIECE(O_PARTY, true, 4, 46, 158, 175);
