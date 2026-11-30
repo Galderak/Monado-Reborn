@@ -8109,7 +8109,9 @@ static bool ui_draw_quad_box(CmdRec *r, bool indexed, float box[4]) {
 // traced as by XCDE_UI_SCALE_TRACE, with the rules they were drawn by (hud / menu): a menu's first frames drawn by the
 // HUD's rules (before its backdrop) switch no piece in either frame state, so the switch lines cannot show them
 static uint64_t ui_edge_trace_until;
+static bool ui_menu_fill_hit;  // (the last UI draw spans the frame's height: stretched to the window's, ui_scale.h)
 static bool ui_scale_element(CmdRec *r, bool indexed, int ntex, float *ax, float *ay, bool menu) {
+    ui_menu_fill_hit = false;
     if (!st.ubuf[0][0].addr || st.ubuf[0][0].size < 32 || !st.rt.color[0]) return false;
     const float *m = (const float *)(uintptr_t)st.ubuf[0][0].addr;
     float lx0 = 0, ly0 = 0, lx1 = 0, ly1 = 0;
@@ -8186,6 +8188,9 @@ static bool ui_scale_element(CmdRec *r, bool indexed, int ntex, float *ax, float
         if (edge_log) LOG("[ui-edge] log on (fps option %d)\n", xcde_present_fps());
     }
     float fw = (float)st.rt.color[0]->width, fh = (float)st.rt.color[0]->height;
+    // (HUD rules too: a menu's first frames, before its backdrop turns the menu rules on, drew the main menu's layer in
+    // the 16:9 box for ~0.5 s and then stretched it)
+    if (ui_scale_fills_height(box, fh)) ui_menu_fill_hit = true;  // (still noted in the frame state)
     if (uf_frames[menu] != renderer_present_count()) {  // (the holds are times: the frame's length, the FPS option's 60 / 120)
         // (a menu opened again starts clean: its pieces matched the last menu's, closing, and stayed in the box for a
         // frame - the main menu's title bar took the Load screen's from 800 frames before)
@@ -8221,10 +8226,22 @@ static bool ui_scale_element(CmdRec *r, bool indexed, int ntex, float *ax, float
     static UiScaleObjExts obj_ext;
     float oext[4];
     if (any_obj) ui_scale_objext_note(&obj_ext, uo[1], box, renderer_present_count(), oext);
+    // (a menu's draw of a HUD object established on an edge - the minimap fading out as the Area Map opens - keeps the
+    // HUD's edge and stays out of the menu's groups: ui_scale.h ui_scale_hud_object_held)
+    if (menu && any_obj && !ui_menu_fill_hit && ui_scale_hud_object_held(&ufs[0], uo[1], box, fw, fh, ax, ay)) {
+        if (edge_log && renderer_present_count() < ui_edge_trace_until && el_lines < 20000) {
+            el_lines++;
+            LOG("[ui-edge] f %llu menu draw of HUD object %llx held %s | box %.0f %.0f %.0f %.0f\n",
+                (unsigned long long)renderer_present_count(), (unsigned long long)uo[1], *ay <= 0.5f ? "top" : "bottom",
+                box[0], box[1], box[2], box[3]);
+        }
+        return true;
+    }
     int el_n0 = uf->ncur;
     bool ok = has_obj ? ui_scale_object_anchor(uf, box, fw, fh, uo[1], uo[2] != 0, ax, ay)
                       : ui_scale_frame_anchor(uf, box, fw, fh, ax, ay);
-    if (ok && menu && any_obj && ui_scale_menu_object_keeps(oext, fw, fh)) {  // (its object reaches out of the band)
+    // (its object reaches out of the band; a piece spanning the height is stretched instead: draw_ ui_fill_y)
+    if (ok && (ui_menu_fill_hit || (menu && any_obj && ui_scale_menu_object_keeps(oext, fw, fh)))) {
         ok = false;
         if (uf->ncur > el_n0) uf->cur[uf->ncur - 1].scaled = false;
     }
@@ -8788,6 +8805,7 @@ static void draw_(CmdRec *r, bool indexed) {
     VkDescriptorImageInfo fii[64];
     bool ui_box = false;
     float box_u = 1, box_ox = 0, box_oy = 0;
+    bool ui_fill_y = false;  // [XCDE] a UI piece spanning the frame's height: stretched to the window's (ui_scale.h)
     uint8_t wide_ui = 0;
     float ui_s = ui_scale_factor();  // [XCDE] GitHub #121: HUD scale (1 = the game's own size)
     bool ui_s_draw = false;
@@ -9003,10 +9021,14 @@ static void draw_(CmdRec *r, bool indexed) {
             // (ui_scale.h ui_scale_menu_group_: the title bar, the L / R switch, the button bar); never the HUD size or
             // Hide HUD. On 16:9 and wider edge_pad is 0 and menus are drawn as before.
             if (ui_menu) ui_s = 1.0f;
-            if ((ui_s != 1.0f || g_settings.hide_hud || edge_pad > 0) && !ui_menu)
+            if ((ui_s != 1.0f || g_settings.hide_hud || edge_pad > 0) && !ui_menu) {
                 ui_s_draw = ui_scale_element(r, indexed, pr->fi->ntex, &ui_s_ax, &ui_s_ay, false);
-            else if (ui_menu && edge_pad > 0)
+                ui_fill_y = edge_pad > 0 && ui_menu_fill_hit && !ui_s_draw;
+            }
+            else if (ui_menu && edge_pad > 0) {
                 ui_s_draw = ui_scale_element(r, indexed, pr->fi->ntex, &ui_s_ax, &ui_s_ay, true);
+                ui_fill_y = ui_menu_fill_hit && !ui_s_draw;
+            }
             if (g_settings.hide_hud && !ui_menu && ui_s_draw) return;
             else if (ui_s != 1.0f && g_debug_frame && getenv("XCDE_UI_SCALE_LOG"))
                 LOG("[ui-scale] vs %llx: menu open (not scaled)\n", (unsigned long long)st.program->stages[0].code_addr);
@@ -9313,6 +9335,10 @@ static void draw_(CmdRec *r, bool indexed) {
         vp_sx = vp_sy = box_u;
         vp_ox = box_ox; vp_oy = box_oy;
         vp_wide = wide_ui;
+        if (ui_fill_y) {  // (the frame's 0..height onto the window's: the box's bands above and below too)
+            vp_sy = box_u + 2.0f * box_oy / (float)st.rt.color[0]->height;
+            vp_oy = 0;
+        }
     }
     if (ui_s_draw) {  // [XCDE] GitHub #121: the element shrunk around its anchor (window pixels; scissor follows)
         vp_oy += ui_e_dy;  // [XCDE] HUD at the screen edges: moved to the window's top / bottom edge first
