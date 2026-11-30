@@ -8109,7 +8109,7 @@ static bool ui_draw_quad_box(CmdRec *r, bool indexed, float box[4]) {
 // traced as by XCDE_UI_SCALE_TRACE, with the rules they were drawn by (hud / menu): a menu's first frames drawn by the
 // HUD's rules (before its backdrop) switch no piece in either frame state, so the switch lines cannot show them
 static uint64_t ui_edge_trace_until;
-static bool ui_menu_fill_hit;  // (the last menu draw spans the frame's height: stretched to the window's, ui_scale.h)
+static bool ui_menu_fill_hit;  // (the last UI draw spans the frame's height: stretched to the window's, ui_scale.h)
 static bool ui_scale_element(CmdRec *r, bool indexed, int ntex, float *ax, float *ay, bool menu) {
     ui_menu_fill_hit = false;
     if (!st.ubuf[0][0].addr || st.ubuf[0][0].size < 32 || !st.rt.color[0]) return false;
@@ -8188,7 +8188,9 @@ static bool ui_scale_element(CmdRec *r, bool indexed, int ntex, float *ax, float
         if (edge_log) LOG("[ui-edge] log on (fps option %d)\n", xcde_present_fps());
     }
     float fw = (float)st.rt.color[0]->width, fh = (float)st.rt.color[0]->height;
-    if (menu && ui_scale_menu_fills_height(box, fh)) ui_menu_fill_hit = true;  // (still noted in the menu's frame state)
+    // (HUD rules too: a menu's first frames, before its backdrop turns the menu rules on, drew the main menu's layer in
+    // the 16:9 box for ~0.5 s and then stretched it)
+    if (ui_scale_fills_height(box, fh)) ui_menu_fill_hit = true;  // (still noted in the frame state)
     if (uf_frames[menu] != renderer_present_count()) {  // (the holds are times: the frame's length, the FPS option's 60 / 120)
         // (a menu opened again starts clean: its pieces matched the last menu's, closing, and stayed in the box for a
         // frame - the main menu's title bar took the Load screen's from 800 frames before)
@@ -8803,7 +8805,7 @@ static void draw_(CmdRec *r, bool indexed) {
     VkDescriptorImageInfo fii[64];
     bool ui_box = false;
     float box_u = 1, box_ox = 0, box_oy = 0;
-    bool ui_fill_y = false;  // [XCDE] a menu piece spanning the frame's height: stretched to the window's (ui_scale.h)
+    bool ui_fill_y = false;  // [XCDE] a UI piece spanning the frame's height: stretched to the window's (ui_scale.h)
     uint8_t wide_ui = 0;
     float ui_s = ui_scale_factor();  // [XCDE] GitHub #121: HUD scale (1 = the game's own size)
     bool ui_s_draw = false;
@@ -9019,8 +9021,10 @@ static void draw_(CmdRec *r, bool indexed) {
             // (ui_scale.h ui_scale_menu_group_: the title bar, the L / R switch, the button bar); never the HUD size or
             // Hide HUD. On 16:9 and wider edge_pad is 0 and menus are drawn as before.
             if (ui_menu) ui_s = 1.0f;
-            if ((ui_s != 1.0f || g_settings.hide_hud || edge_pad > 0) && !ui_menu)
+            if ((ui_s != 1.0f || g_settings.hide_hud || edge_pad > 0) && !ui_menu) {
                 ui_s_draw = ui_scale_element(r, indexed, pr->fi->ntex, &ui_s_ax, &ui_s_ay, false);
+                ui_fill_y = edge_pad > 0 && ui_menu_fill_hit && !ui_s_draw;
+            }
             else if (ui_menu && edge_pad > 0) {
                 ui_s_draw = ui_scale_element(r, indexed, pr->fi->ntex, &ui_s_ax, &ui_s_ay, true);
                 ui_fill_y = ui_menu_fill_hit && !ui_s_draw;

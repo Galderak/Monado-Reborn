@@ -318,13 +318,14 @@ static inline bool ui_scale_backdrop_(const UiScaleFrame *f, const float b[4], f
     if (b[1] < h * UI_SCALE_EDGE && b[3] > h * (1 - UI_SCALE_EDGE)) return true;
     return b[0] < w * UI_SCALE_EDGE && b[2] > w * (1 - UI_SCALE_EDGE) && !ui_scale_menu_group_(b, w, h);
 }
-// A menu's piece spanning the frame's height edge to edge (the layer behind the main menu, 0..1356 x -15..720, its dark
+// A UI piece (menu or HUD rules) spanning the frame's height edge to edge (the layer behind the main menu, 0..1356 x -15..720, its dark
 // right side; the left half's panel, -68..640 x 0..720; a full-screen tint) is stretched to the window's height on a
 // taller frame (16:10): drawn in the 16:9 box, its shade stopped 40 px short of the window's top (the user's
-// screenshot, 1280x800). Not a piece reaching far past the frame (the Area Map's map, -198..1053): its icons are
+// screenshot, 1280x800); by the HUD's rules too - a menu's first frames, before its backdrop, are drawn by them
+// (the layer jumped ~0.5 s into the main menu). No HUD element spans the height so. Not a piece reaching far past the frame (the Area Map's map, -198..1053): its icons are
 // drawn over it at their 16:9 places.
 #define UI_SCALE_FILL_SLACK 0.05f
-static inline bool ui_scale_menu_fills_height(const float b[4], float h) {
+static inline bool ui_scale_fills_height(const float b[4], float h) {
     return b[1] <= h * 0.01f && b[1] >= -h * UI_SCALE_FILL_SLACK && b[3] >= h * 0.99f && b[3] <= h * (1 + UI_SCALE_FILL_SLACK);
 }
 static inline bool ui_scale_group_ok_(const UiScaleFrame *f, const float b[4], float w, float h) {
