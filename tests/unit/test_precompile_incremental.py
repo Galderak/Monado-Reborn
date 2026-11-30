@@ -411,7 +411,8 @@ class RuntimeContracts(unittest.TestCase):
                      'XCDE_STATIC_STACKS', 'XCDE_RSC_PIXEL', 'XCDE_D16_REF', 'XCDE_SCALED_GATHER',
                      'LARECOMP_NO_DISCARD', 'XCDE_HW_FP16', 'XCDE_EARLY_FS', 'XCDE_STRUCTURED_CFG',
                      'LARECOMP_SAVE_MSL', 'XCDE_BLOOM_PREFILTER', 'XCDE_BLOOM_FILTER', 'XCDE_GTAO',
-                     'XCDE_CHAR_LIGHT', 'XCDE_TMAA_TEXEL', 'XCDE_GLSL_DIR', 'LARECOMP_VK_GPL', 'XCDE_VK_GPL',
+                     'XCDE_CHAR_LIGHT', 'XCDE_TMAA_TEXEL', 'XCDE_ORB_EDGE', 'XCDE_ORB_MASK', 'XCDE_ORB_ALPHA',
+                     'XCDE_ORB_CORE', 'XCDE_GLSL_DIR', 'LARECOMP_VK_GPL', 'XCDE_VK_GPL',
                      'XCDE_PUSH_DESC', 'XCDE_CANON', 'XCDE_GPL_RETAIN', 'LARECOMP_VK_D24', 'XCDE_PRECOMPILE_LIBS',
                      'XCDE_PRECOMPILE_PIPELINES'):
             self.assertIn(f'"{name}"', allowlist)
