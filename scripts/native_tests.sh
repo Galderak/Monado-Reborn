@@ -55,6 +55,8 @@ $Z -std=c11 -O1 -w -Iruntime -o build/test/test_graphics_options.exe tests/nativ
 build/test/test_graphics_options.exe
 $Z -std=c11 -O1 -w -Iruntime -o build/test/test_prop_lod.exe tests/native/test_prop_lod.c runtime/hle/graphics.c
 build/test/test_prop_lod.exe
+$Z -std=c11 -Wall -Wextra -Werror -o build/test/test_enemy_range.exe tests/native/test_enemy_range.c  # [XCDE] T284
+build/test/test_enemy_range.exe
 $Z -std=c11 -Wall -Wextra -Werror -o build/test/test_display_options.exe tests/native/test_display_options.c
 build/test/test_display_options.exe
 

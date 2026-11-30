@@ -367,6 +367,21 @@ def _prop_lod_prepare(gen,addr):
 PATCHES[0x700067b77c]=Patch(0xb9403908,_prop_lod_prepare,'T-PROP-LOD','ldr w8,[x8,#0x38] - guarded prop stream preparation')
 
 
+# T284: enemy draw distance (runtime/enemy_range.h). Two enemy managers read the map's FLD_maplist ene_disp_r /
+# ene_release_r / ene_release_h as bytes in their map setup and keep floats: A (f_7000101be0) at +0xc8/+0xcc/+0xd0,
+# B (f_70001362f0) squared at +0xb8/+0xbc. Both reach their single epilogue (ldr d8,[sp,#0x10]) on every path,
+# including the no-map defaults, with x19 = the manager; xcde_enemy_range_setup scales the radii there.
+def _enemy_range_setup(kind):
+    def emit(gen,addr):
+        ins=gen.lift(addr)
+        if ins.kind!='op':raise ValueError('enemy range hook requires a plain load')
+        return ('{ extern void xcde_enemy_range_setup(uint64_t manager,int kind); '
+                f'xcde_enemy_range_setup(c->x[19],{kind}); }} '+ins.code)
+    return emit
+PATCHES[0x7000101d00]=Patch(0xfd400be8,_enemy_range_setup(0),'T284','ldr d8,[sp,#0x10] - enemy manager A radii stored')
+PATCHES[0x7000136428]=Patch(0xfd400be8,_enemy_range_setup(1),'T284','ldr d8,[sp,#0x10] - enemy manager B radii stored')
+
+
 # Undo the prior frame's overlay even when the working configuration is reused.
 def _graphics_begin(gen, addr):
     ins=gen.lift(addr)

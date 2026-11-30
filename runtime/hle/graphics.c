@@ -4,9 +4,11 @@
 #include <stdatomic.h>
 #include <pthread.h>
 #include "../prop_lod.h"
+#include "../enemy_range.h"
 #include "../settings.h"
 #include "foliage_distance.h"
 static _Atomic uint64_t request;
+static void enemy_range_live(void);  // T284, below
 void xcde_graphics_publish(const GraphicsOptions *o) { atomic_store_explicit(&request,gfx_pack(o),memory_order_release); }
 // Per-view configurations can be reused without another memcpy. Restore only
 // the fields our previous overlay actually changed, before native camera setup.
@@ -63,6 +65,7 @@ void xcde_graphics_begin(uint64_t destination) {
     pthread_mutex_unlock(&view_lock);
 }
 void xcde_graphics_finish(uint64_t destination) {
+    enemy_range_live();  // T284: an F1 change to the enemy draw distance, on the game thread
     if(!valid_view(destination))return;
     uint64_t bits=atomic_load_explicit(&request,memory_order_acquire);
     uint8_t *p=(uint8_t *)(uintptr_t)destination;
@@ -131,8 +134,69 @@ void xcde_prop_lod(uint64_t data,uint32_t size) {
     pthread_mutex_lock(&prop_mutex);prop_lod_locked(data,size);pthread_mutex_unlock(&prop_mutex);
 }
 
+// [XCDE] T284: enemy draw distance (enemy_range.h). The two managers' map setups (patches.py) report here right
+// after storing the map's radii: we keep the game's values and write the chosen tier's. A later F1 change is applied
+// from xcde_graphics_finish (game thread, once per view each frame), only to a manager whose floats still hold what
+// we wrote - a freed or re-set manager is left alone (its next map setup reports again).
+typedef struct { uint64_t addr; int kind, tier; EnemyRangeBase base; float written[2]; } EnemyManager;
+static EnemyManager enemy_managers[8];
+static unsigned enemy_next;
+static _Atomic int enemy_applied=-1;  // tier every recorded manager holds (-1: some still need a rewrite)
+static pthread_mutex_t enemy_mutex=PTHREAD_MUTEX_INITIALIZER;
+RT_ON_RESET(enemy_range_reset) { memset(enemy_managers,0,sizeof enemy_managers); enemy_next=0; atomic_store(&enemy_applied,-1); }
+static float enemy_override(void) {
+    static int read; static float v;
+    if(!read) { read=1; const char *e=getenv("XCDE_ENEMY_RANGE"); v=e ? strtof(e,NULL) : 0; }
+    return v;
+}
+static int enemy_trace(void) { static int t=-1; if(t<0)t=getenv("XCDE_ENEMY_RANGE_TRACE")!=NULL; return t; }
+static int enemy_tier(void) {
+    int v=gfx_value(atomic_load_explicit(&request,memory_order_acquire),GFX_ENEMY_RANGE);
+    return v>=0 && v<ENEMY_RANGE_TIERS ? v : 0;
+}
+static unsigned enemy_field(int kind) { return kind ? 0xb8 : 0xc8; }
+static void enemy_write(EnemyManager *m,int tier,const char *why) {
+    float out[2];
+    if(m->kind)enemy_range_apply_b(m->base,tier,enemy_override(),out);
+    else enemy_range_apply_a(m->base,tier,enemy_override(),out);
+    memcpy((void *)(uintptr_t)(m->addr+enemy_field(m->kind)),out,sizeof out);
+    memcpy(m->written,out,sizeof out);
+    m->tier=tier;
+    if(enemy_trace())
+        rt_logf("[enemy-range] %s manager %c %llx: display %g margin %g -> %g (tier %d, override %g)\n",why,'A'+m->kind,
+                (unsigned long long)m->addr,m->base.display,m->base.margin,
+                m->kind ? sqrtf(out[0])/1.5f : out[0],tier,enemy_override());
+}
+void xcde_enemy_range_setup(uint64_t manager,int kind) {
+    if(manager<0x7000000000ull || manager>0x7320000000ull-0x100 || (manager&3) || (kind!=0 && kind!=1))return;
+    float f[2]; memcpy(f,(void *)(uintptr_t)(manager+enemy_field(kind)),sizeof f);
+    if(!isfinite(f[0]) || !isfinite(f[1]) || f[0]<=0 || f[1]<f[0])return;  // not the layout we know: leave it
+    pthread_mutex_lock(&enemy_mutex);
+    EnemyManager *m=NULL;
+    for(unsigned i=0;i<8;i++)if(enemy_managers[i].addr==manager)m=&enemy_managers[i];
+    if(!m) { m=&enemy_managers[enemy_next++%8]; }
+    m->addr=manager; m->kind=kind;
+    m->base=kind ? enemy_range_base_b(f[0],f[1]) : enemy_range_base_a(f[0],f[1]);
+    enemy_write(m,enemy_tier(),"map setup");
+    pthread_mutex_unlock(&enemy_mutex);
+}
+static void enemy_range_live(void) {
+    int tier=enemy_tier();
+    if(atomic_load_explicit(&enemy_applied,memory_order_acquire)==tier)return;
+    pthread_mutex_lock(&enemy_mutex);
+    for(unsigned i=0;i<8;i++) {
+        EnemyManager *m=&enemy_managers[i];
+        if(!m->addr || m->tier==tier)continue;
+        if(memcmp((void *)(uintptr_t)(m->addr+enemy_field(m->kind)),m->written,sizeof m->written)) { m->addr=0; continue; }
+        enemy_write(m,tier,"live");
+    }
+    atomic_store_explicit(&enemy_applied,tier,memory_order_release);
+    pthread_mutex_unlock(&enemy_mutex);
+}
+
 // [XCDE] Live-toggle test hook: XCDE_GRAPHICS_LIVE="<frame>:<key>=<value>[;<key>=<value>],<frame>:..." publishes graphics
-// choices at those presented frames (keys/values as in xcde.ini, e.g. 2900:bloom=off,3000:bloom=original), the same
+// choices at those route frames (presented frames, counted from the confirmed load under XCDE_BOOT_SAVE: the frames
+// XCDE_SHOTS uses) (keys/values as in xcde.ini, e.g. 2900:bloom=off,3000:bloom=original), the same
 // path the F1 menu takes. With XCDE_DETERMINISTIC + XCDE_SHOTS it checks an option really applies while playing.
 void xcde_graphics_debug_frame(uint64_t frame) {
     static int parsed; static char spec[1024];

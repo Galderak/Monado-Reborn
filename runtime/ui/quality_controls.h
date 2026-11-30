@@ -98,6 +98,10 @@ static inline const char *monado_gfx_tooltip(int i, bool en) {
     case GFX_CLOUD: return en ? "Shadows Off takes priority over this setting." : "Sombras Desactivado tiene prioridad sobre este ajuste.";
     case GFX_PROP_LOD: return en ? "Intermediate mesh-LOD transitions of recognized trees, ivy and rocks only; final distances stay."
                                  : "Solo las transiciones intermedias de LOD de árboles, hiedra y rocas reconocidos; las distancias finales no cambian.";
+    case GFX_ENEMY_RANGE: return en ? "How far away enemies appear in the field. High: 1.6x the map's radius. Ultra: 255 units, the range the\n"
+                                      "game uses in Future Connected. Applies at once; more enemies on screen costs CPU time."
+                                    : "A qué distancia aparecen los enemigos en el campo. Alta: 1,6x el radio del mapa. Ultra: 255 unidades, el\n"
+                                      "alcance que usa el juego en Future Connected. Se aplica al instante; más enemigos cuesta tiempo de CPU.";
     case GFX_AO: return en ? "Original / Off / On: the game's temporal SSAO. Classic: its per-frame SSAO, without the faint trail\n"
                              "behind thin objects (ropes, railings) while the camera moves."
                            : "Original / Desactivado / Activado: el SSAO temporal del juego. Clásica: su SSAO por frame, sin la estela\n"
