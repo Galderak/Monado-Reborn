@@ -1,0 +1,20 @@
+# xcde input v1
+# with DRIVE_SLOT (slot 1 of save/: Gaur Plain, field up ~route frame 2000 at 120) at the FPS option's 120 (frames are
+# presented frames): open the Area Map with Minus and close it with B, four times (16:10 menu edges: the map's left panel)
+1 0 0 0 0 0
+3000 800 0 0 0 0
+3012 0 0 0 0 0
+3500 2 0 0 0 0
+3512 0 0 0 0 0
+4000 800 0 0 0 0
+4012 0 0 0 0 0
+4500 2 0 0 0 0
+4512 0 0 0 0 0
+5000 800 0 0 0 0
+5012 0 0 0 0 0
+5500 2 0 0 0 0
+5512 0 0 0 0 0
+6000 800 0 0 0 0
+6012 0 0 0 0 0
+6500 2 0 0 0 0
+6512 0 0 0 0 0
