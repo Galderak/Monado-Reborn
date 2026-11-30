@@ -30,10 +30,15 @@ static const char *const gfx_labels[GFX_COUNT] = {"Shadows", "Shadow mask (resta
 // Retired effects-resolution Full (2026-11-12): it set TransReduction=off, which the game never shipped. The
 // occlusion boxes then test a full-size depth whose only content is a 640x360 quarter: field objects popped in and
 // out on camera pans (prologue). Only Original remains; the slot stays so indices and live packing are unchanged.
+// [XCDE] T-ORB-EDGE (2026-11-29): the slot now offers High: the game's own half-res effect / post targets (<= 640x360,
+// transparencies included) scaled by up to 2x instead of the 1.25x cap (textures.c subres_scale_cap). At 4K the
+// effects buffer is 1280x720 instead of 800x450: the composite stretches it 3x instead of 4.8x (blocky glow cores).
+// "full" in an old xcde.ini still loads as Original (the retired TransReduction=off, see above).
+enum { GFX_EFFECTS_HIGH = 1 };
 // [XCDE] #125: ambient occlusion has a 4th choice, Classic: the game's per-frame SSAO instead of its temporal one (TSSAO
 // keeps the darkening of thin things - ropes, railings - in its history: a faint second rope trails them while moving).
 enum { GFX_AO_CLASSIC = 3 };
-static inline int gfx_count(int i) { return i==GFX_EFFECTS_RES ? 1 : i==GFX_PROP_LOD || i==GFX_AO ? 4 : i==GFX_FILTERING ? 5 : i==GFX_SHADOWS || i==GFX_SHADOW_MASK || i==GFX_SHADOW_MAPS ? 2 : 3; }
+static inline int gfx_count(int i) { return i==GFX_EFFECTS_RES ? 2 : i==GFX_PROP_LOD || i==GFX_AO ? 4 : i==GFX_FILTERING ? 5 : i==GFX_SHADOWS || i==GFX_SHADOW_MASK || i==GFX_SHADOW_MAPS ? 2 : 3; }
 // Retired 4096 choice (index 2) exceeded the native render-pool layout.
 // Normalize persisted/in-memory legacy choices to the supported 2048 mode.
 static inline int gfx_normalize(int i,int v) {
@@ -46,7 +51,8 @@ static inline const char *gfx_choice(int i,int v) {
     if(i==GFX_SHADOW_MAPS) { static const char *const x[]={"original","2048"};return x[v]; }
     if(i==GFX_PROP_LOD) { static const char *const x[]={"original","low","high","ultra"};return x[v]; }
     if(i==GFX_AO) { static const char *const x[]={"original","off","on","classic"};return x[v]; }
-    return i==GFX_FILTERING ? af[v] : i==GFX_SHADOW_MASK || i==GFX_EFFECTS_RES ? full[v] : tri[v];
+    if(i==GFX_EFFECTS_RES) { static const char *const x[]={"original","high"};return x[v]; }
+    return i==GFX_FILTERING ? af[v] : i==GFX_SHADOW_MASK ? full[v] : tri[v];
 }
 static inline const char *gfx_display(int i,int v) {
     static const char *const tri[]={"Original","Off","On"}, *const full[]={"Original","Full resolution"}, *const af[]={"Original","2x","4x","8x","16x"};
@@ -54,7 +60,8 @@ static inline const char *gfx_display(int i,int v) {
     if(i==GFX_SHADOW_MAPS) { static const char *const x[]={"Original (1024 px)","High (2048 px)"};return x[v]; }
     if(i==GFX_PROP_LOD) { static const char *const x[]={"Original (1x)","Low (0.5x)","High (1.5x)","Ultra (2x)"};return x[v]; }
     if(i==GFX_AO) { static const char *const x[]={"Original","Off","On","Classic, no trails (restart)"};return x[v]; }
-    return i==GFX_FILTERING ? af[v] : i==GFX_SHADOW_MASK || i==GFX_EFFECTS_RES ? full[v] : tri[v];
+    if(i==GFX_EFFECTS_RES) { static const char *const x[]={"Original","High (sharper effects)"};return x[v]; }
+    return i==GFX_FILTERING ? af[v] : i==GFX_SHADOW_MASK ? full[v] : tri[v];
 }
 static inline int gfx_load_key(GraphicsOptions *o,const char *key,const char *value) {
     for(int i=0;i<GFX_COUNT;i++) if(!strcmp(key,gfx_keys[i])) {
@@ -126,7 +133,8 @@ static inline const char *gfx_display_lang(int i, int v, int en) {
     if (i == GFX_PROP_LOD) { static const char *const x[] = {"Original (1x)", "Bajo (0,5x)", "Alto (1,5x)", "Ultra (2x)"}; return x[v]; }
     if (i == GFX_AO) { static const char *const x[] = {"Original", "Desactivado", "Activado", "Clásica, sin estelas (al reiniciar)"}; return x[v]; }
     if (i == GFX_FILTERING) return gfx_display(i, v);
-    return i == GFX_SHADOW_MASK || i == GFX_EFFECTS_RES ? full[v] : tri[v];
+    if (i == GFX_EFFECTS_RES) { static const char *const x[] = {"Original", "Alta (efectos más nítidos)"}; return x[v]; }
+    return i == GFX_SHADOW_MASK ? full[v] : tri[v];
 }
 // [XCDE] The launcher and F1 show every option once, grouped as below (Monado-Reborn's layout). The old
 // "experimental cosmetic reductions" checkboxes (xcde.ini effects_off, a 5-bit mask: TSSAO, SSR, bloom, god rays,
@@ -135,7 +143,8 @@ static inline const char *gfx_display_lang(int i, int v, int en) {
 // in deterministic captures with XCDE_GRAPHICS_LIVE (hle/graphics.c), and Off skips the passes, not just their output.
 static const int gfx_ui_shadows[] = {GFX_SHADOWS, GFX_SHADOW_MAPS, GFX_SHADOW_MASK, GFX_CLOUD};
 static const int gfx_ui_detail[] = {GFX_PROP_LOD, GFX_FILTERING};
-static const int gfx_ui_effects[] = {GFX_AO, GFX_REFLECTIONS, GFX_BLOOM, GFX_GODRAYS, GFX_SHAFTS, GFX_MOTION_BLUR, GFX_FUR_BLUR};
+static const int gfx_ui_effects[] = {GFX_AO, GFX_REFLECTIONS, GFX_BLOOM, GFX_GODRAYS, GFX_SHAFTS, GFX_MOTION_BLUR, GFX_FUR_BLUR,
+                                     GFX_EFFECTS_RES};
 // effects_off bit i -> the option it switched off (quality_policy.h EFFECT_* order).
 static const int gfx_effect_bits[5] = {GFX_AO, GFX_REFLECTIONS, GFX_BLOOM, GFX_GODRAYS, GFX_CLOUD};
 // A legacy bit turns its option Off unless the user already chose something other than Original; the mask is cleared.

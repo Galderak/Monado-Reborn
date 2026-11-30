@@ -307,11 +307,13 @@ static uint8_t tex_scalable(const NvnTexture *t) {
 // At 4K (3x) these low-frequency passes otherwise run at 9x pixel count (~30% of total GPU time on RADV). Default cap
 // 1.25x for half-res (<=640x360) and 1.0x for quarter-res (<=320x180) keeps full-res 1280x720 scene/G-buffer/lighting/UI
 // at native 4K while cutting heavy volumetric/blur fillrate. XCDE_SUBRES_SCALE_CAP=0 / XCDE_QRES_SCALE_CAP=0 restore uncapped.
+// [XCDE] T-ORB-EDGE: the "Effects resolution" option (graphics_options.h) High raises the half-res cap to 2x (read once:
+// the targets are sized at creation, so it applies at the next start); the environment variable still wins.
 static float subres_scale_cap(void) {
     static float cap = -1.0f;
     if (cap < 0.0f) {
         const char *e = getenv("XCDE_SUBRES_SCALE_CAP");
-        cap = e ? strtof(e, NULL) : 1.25f;
+        cap = e ? strtof(e, NULL) : g_settings.graphics.value[GFX_EFFECTS_RES] == GFX_EFFECTS_HIGH ? 2.0f : 1.25f;
         if (cap < 0.0f) cap = 0.0f;
         LOG("[vk] sub-res post-process scale cap: %.2fx%s\n", cap, cap == 0.0f ? " (uncapped)" : "");
     }

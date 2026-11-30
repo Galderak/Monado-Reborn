@@ -2869,6 +2869,89 @@ static const char *tmaa_texel_src(uint64_t code, const char *src, char **out_pat
     return buf;
 }
 
+// [XCDE] T-ORB-EDGE: the field collectibles' glow (the blue pickup orbs) is drawn into the half-resolution effects buffer
+// by guest fragment program f8851c6328f738ac (found with XCDE_HUNT; the other hunt hit, 9dff9c25e62dd6ba, is the
+// buffer's depth-aware composite, shared by every half-resolution effect). Its alpha is sprite alpha x vertex alpha x
+// mask x soft-particle fade, written as c0[3]. The user found the orbs' faint outer part too opaque (night, dark grass),
+// so XCDE_ORB_EDGE=<p> raises the SPRITE texture's alpha (t0.a: the glow's round shape, ~1 in the middle, 0 at the rim)
+// to the power p: p > 1 thins the outer falloff and keeps the middle (p = 2: 0.5 -> 0.25, 0.95 -> 0.90). Not the final
+// alpha: the orbs are mostly low alpha (~0.3) with bright HDR colour, and a power on the product dimmed the whole orb
+// to nearly nothing at p = 2 (user's capture 2026-11-29). Unset or 1: the game's values. The program looks like a
+// general particle material, so other effects drawn with it change too. The patched source has its own SPIR-V cache
+// identity. XCDE_ORB_ALPHA=<k> also multiplies the final alpha (c0[3]: core and halo alike); unset or 1: the game's.
+// XCDE_ORB_MASK=<p>: the same power on the mask texture's alpha (t1.a, second UV set): the sprite power hardly changed
+// the orbs' egg-shaped haze (captures 2026-11-29), whose outline is more likely the mask's.
+// XCDE_ORB_CORE=<L>: the colour (HDR, far above 1 in the white core, mild in the halo) is scaled by 1 / (1 + max / L),
+// a soft knee that dims the core much more than the halo; 0: the game's colour.
+// The defaults are the values the user tuned by eye (see orb_edge_src). To get the game's look back: XCDE_ORB_EDGE=1
+// XCDE_ORB_MASK=1 XCDE_ORB_ALPHA=1 XCDE_ORB_CORE=0. All four are shader-signature inputs (precompile_sig.c).
+// Numbers are written with %.6f, never %.6g: a whole number came out as "2f", which is not a GLSL literal - the
+// program failed to compile and every draw with it was skipped (the orbs vanished).
+static char *orb_replace_once(const char *src, const char *anchor, const char *rep) {
+    const char *at = strstr(src, anchor);
+    if (!at || strstr(at + 1, anchor)) return NULL;
+    size_t head = (size_t)(at - src), n = strlen(src), a = strlen(anchor), k = strlen(rep);
+    char *buf = malloc(n - a + k + 1);
+    if (!buf) return NULL;
+    memcpy(buf, src, head);
+    memcpy(buf + head, rep, k);
+    memcpy(buf + head + k, at + a, n - head - a + 1);
+    return buf;
+}
+static const char *orb_edge_src(uint64_t code, const char *src, char **out_patch) {
+    static _Thread_local int init;
+    // defaults: the user's tuned look (2026-11-29, Gaur Plain at night, 4K): edge 2, alpha 0.9, mask 1.3, core 0.8
+    static _Thread_local float p = 2.0f, ka = 0.9f, pm = 1.3f, lc = 0.8f;
+    *out_patch = NULL;
+    if (!init) {
+        init = 1;
+        const char *e = getenv("XCDE_ORB_EDGE"); if (e) p = (float)atof(e);
+        e = getenv("XCDE_ORB_ALPHA"); if (e) ka = (float)atof(e);
+        e = getenv("XCDE_ORB_MASK"); if (e) pm = (float)atof(e);
+        e = getenv("XCDE_ORB_CORE"); if (e) lc = (float)atof(e);
+    }
+    bool edge = p > 0.0f && p != 1.0f, scale = ka >= 0.0f && ka != 1.0f, mask = pm > 0.0f && pm != 1.0f, core = lc > 0.0f;
+    if (!code || !src || (!edge && !scale && !mask && !core)) return src;
+    if (hmix(1469598103934665603ull, (const void *)(uintptr_t)(code + 0x30), 0x200) != 0xf8851c6328f738acull) return src;
+    char rep[112], *cur = NULL;
+    if (edge) {  // the sprite sample: "{ vec4 t = texture(t0, ...); r0..r3 = t[0..3]; }" - r3 is the sprite's alpha
+        snprintf(rep, sizeof rep, "      r3 = as_u(pow(clamp(t[3], 0.0f, 1.0f), %.6f));\n", (double)p);
+        cur = orb_replace_once(src, "      r3 = as_u(t[3]);\n", rep);
+        if (!cur) { LOG("[orb] sprite alpha not found: left as the game's\n"); return src; }
+    }
+    if (mask) {  // the mask sample: "{ vec4 t = texture(t1, ...); r5 = t[3]; }"
+        snprintf(rep, sizeof rep, "      r5 = as_u(pow(clamp(t[3], 0.0f, 1.0f), %.6f));\n", (double)pm);
+        char *next = orb_replace_once(cur ? cur : src, "      r5 = as_u(t[3]);\n", rep);
+        free(cur);
+        if (!next) { LOG("[orb] mask alpha not found: left as the game's\n"); return src; }
+        cur = next;
+    }
+    if (scale) {  // the output: alpha is written last as c0[3] = r3
+        snprintf(rep, sizeof rep, "  c0[3] = as_f(r3) * %.6f;\n", (double)ka);
+        char *next = orb_replace_once(cur ? cur : src, "  c0[3] = as_f(r3);\n", rep);
+        free(cur);
+        if (!next) { LOG("[orb] alpha output not found: left as the game's\n"); return src; }
+        cur = next;
+    }
+    if (core) {  // the colour is written first as c0[0] = r0; the knee goes in front of it (r0..r2 are final here)
+        char rc[256];
+        snprintf(rc, sizeof rc,
+                 "  { float k = 1.0f / (1.0f + max(max(as_f(r0), as_f(r1)), max(as_f(r2), 0.0f)) / %.6f);\n"
+                 "    r0 = as_u(as_f(r0) * k); r1 = as_u(as_f(r1) * k); r2 = as_u(as_f(r2) * k); }\n"
+                 "  c0[0] = as_f(r0);\n", (double)lc);
+        char *next = orb_replace_once(cur ? cur : src, "  c0[0] = as_f(r0);\n", rc);
+        free(cur);
+        if (!next) { LOG("[orb] colour output not found: left as the game's\n"); return src; }
+        cur = next;
+    }
+    static int reported;
+    if (!__atomic_exchange_n(&reported, 1, __ATOMIC_RELAXED))
+        LOG("[orb] particle sprite alpha power %.6g, mask power %.6g, alpha x %.6g, core knee %.6g\n", (double)(edge ? p : 1.0f),
+            (double)(mask ? pm : 1.0f), (double)(scale ? ka : 1.0f), (double)lc);
+    *out_patch = cur;
+    return cur;
+}
+
 // A debug override is accepted only when it is a regular file and the whole file can be read: fopen() can open a
 // directory on some systems, and a failed seek/tell/short read used to become an empty shader override.
 static char *read_glsl_override(const char *dir, unsigned long long addr, const char *stage, const char *label) {
@@ -2908,6 +2991,8 @@ static void compile_program(void *arg) {
     { const char *b = char_light_src(p->src[1], fs_src, &fs_char); if (b) fs_src = b; }
     char *fs_tmaa = NULL;
     { const char *b = tmaa_texel_src(p->src[1], fs_src, &fs_tmaa); if (b) fs_src = b; }
+    char *fs_orb = NULL;
+    { const char *b = orb_edge_src(p->src[1], fs_src, &fs_orb); if (b) fs_src = b; }
     char *fs_over = NULL;
     char glsl_dir_env[1100];
     const char *glsl_dir = xcde_utf8_getenv("XCDE_GLSL_DIR", glsl_dir_env, sizeof glsl_dir_env) ? glsl_dir_env : NULL;
@@ -2924,7 +3009,7 @@ static void compile_program(void *arg) {
     unsigned miss0 = vk_spirv_tl_misses;
     uint32_t *sv = vk_glsl_to_spirv(vs_src, STAGE_VERTEX, "vs", &nv);
     uint32_t *sf = sv ? vk_glsl_to_spirv(fs_src, STAGE_FRAGMENT, "fs", &nf) : NULL;
-    free(fs_over); free(vs_over); free(fs_char); free(fs_tmaa);
+    free(fs_over); free(vs_over); free(fs_char); free(fs_tmaa); free(fs_orb);
     if (!sv || !sf) { free(sv); free(sf); atomic_store(&p->state, 2); return; }
     p->nbinds = vk_reflect(sv, nv, p->binds, MAX_BIND);
     p->nbinds += vk_reflect(sf, nf, p->binds + p->nbinds, MAX_BIND - p->nbinds);
