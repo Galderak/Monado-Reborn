@@ -805,6 +805,27 @@ int main(void) {
             for (int i = 0; i < on; i++) osc[i] = ui_scale_object_anchor(&f, ob_box[i], W, H, ob_id[i], ob_scr[i], &obx[i], &oby[i]);
             if (k >= 1) assert(osc[0] && oby[0] == 0 && osc[1] && oby[1] == H);
         }
+        // the Area Map opening before its backdrop turns the menu rules on (the user's screenshots, 16:10): its left
+        // panel's object - header bar in the top band first, then the frame, one piece 580 px tall - stays as drawn
+        // (it went to the top corner and dropped 40 px a few frames later); the minimap's object keeps its edge
+        {
+            enum { O_AMAP_PANEL = 40 };
+            int amap_moved = 0;
+            for (int k = 0; k < 60; k++) {
+                on = 0;
+                OBJ_PIECE(O_MAP, true, 1102, 2, 1278, 178);
+                OBJ_PIECE(O_AMAP_PANEL, true, 50, 48, 380, 88);          // header bar
+                OBJ_PIECE(O_AMAP_PANEL, true, 50, 48, 380, 628);         // the panel's frame
+                OBJ_PIECE(O_AMAP_PANEL, true, 150, 58, 280, 80);         // "Colony 9"
+                ui_scale_frame_begin_dt(&f, W, H, dt120);
+                for (int i = 0; i < on; i++) osc[i] = ui_scale_object_anchor(&f, ob_box[i], W, H, ob_id[i], ob_scr[i], &obx[i], &oby[i]);
+                assert(!osc[2]);                                         // (the frame: never)
+                if (k >= 1) assert(!osc[1] && !osc[3]);                  // (its header and title from the next frame on)
+                amap_moved += osc[1] || osc[3];
+                assert(osc[0] && oby[0] == 0);
+            }
+            assert(amap_moved <= 1);
+        }
 #undef OBJ_PIECE
     }
 

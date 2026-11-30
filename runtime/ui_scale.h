@@ -226,6 +226,12 @@ typedef struct { float box[4]; float ax, ay; uint32_t stamp; } UiScaleGhost;
 // has held for UI_SCALE_SETTLE. Never moved: a world object (enemy icons, "!" bubbles, damage numbers), an object drawn
 // before the HUD's first object - the game draws the world's things first, the target reticle among them, then the HUD
 // from the minimap on (UiScaleFrame.boundary) - and one that first appeared away from the edge band.
+// Nor a menu's panel (UiScaleObj.panel): an object with a piece UI_SCALE_OBJ_PANEL of the height or taller. A menu is
+// drawn through these HUD rules until its blurred backdrop turns the menu rules on, a few frames in: the Area Map's left
+// panel (one piece, 580 of 720 px, its header bar in the top band) went to the top corner as a side box for those frames
+// and then dropped 40 px to its 16:9 place (16:10, the user's screenshots). HUD objects stay far smaller: the minimap
+// 226 px, a badge's glow over the arts palette 315.
+#define UI_SCALE_OBJ_PANEL 0.6f
 #define UI_SCALE_OBJECTS 128
 typedef struct {
     uint64_t id;
@@ -240,6 +246,7 @@ typedef struct {
     float travel;         // how far the first piece has moved (same size) since it was seen (diagnostics)
     float mtime;          // how long it has been moving
     bool moved;           // moving longer than a panel sliding in (UI_SCALE_OBJ_MOVING): it follows something
+    bool panel;           // has drawn a piece UI_SCALE_OBJ_PANEL tall: a menu's panel, left as drawn from then on
     bool layer;           // drawn before the HUD's first object this frame: the world's, left as drawn
     int seq;              // the order of its first draw this frame
     float top_age;        // how long it has been on the top edge (the boundary is the oldest there)
@@ -416,7 +423,7 @@ static inline void ui_scale_objects_frame_(UiScaleFrame *f, float w, float h, fl
         int8_t want = 0;
         float ax = w * 0.5f, ay = h * 0.5f;
         bool inx, iny;
-        if (o->screen && !o->layer && !o->moved && o->eligible) {
+        if (o->screen && !o->layer && !o->moved && !o->panel && o->eligible) {
             ui_scale_hud_anchor(o->last, w, h, &ax, &ay, &inx, &iny);
             bool window = ui_scale_window_(o->last, w, h) && o->lasth >= h * UI_SCALE_WINDOW_PIECE;
             if (!window && ui_scale_in_band_(o->last, w, h)) want = ay == 0 ? 2 : ay == h ? 1 : 0;
@@ -429,7 +436,7 @@ static inline void ui_scale_objects_frame_(UiScaleFrame *f, float w, float h, fl
             if (!o->edge) o->edge = want;
             o->pend = 0; o->decided = true;
             for (int k = 0; k < 4; k++) o->dbox[k] = o->last[k];
-        } else if (o->moved) { o->edge = 0; o->pend = 0; }
+        } else if (o->moved || o->panel) { o->edge = 0; o->pend = 0; }
         else if (!changed) o->pend = 0;
         else if (want != o->edge) {
             o->pend += u;
@@ -987,7 +994,10 @@ static inline bool ui_scale_object_anchor(UiScaleFrame *f, const float box[4], f
             o->ax = x;
         }
     }
-    if (!o->edge || o->layer || !screen) return false;
+    // (a menu's panel: from this piece on, all its pieces as drawn - the ones before it in its first frame, its header
+    // bar, were already drawn with the provisional edge)
+    if (screen && box[3] - box[1] >= h * UI_SCALE_OBJ_PANEL) { o->panel = true; o->edge = 0; o->pend = 0; }
+    if (!o->edge || o->layer || !screen || o->panel) return false;
     *ax = o->ax; *ay = o->edge == 2 ? 0 : h;
     return true;
 }
