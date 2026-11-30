@@ -2076,3 +2076,10 @@ Detalle: `docs/PERFORMANCE_UI.md`. Evidencia: `docs/evidence/2026-11-04-performa
   icon within 4 px) missing it. Now no piece of a menu is a marker, and a sizeless draw's point matches within 12 px.
   `quest_field60` close: the row whole at the top edge until it fades; `menu_all` to 8460 pixel-identical.
   Unit test: the row sliding out.
+  **Area Map panel, HUD in menus, full-height backdrops (2026-11-29 late / 2026-11-30, done).** The Area Map's left
+  panel jumped 40 px as it opened (a tall object is a menu panel: `UiScaleObj.panel`; a menu piece whose game object
+  reaches out of the band stays: `ui_scale_menu_object_keeps`). The minimap and hints dropped to 16:9 while fading out
+  under the map's menu rules (a HUD object on an edge for 1 s keeps that edge in menu draws:
+  `ui_scale_hud_object_held`). The main menu's dark layer stopped 40 px under the top (pieces spanning the frame's height
+  are stretched to the window's: `ui_scale_fills_height`, HUD and menu rules). User confirmed each in play; unit cases
+  in `test_ui_scale`. CHANGELOG 2026-11-26 section.

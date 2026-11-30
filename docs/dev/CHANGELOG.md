@@ -603,6 +603,20 @@ Review follow-ups on the two commits above (the Windows runtime is still not exe
   object keeps its edge. Traced 120 fps fight and field: every object one state for its whole life, 0 switches;
   palette, party list, minimap, name bar, hints, popups on their edges; reticle and markers on their enemies. Menus and
   draws outside the UI tree keep the box rules. `XCDE_UI_OBJECTS=0` turns the object path off.
+- 16:10 Area Map / Fast Travel (2026-11-29, late): the map's left panel no longer jumps 40 px as it opens. Its draws go
+  through the HUD rules until the map's blurred backdrop turns the menu rules on; an object that draws a piece 60 % of
+  the height or taller is a menu panel and is left as drawn (`UiScaleObj.panel`). The panel's frame and header bar are
+  also a zero-size draw at its corner, inside the menu's top band: each draw now notes its object's extent
+  (`ui_scale_objext_note`), and a menu piece whose object reaches out of the band stays (`ui_scale_menu_object_keeps`).
+- 16:10 (2026-11-30): the minimap and the button hints on the right keep the top edge while the Area Map opens and
+  closes (also when fast travelling). They fade out while the menu rules are on, and their objects reach out of the
+  band, so they dropped to 16:9 for a moment. A menu draw of a HUD object that has been on an edge for 1 s without a
+  gap now keeps the HUD's edge (`ui_scale_hud_object_held`; the HUD state is not touched while a menu is open).
+- 16:10 (2026-11-30): pieces that span the 16:9 frame's height edge to edge (the main menu's layer with its dark right
+  side, the left panel) are stretched to the window's height instead of stopping 40 px short of the top
+  (`ui_scale_fills_height`, `draw_` `ui_fill_y`: viewport only, the scissor follows). Under the HUD rules too, so the
+  shade is right from the menu's first frame. The Area Map's map image reaches far past the frame and is not stretched.
+  User confirmed all three in play (1280x800, 120 fps).
 - Verified in hidden scripted runs at 1280x800 (and 1280x720 as control): field, battle (reticle on the enemy), main
   menu (unchanged, in the 16:9 box), an area switch (the load screen is black across the whole window). Unit tests:
   `test_ui_scale`, `test_settings_roundtrip`, `test_output_scale`, `tests/unit/test_patches.py`.
@@ -640,3 +654,14 @@ Review follow-ups on the two commits above (the Windows runtime is still not exe
 - The title / System menu row reads "Exit to Desktop" (title case like the other rows).
 - Tests: `test_graphics_options` (High round trip, `full` -> Original, no lib_nx writes), `test_precompile_sig`,
   `tests/unit/test_precompile_incremental.py`.
+
+## 2026-11-30 — Streamline console spam: DLSS reactive mask format (Windows)
+
+- With DLSS on, Streamline logged `isFormatSupported: Cannot have undefined format` several times a frame (about 30,000
+  lines in 35 s, in the console window and `last_game.log`). The DLSS bias-current-colour hint (`temporal.c` `img[5]`,
+  the T260 reactive mask) was `VK_FORMAT_R8_UNORM`, which Streamline cannot map (`getResourceSize ... format 0
+  native 9`), so the hint was most likely dropped. Upstream code (unchanged in `custom` until this fix).
+- On Windows the mask is now `R8G8B8A8_UNORM` (FSR is told the same, `FFX_MASK`); the prep shader writes all four
+  channels (`oHud` is a `vec4`). Linux's NGX path keeps R8 (`dlss_linux.cpp` checks for it). A Streamline message
+  repeated every frame is logged three times only (`dlss.cpp` `sl_log`). `XCDE_TMP_NO_REACTIVE=1` still turns the
+  mask off. User confirmed in play: console quiet, motion looks fine.
