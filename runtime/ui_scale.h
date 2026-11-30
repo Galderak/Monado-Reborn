@@ -249,6 +249,8 @@ typedef struct {
     bool panel;           // has drawn a piece UI_SCALE_OBJ_PANEL tall: a menu's panel, left as drawn from then on
     float still;          // how long its first piece has not moved (UI_SCALE_OBJ_CALM: moved / mtime clear)
     float flat;           // how long it has drawn no piece UI_SCALE_OBJ_PANEL tall (UI_SCALE_OBJ_CALM: panel clears)
+    float hbox[4];        // its box when it last sat still (UI_SCALE_OBJ_MOVING) on an edge: back in it, moved / panel end
+    bool home_any;
     bool layer;           // drawn before the HUD's first object this frame: the world's, left as drawn
     int seq;              // the order of its first draw this frame
     float top_age;        // how long it has been on the top edge (the boundary is the oldest there)
@@ -451,6 +453,17 @@ static inline void ui_scale_objects_frame_(UiScaleFrame *f, float w, float h, fl
         }
         o->flat = o->curh >= h * UI_SCALE_OBJ_PANEL ? 0 : o->flat + u;
         if (o->panel && o->flat >= UI_SCALE_OBJ_CALM) { o->panel = false; recover = !o->moved; }
+        // (back in the box it last sat still in on an edge, not moving, with no tall piece: both flags end now. The
+        // minimap shrinking back after L3 sat at its 16:9 place for UI_SCALE_OBJ_CALM, then jumped: the user)
+        if (o->home_any && (o->moved || o->panel) && !moving && o->curh < h * UI_SCALE_OBJ_PANEL) {
+            bool home = true;
+            for (int k = 0; k < 4; k++) home &= fabsf(o->cur[k] - o->hbox[k]) <= h * (8.0f / 720);
+            if (home) { o->moved = o->panel = false; o->mtime = 0; recover = true; }
+        }
+        if (o->decided && o->edge && !o->moved && !o->panel && o->still >= UI_SCALE_OBJ_MOVING) {
+            for (int k = 0; k < 4; k++) o->hbox[k] = o->cur[k];
+            o->home_any = true;
+        }
         if (!o->last_any && !o->decided) o->eligible = ui_scale_band_frac_(o->cur, w, h) >= UI_SCALE_OBJ_BAND;
         for (int k = 0; k < 4; k++) { o->last[k] = o->cur[k]; o->pfirst[k] = o->first[k]; }
         o->lasth = o->curh; o->last_any = true;

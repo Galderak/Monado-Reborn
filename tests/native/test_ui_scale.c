@@ -798,7 +798,8 @@ int main(void) {
         }
         // ...L3 enlarges the minimap in its own object (16:10, the user's report: back at its 16:9 place for good once it
         // shrank): a tall piece (a panel) for 2 s, then a scrolling first piece (a mover) for 2 s - each time the
-        // small minimap is back on the top edge within UI_SCALE_OBJ_CALM and stays there
+        // small minimap is back on the top edge the frame after it is back in its box (1 s later, the user's report),
+        // and stays there
         for (int l3_case = 0; l3_case < 2; l3_case++) {
             float l3x, l3y;
             int l3_back = -1;
@@ -820,7 +821,7 @@ int main(void) {
                 if (!big && l3sc && l3y == 0 && l3_back < 0) l3_back = k;
                 if (l3_back >= 0) assert(l3sc && l3y == 0);               // (back on the top edge, and it stays)
             }
-            assert(l3_back >= 240 && l3_back <= 240 + 150);                // (within ~1.25 s at 120 fps)
+            assert(l3_back >= 240 && l3_back <= 240 + 2);                  // (back in its box: at once, not 1 s later)
         }
         // ...a frame without the minimap (it went away): no world layer, nothing that was on an edge leaves it
         on = 0;
