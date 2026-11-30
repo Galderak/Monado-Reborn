@@ -247,6 +247,8 @@ typedef struct {
     float mtime;          // how long it has been moving
     bool moved;           // moving longer than a panel sliding in (UI_SCALE_OBJ_MOVING): it follows something
     bool panel;           // has drawn a piece UI_SCALE_OBJ_PANEL tall: a menu's panel, left as drawn from then on
+    float still;          // how long its first piece has not moved (UI_SCALE_OBJ_CALM: moved / mtime clear)
+    float flat;           // how long it has drawn no piece UI_SCALE_OBJ_PANEL tall (UI_SCALE_OBJ_CALM: panel clears)
     bool layer;           // drawn before the HUD's first object this frame: the world's, left as drawn
     int seq;              // the order of its first draw this frame
     float top_age;        // how long it has been on the top edge (the boundary is the oldest there)
@@ -389,12 +391,23 @@ static inline float ui_scale_band_frac_(const float b[4], float w, float h) {
 // The objects at a frame's end (u: its length in frames of 30 fps): each one's edge for the next frame.
 #define UI_SCALE_OBJ_MOVING 15.0f  // (30 fps frames, 0.5 s: moving longer, an object follows something)
 #define UI_SCALE_OBJ_IDLE 900.0f   // (30 fps frames, 30 s: an object not drawn that long is forgotten)
+// moved / panel end once the object has been still / drawn no tall piece for UI_SCALE_OBJ_CALM, and its edge is then
+// decided again at once. Pressing L3 enlarges the minimap in its own object (a tall, scrolling map): it became a panel /
+// a mover and stayed at its 16:9 place for good after shrinking back (16:10, the user's report). The ring that follows
+// the target moves all the time it is shown, a menu's panel draws its tall piece every frame: both keep the flag.
+#define UI_SCALE_OBJ_CALM 30.0f    // (30 fps frames, 1 s)
 static inline void ui_scale_objects_frame_(UiScaleFrame *f, float w, float h, float u) {
     // the HUD's first object: on the top edge for 2 s or more, wide, drawn this frame - the first so drawn (the
     // minimap; a reticle drawn before it is in the world layer from its first frame, and is never on an edge)
     uint64_t bound = 0;
     int bseq = 1 << 30;
-    for (int i = 0; i < f->nobj; i++) {
+    // (last frame's, drawn again: stays - the minimap enlarged by L3 left the top edge for a while, the party list
+    // drawn after it took over, and the minimap, now before the boundary, was the world's for good)
+    for (int i = 0; f->boundary && i < f->nobj; i++) {
+        const UiScaleObj *o = &f->obj[i];
+        if (o->id == f->boundary && o->cur_any && o->screen && !o->layer) { bound = o->id; bseq = -1; }
+    }
+    for (int i = 0; bseq >= 0 && i < f->nobj; i++) {
         const UiScaleObj *o = &f->obj[i];
         if (o->cur_any && o->screen && !o->layer && o->decided && o->edge == 2 && o->cur[1] < h * UI_SCALE_EDGE &&
             o->cur[2] - o->cur[0] >= w * 0.1f && o->top_age >= UI_SCALE_EDGE_HOLD * 4.0f / 3.0f && o->seq < bseq) {
@@ -417,17 +430,27 @@ static inline void ui_scale_objects_frame_(UiScaleFrame *f, float w, float h, fl
         o->age += u;
         // the first piece: the same size as last frame's and moved -> how far (a panel sliding in moves a little, the
         // reticle over its enemy all the time)
+        bool moving = false;
         if (o->last_any && o->first_any) {
             const float *a = o->pfirst, *b = o->first;
             if (fabsf((a[2] - a[0]) - (b[2] - b[0])) < 0.5f && fabsf((a[3] - a[1]) - (b[3] - b[1])) < 0.5f) {
                 float d = fabsf(0.5f * (a[0] + a[2] - b[0] - b[2])) + fabsf(0.5f * (a[1] + a[3] - b[1] - b[3]));
                 o->travel += d;
-                if (d > 0.05f) o->mtime += u;
+                if (d > 0.05f) { o->mtime += u; moving = true; }
             }
         }
         // (moving for longer than a panel sliding in: the party list slides in for 6 frames at 120 fps, a ring drawn
         // with the HUD follows the targeted enemy for as long as it is shown)
         if (o->mtime > UI_SCALE_OBJ_MOVING) o->moved = true;
+        // (still / without a tall piece for UI_SCALE_OBJ_CALM: the flag ends, the edge is decided again below)
+        bool recover = false;
+        o->still = moving ? 0 : o->still + u;
+        if (o->still >= UI_SCALE_OBJ_CALM) {
+            o->mtime = 0;
+            if (o->moved) { o->moved = false; recover = true; }
+        }
+        o->flat = o->curh >= h * UI_SCALE_OBJ_PANEL ? 0 : o->flat + u;
+        if (o->panel && o->flat >= UI_SCALE_OBJ_CALM) { o->panel = false; recover = !o->moved; }
         if (!o->last_any && !o->decided) o->eligible = ui_scale_band_frac_(o->cur, w, h) >= UI_SCALE_OBJ_BAND;
         for (int k = 0; k < 4; k++) { o->last[k] = o->cur[k]; o->pfirst[k] = o->first[k]; }
         o->lasth = o->curh; o->last_any = true;
@@ -450,6 +473,10 @@ static inline void ui_scale_objects_frame_(UiScaleFrame *f, float w, float h, fl
             o->pend = 0; o->decided = true;
             for (int k = 0; k < 4; k++) o->dbox[k] = o->last[k];
         } else if (o->moved || o->panel) { o->edge = 0; o->pend = 0; }
+        else if (recover) {  // (as on its first frame: its box now is the one it keeps)
+            o->edge = want; o->pend = 0;
+            for (int k = 0; k < 4; k++) o->dbox[k] = o->last[k];
+        }
         else if (!changed) o->pend = 0;
         else if (want != o->edge) {
             o->pend += u;

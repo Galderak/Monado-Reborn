@@ -796,6 +796,32 @@ int main(void) {
                 assert(ppy[1] == first_y);
             }
         }
+        // ...L3 enlarges the minimap in its own object (16:10, the user's report: back at its 16:9 place for good once it
+        // shrank): a tall piece (a panel) for 2 s, then a scrolling first piece (a mover) for 2 s - each time the
+        // small minimap is back on the top edge within UI_SCALE_OBJ_CALM and stays there
+        for (int l3_case = 0; l3_case < 2; l3_case++) {
+            float l3x, l3y;
+            int l3_back = -1;
+            for (int k = 0; k < 600; k++) {
+                bool big = k < 240;
+                float scroll = 0.5f * (float)k;
+                float l3b[4] = {1102, 2, 1278, 178};
+                if (big && l3_case == 0) { l3b[0] = 640; l3b[1] = 40; l3b[2] = 1240; l3b[3] = 560; }
+                if (big && l3_case == 1) { l3b[0] = 1102 - scroll; l3b[2] = 1278 - scroll; }
+                ui_scale_frame_begin_dt(&f, W, H, dt120);
+                bool l3sc = ui_scale_object_anchor(&f, l3b, W, H, O_MAP, true, &l3x, &l3y);
+                float l3icon[4] = {1175, 75, 1204, 104};
+                bool l3isc = ui_scale_object_anchor(&f, l3icon, W, H, O_MAP, true, &l3x, &l3y);
+                float l3party[4] = {4, 46, 158, 175}, l3px, l3py;          // (the party list, drawn after it: the
+                bool l3psc = ui_scale_object_anchor(&f, l3party, W, H, O_PARTY, true, &l3px, &l3py);  // HUD stays the HUD)
+                if (k >= 8) assert(l3psc && l3py == 0);
+                assert(l3sc == l3isc);                                     // (as one)
+                if (big && k >= 200) assert(!l3sc);                       // (enlarged: as drawn)
+                if (!big && l3sc && l3y == 0 && l3_back < 0) l3_back = k;
+                if (l3_back >= 0) assert(l3sc && l3y == 0);               // (back on the top edge, and it stays)
+            }
+            assert(l3_back >= 240 && l3_back <= 240 + 150);                // (within ~1.25 s at 120 fps)
+        }
         // ...a frame without the minimap (it went away): no world layer, nothing that was on an edge leaves it
         on = 0;
         OBJ_PIECE(O_PARTY, true, 4, 46, 158, 175);
