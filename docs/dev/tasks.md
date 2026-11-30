@@ -1978,6 +1978,9 @@ Detalle: `docs/PERFORMANCE_UI.md`. Evidencia: `docs/evidence/2026-11-04-performa
   moving marker out of the band takes no bottom-edge anchor from a piece it lies in. Replay: enemy-icon switches 56/19/
   110/33 (old) -> 7/4/37/41; play runs 31-76 -> 2-8, palette still 0. Left: damage numbers can start on the edge for a
   few frames once; the party list's status icons drop with a huge top group (as before). Unit test: the world layer.
+  Follow-up (user's `XCDE_UI_EDGE_LOG` + F12 screenshots, field, 1920x1200): the "!" over an Armu sat 60 px high in one
+  shot - icons in the edge band were exempt. `layer_on` no longer excludes the band; `est` needs a piece >= 10 % of the
+  width (the minimap). Field traces replayed: 50/63 -> 6/0 switches. Unit test: the "!" and a side icon in the band.
   **Menus at the screen edges (2026-11-27)**, per [menu-edges-plan.md](menu-edges-plan.md). On 16:10 a menu's draws
   (while `ui_menu`) go through the grouping too, with their own frame state (`UiScaleFrame.menu`, exec.c
   `ui_scale_element(..., menu)`), at the game's size (no HUD size, no Hide HUD). Menu rules (`ui_scale_menu_group_`):

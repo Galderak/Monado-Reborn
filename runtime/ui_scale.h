@@ -681,13 +681,15 @@ static inline bool ui_scale_frame_anchor(UiScaleFrame *f, const float box[4], fl
         // were taken for HUD, chained to the name bar or the arts palette, and jumped between the edge and 16:9). Only
         // with a layer last frame: without one (the title, a cutscene's end) the HUD establishes itself first.
         bool est = p && p->scaled && !p->world && !p->fx && (p->edge_life || p->edge_t >= UI_SCALE_SETTLE) &&
-                   p->edge_ay == 0 && p->box[1] < h * UI_SCALE_EDGE;  // (the top's: the minimap, drawn first)
+                   p->edge_ay == 0 && p->box[1] < h * UI_SCALE_EDGE && p->box[2] - p->box[0] >= w * 0.1f;
+        // (the top's, and a wide one: the minimap, drawn first - not an enemy's icon high on the screen)
         bool cont_hud = p && !p->layer && !p->world && !p->fx;
         if (!f->menu && !f->hud_seen && (est || (f->hud_seen_prev && cont_hud))) f->hud_seen = true;
         c->layer = !f->menu && !f->hud_seen;
-        // (out of the edge band only: pieces flying into the party list or the minimap are drawn before the markers too,
-        // and go with that HUD)
-        c->layer_on = c->layer && f->hud_seen_prev && !band;
+        // (in the edge band too: enemies' icons high on the screen, at the sides or past them were HUD there and jumped
+        // to the edge and back - in play at 1920x1200. A few pieces flying into the party list, drawn before the
+        // markers, now stay at their place too)
+        c->layer_on = c->layer && f->hud_seen_prev;
         if (c->layer_on) return false;
     }
     if (fx) return false;  // (an effect: as drawn, and kept out of the draw-order chain)

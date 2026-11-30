@@ -717,6 +717,16 @@ int main(void) {
         frame_dt((const float (*)[4])wl, 22, prx, pry, dt120);
         if (k >= 40) assert(!sc[0] && sc[1] && pry[1] == 0 && all_(2, 22, true));
     }
+    // ...in the edge band too: an enemy's "!" high on the screen (the user's XCDE_UI_EDGE_LOG at 1920x1200, Gaur Plain,
+    // 406,58-446,99) and an icon at the left side (by the party list's band), both still, drawn before the minimap -
+    // they went to the top edge and back (60 px at 1920x1200)
+    f = fresh;
+    const float wb[][4] = {{406, 58, 446, 99}, {123, 214, 168, 258}, {1102, 2, 1278, 178}, {16, 127, 146, 155}};
+    float wbx[4], wby[4];
+    for (int k = 0; k < 120; k++) {
+        frame_dt(wb, 4, wbx, wby, dt120);
+        if (k >= 40) assert(!sc[0] && !sc[1] && sc[2] && wby[2] == 0 && sc[3] && wby[3] == 0);
+    }
 
     puts("test_ui_scale: ok");
     return 0;
