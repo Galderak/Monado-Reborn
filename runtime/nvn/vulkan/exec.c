@@ -8214,10 +8214,20 @@ static bool ui_scale_element(CmdRec *r, bool indexed, int ntex, float *ax, float
     }
     // (a draw of one of the game's UI objects, cmdbuf.c record_draw: the object decides, as one piece)
     const uint64_t *uo = (const uint64_t *)r->extra;
-    bool has_obj = !menu && r->size >= sizeof(CmdRec) + 24 && uo[0] == 0x55494f42ull;
+    bool any_obj = r->size >= sizeof(CmdRec) + 24 && uo[0] == 0x55494f42ull;
+    bool has_obj = !menu && any_obj;
+    // (every object's extent, HUD and menu draws alike: a menu's object is known from the frames before its menu rules
+    // start - ui_scale.h ui_scale_menu_object_keeps)
+    static UiScaleObjExts obj_ext;
+    float oext[4];
+    if (any_obj) ui_scale_objext_note(&obj_ext, uo[1], box, renderer_present_count(), oext);
     int el_n0 = uf->ncur;
     bool ok = has_obj ? ui_scale_object_anchor(uf, box, fw, fh, uo[1], uo[2] != 0, ax, ay)
                       : ui_scale_frame_anchor(uf, box, fw, fh, ax, ay);
+    if (ok && menu && any_obj && ui_scale_menu_object_keeps(oext, fw, fh)) {  // (its object reaches out of the band)
+        ok = false;
+        if (uf->ncur > el_n0) uf->cur[uf->ncur - 1].scaled = false;
+    }
     if (edge_log && uf->ncur > el_n0) {
         int ci = uf->ncur - 1;
         int8_t e = !ok ? 0 : *ay >= fh - 0.5f ? 1 : *ay <= 0.5f ? 2 : 0;  // (none, bottom, top)
@@ -8251,7 +8261,7 @@ static bool ui_scale_element(CmdRec *r, bool indexed, int ntex, float *ax, float
             (unsigned long long)now, (unsigned long long)st.program->stages[0].code_addr,
             (unsigned long long)st.program->stages[1].code_hash, inst, count, box[0], box[1], box[2], box[3],
             ok ? "anchor" : "full", ok ? *ax : 0, ok ? *ay : 0, pres, menu ? "menu" : "hud");
-        if (has_obj)
+        if (r->size >= sizeof(CmdRec) + 24 && uo[0] == 0x55494f42ull)  // (menus too: which game object each piece is)
             LOG("[ui-origin] f %llu box %.1f %.1f %.1f %.1f object %llx screen %d\n", (unsigned long long)now, box[0], box[1],
                 box[2], box[3], (unsigned long long)uo[1], (int)uo[2]);
     }
@@ -8898,7 +8908,7 @@ static void draw_(CmdRec *r, bool indexed) {
                     (unsigned long long)renderer_present_count(), ui_menu, menu_open,
                     (unsigned long long)st.program->stages[1].code_hash, composite ? "composite" : "ui");
                 last_ui_menu = ui_menu; last_menu_open = menu_open;
-                ui_edge_trace_until = renderer_present_count() + 4 * menu_win + 120;  // (~4 s at 30 fps, ~2 s at 60)
+                ui_edge_trace_until = renderer_present_count() + 4 * menu_win + 3 * (menu_fps > 30 ? (uint64_t)menu_fps : 30);  // (~3 s)
             }
         }
         {   // [XCDE] #97 diagnostic (XCDE_WIDE_FS_TRACE=1): per frame, the window draws' fragment shaders (C composite,
