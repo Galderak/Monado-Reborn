@@ -1981,6 +1981,20 @@ Detalle: `docs/PERFORMANCE_UI.md`. Evidencia: `docs/evidence/2026-11-04-performa
   Follow-up (user's `XCDE_UI_EDGE_LOG` + F12 screenshots, field, 1920x1200): the "!" over an Armu sat 60 px high in one
   shot - icons in the edge band were exempt. `layer_on` no longer excludes the band; `est` needs a piece >= 10 % of the
   width (the minimap). Field traces replayed: 50/63 -> 6/0 switches. Unit test: the "!" and a side icon in the band.
+  **By the game's UI objects (2026-11-29, evening).** The user still saw jumps (art-icon "!" over the selected art, a
+  "!" bubble, the reticle at targeting); the box heuristics were dropped for the HUD. `XCDE_UI_ORIGIN_TRACE` (cmdbuf.c)
+  found the UI tree: root loop main+0x764000 (`blr` to `vtable+0x20`, return 0x7000764024) over a linked list of
+  top-level objects, drawn by main+0x75fc90 (object in x19, the caller's saved at fp-8; children via `vtable+0x58`).
+  All top-level objects share one class; 2D screen layouts carry "ABCD" at +0x110 and the screen at +0x108, world
+  objects (enemy marker lists, damage numbers, speech bubbles) do not. The draw order is the world's objects (the
+  reticle, a screen object, among them) then the HUD from the minimap on. `record_draw` stores the object for draws
+  called from main+0x750000..0x770000; `ui_scale_object_anchor` / `ui_scale_objects_frame_`: one edge per object from
+  its box (hud_anchor; a window only with a piece half the height tall), first-frame edge from its first piece, kept
+  while its box does not change (8 px), changed after `UI_SCALE_SETTLE`; never moved: world objects, objects before the
+  boundary (the first object on the top edge for 2 s+, wide - the minimap), objects moving over 0.5 s, objects with
+  under 20 % of their box in the band. Traced fight + field at 120 fps: 0 flips, 0 mixed frames; menus and the title
+  unchanged. Unit tests: the object cases (world, reticle, minimap, party list sliding in, palette with a glow, a ring
+  following the target, a popup across the middle, the minimap gone).
   **Menus at the screen edges (2026-11-27)**, per [menu-edges-plan.md](menu-edges-plan.md). On 16:10 a menu's draws
   (while `ui_menu`) go through the grouping too, with their own frame state (`UiScaleFrame.menu`, exec.c
   `ui_scale_element(..., menu)`), at the game's size (no HUD size, no Hide HUD). Menu rules (`ui_scale_menu_group_`):

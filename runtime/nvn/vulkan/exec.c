@@ -8115,9 +8115,24 @@ static bool ui_scale_element(CmdRec *r, bool indexed, int ntex, float *ax, float
             memset(el_cur[menu], -1, sizeof el_cur[menu]);
         }
         ui_scale_frame_begin_dt(uf, fw, fh, dt_ms);
+        // (XCDE_UI_EDGE_LOG: a game UI object that changes edge - ui_scale.h UiScaleObj)
+        for (int i = 0; edge_log && i < uf->nobj && el_lines < 20000; i++) {
+            UiScaleObj *ob = &uf->obj[i];
+            if (!ob->decided || ob->edge == ob->logged) continue;
+            static const char *const on[3] = {"none", "bottom", "top"};
+            el_lines++;
+            LOG("[ui-edge] f %llu object %llx %s -> %s | box %.0f %.0f %.0f %.0f tallest %.0f screen %d moved %d travel %.1f eligible %d\n",
+                (unsigned long long)renderer_present_count(), (unsigned long long)ob->id, on[ob->logged], on[ob->edge],
+                ob->last[0], ob->last[1], ob->last[2], ob->last[3], ob->lasth, ob->screen, ob->moved, ob->travel, ob->eligible);
+            ob->logged = ob->edge;
+        }
     }
+    // (a draw of one of the game's UI objects, cmdbuf.c record_draw: the object decides, as one piece)
+    const uint64_t *uo = (const uint64_t *)r->extra;
+    bool has_obj = !menu && r->size >= sizeof(CmdRec) + 24 && uo[0] == 0x55494f42ull;
     int el_n0 = uf->ncur;
-    bool ok = ui_scale_frame_anchor(uf, box, fw, fh, ax, ay);
+    bool ok = has_obj ? ui_scale_object_anchor(uf, box, fw, fh, uo[1], uo[2] != 0, ax, ay)
+                      : ui_scale_frame_anchor(uf, box, fw, fh, ax, ay);
     if (edge_log && uf->ncur > el_n0) {
         int ci = uf->ncur - 1;
         int8_t e = !ok ? 0 : *ay >= fh - 0.5f ? 1 : *ay <= 0.5f ? 2 : 0;  // (none, bottom, top)
@@ -8151,6 +8166,9 @@ static bool ui_scale_element(CmdRec *r, bool indexed, int ntex, float *ax, float
             (unsigned long long)now, (unsigned long long)st.program->stages[0].code_addr,
             (unsigned long long)st.program->stages[1].code_hash, inst, count, box[0], box[1], box[2], box[3],
             ok ? "anchor" : "full", ok ? *ax : 0, ok ? *ay : 0, pres, menu ? "menu" : "hud");
+        if (has_obj)
+            LOG("[ui-origin] f %llu box %.1f %.1f %.1f %.1f object %llx screen %d\n", (unsigned long long)now, box[0], box[1],
+                box[2], box[3], (unsigned long long)uo[1], (int)uo[2]);
     }
     return ok;
 }
