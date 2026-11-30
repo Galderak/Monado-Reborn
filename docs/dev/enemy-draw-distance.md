@@ -14,7 +14,24 @@ High and Ultra, where Ultra still holds 120 fps in the field. Test save: the use
 | 4. Trace run: radii logged at map setup and on a live change | done |
 | 5. Screenshots Original vs Ultra (same spot) | done: Ultra shows far enemies |
 | 6. Perf: user's view, then Original / High / Ultra, visible fullscreen | done: Ultra holds 120 at save 2 |
-| 7. Deploy to D:, user checks pop-in in play | deployed 2026-11-30 (`1c1a23c`, backup `backup-before-enemy-range\`); waiting on the user's play test |
+| 7. Deploy to D:, user checks pop-in in play | deployed 2026-11-30 (`1c1a23c`, backup `backup-before-enemy-range\`); user tested, merged into `custom` |
+| 8. Claw back the Ultra cost while running around | **next session** (see "User play test" below) |
+
+## User play test (2026-11-30) and the next step
+
+The option works in play. Running around with enemy distance **Ultra** and grass **Ultra**, fps drops from 120 to
+**~90 in some spots** (the bench's standing camera spin at save 2 held 120: it does not cover running, where new
+enemies keep spawning and more are alive at once). Next session: find where those frames go, then cut the cost.
+
+Where to start:
+- Reproduce first: a running route from save 2 (`boot_walk.txt` circles, or a longer straight run across Gaur Plain),
+  visible fullscreen at the user's settings, Original vs Ultra, both with grass Ultra; find the spots under 120.
+- Split game thread vs GPU: `[pace]` busy, the overlay's GPU numbers, the critical-path tools (`XCDE_CRIT`, catalog
+  10.10) from the grass-spin work (`docs/dev/perf-grass-spin-handoff.md`). Spawning (model / animation / AI setup) vs
+  steady cost of more live enemies (skinning palettes: the STG rename / hoist path, draws, shadows).
+- Candidates: per-tier radius tuning (High 1.6x may already be the right default), keeping far enemies' AI / animation
+  cheaper (a lower update rate beyond the original radius), spreading spawns across frames, and the recomp-knowledge
+  catalog (5.3 LOD tuning, frame-ahead / async work) plus xcx-recomp's draw-distance notes.
 
 ## How enemies appear (static analysis, 2026-11-30)
 
