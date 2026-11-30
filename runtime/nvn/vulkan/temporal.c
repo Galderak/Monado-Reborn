@@ -240,7 +240,17 @@ enum { F_COLOR = VK_FORMAT_R16G16B16A16_SFLOAT };
 enum { F_COLOR = VK_FORMAT_R8G8B8A8_UNORM };
 #define FFX_COLOR FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM
 #endif
-enum { F_MV = VK_FORMAT_R16G16_SFLOAT, F_DEPTH = VK_FORMAT_R32_SFLOAT, F_MASK = VK_FORMAT_R8_UNORM };
+enum { F_MV = VK_FORMAT_R16G16_SFLOAT, F_DEPTH = VK_FORMAT_R32_SFLOAT };
+#ifdef _WIN32
+// [XCDE] the reactive mask in RGBA8 on Windows: Streamline (DLSS) has no format for VK_FORMAT_R8_UNORM - it logged
+// "isFormatSupported: Cannot have undefined format" several times a frame (~850 lines/s) and most likely dropped the
+// bias-current-colour hint. Linux's NGX path takes R8 (dlss_linux.cpp checks for it).
+enum { F_MASK = VK_FORMAT_R8G8B8A8_UNORM };
+#define FFX_MASK FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM
+#else
+enum { F_MASK = VK_FORMAT_R8_UNORM };
+#define FFX_MASK FFX_API_SURFACE_FORMAT_R8_UNORM
+#endif
 
 // [XCDE] T213: HUD without ghosting. exec.c calls this when the first pass of the frame that draws into the presented
 // image ends (the scene composite; the HUD passes follow): a copy of the image before the HUD. The inputs pass marks
@@ -822,7 +832,7 @@ VkImageView tmp_upscale(VkCommandBuffer cb, TexBackend *color, VkImageView color
         d.depth = res(&img[2], FFX_API_SURFACE_FORMAT_R32_FLOAT, FFX_API_RESOURCE_USAGE_READ_ONLY);
         d.output = res(&img[3], ffx_cfmt, FFX_API_RESOURCE_USAGE_UAV);
         // [XCDE] T260: the reactive mask (tmp_prep.frag oHud; before T260 it was computed but never handed over)
-        if (!env_int("XCDE_TMP_NO_REACTIVE")) d.reactive = res(&img[5], FFX_API_SURFACE_FORMAT_R8_UNORM, FFX_API_RESOURCE_USAGE_READ_ONLY);
+        if (!env_int("XCDE_TMP_NO_REACTIVE")) d.reactive = res(&img[5], FFX_MASK, FFX_API_RESOURCE_USAGE_READ_ONLY);
 
         d.jitterOffset.x = jit_out[0];
         d.jitterOffset.y = jit_out[1];

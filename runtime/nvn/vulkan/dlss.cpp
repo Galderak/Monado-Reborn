@@ -65,8 +65,20 @@ static PFun_slDLSSSetOptions *p_slDLSSSetOptions;
 static PFN_vkGetDeviceProcAddr p_proxyDeviceProcAddr;
 static sl::FeatureRequirements reqs;
 
+// (a message repeated every frame is logged a few times only: keyed by the text after Streamline's "[...]" prefixes,
+// whose time stamp changes)
 static void sl_log(sl::LogType type, const char *msg) {
-    if (type != sl::LogType::eInfo) DLOG("[dlss] %s", msg);
+    if (type == sl::LogType::eInfo) return;
+    const char *key = strrchr(msg, ']');
+    key = key ? key + 1 : msg;
+    static struct { char text[160]; int n; } seen[64];
+    static int nseen;
+    int i = 0;
+    while (i < nseen && strncmp(seen[i].text, key, sizeof seen[i].text - 1) != 0) i++;
+    if (i == nseen && nseen < 64) { snprintf(seen[i].text, sizeof seen[i].text, "%s", key); nseen++; }
+    int n = i < 64 ? ++seen[i].n : 1;
+    if (n <= 3) DLOG("[dlss] %s", msg);
+    if (n == 3) DLOG("[dlss] (the message above repeats: not logged again)\n");
 }
 
 // Before the Vulkan instance: load Streamline with the DLSS plugin (only when DLSS is the chosen upscaler).

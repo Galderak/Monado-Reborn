@@ -802,7 +802,7 @@ static const char *builtin_src(const char *name, int *stage) {
                "layout(location = 0) out vec4 oColor;\n"
                "layout(location = 1) out vec2 oMv;\n"
                "layout(location = 2) out float oDepth;\n"
-               "layout(location = 3) out float oHud;\n"
+               "layout(location = 3) out vec4 oHud;\n"  // (all four: an RGBA8 mask on Windows, temporal.c F_MASK)
                "void main() {\n"
                "  ivec2 p = ivec2(gl_FragCoord.xy);\n"
                "  ivec2 rsz = ivec2(pc.a.zw);\n"
@@ -815,7 +815,7 @@ static const char *builtin_src(const char *name, int *stage) {
                "  if (pc.c.x > 0.5)\n"
                "    c = mix(pow((max(c, vec3(0.0)) + 0.055) / 1.055, vec3(2.4)), c / 12.92, lessThanEqual(c, vec3(0.04045)));\n"
                "  oColor = vec4(c, 1.0);\n"
-               "  oHud = 0.0;\n"
+               "  oHud = vec4(0.0);\n"
                "  ivec2 dp = dsz == rsz ? p : min(ivec2(normP * vec2(dsz)), dsz - 1);\n"
                "  float d = texelFetch(depthTex, dp, 0).r;\n"
                "  oDepth = pc.c.y > 0.5 ? 1.0 - d : d;\n"  // [XCDE] FSR 4 Lite: reversed depth (temporal.c prep)
@@ -848,7 +848,7 @@ static const char *builtin_src(const char *name, int *stage) {
                "    bool far = any(greaterThan(abs(gv - oMv), vec2(0.1)));\n"
                "    bool dyn = !far && any(greaterThan(abs(gv - oMv), step));\n"
                "    oMv = (pc.b.w > 0.5 || far) && !dyn ? oMv : gv;\n"
-               "    if (dyn) oHud = 0.4;\n"
+               "    if (dyn) oHud = vec4(0.4);\n"
                "  }\n"
                "}\n";
     }
