@@ -12,6 +12,7 @@
 //   LARECOMP_FORCE_STEPS=<n> (test) always n
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -94,7 +95,10 @@ uint64_t g_limiter_slept_ns;  // (stats)
 // Vangarre's; build/snap_*.bin): the cinematic camera's block at 0x7000b70628 holds 10 instead of 60 (with
 // its neighbours: 120 -> 10, floats 20 -> 0.5, 10 -> 5.5), and 0x70012d47b4 is 0 instead of 0x72 - both, only while
 // a cutscene runs. Changes are logged.
-bool xcde_in_cutscene(void) {
+// [XCDE] Replaced as the default by the cutscene engine's own activity (xcde_in_cutscene below): this pattern missed
+// whole scenes (Sharla's "Thank you for helping Juju" scene, Gaur Plain, 2026-12-01) and lags 4 frames.
+// XCDE_CUTSCENE_DETECT=0: this heuristic again.
+static bool cutscene_heuristic(void) {
     // (the camera block alone dropped out for shots with a field-like camera inside a cutscene: 0x70012b9410 - 0x7203 in
     // field / menu / battle, 0x7003 for the whole Dickson scene - and 0x70012d47b4 hold through them)
     uint32_t mode = *(volatile uint32_t *)(uintptr_t)0x70012b9410ull;
@@ -117,6 +121,36 @@ bool xcde_in_cutscene(void) {
     }
     return in;
 }
+// [XCDE] Cutscene = the cutscene engine (rtmevt) evaluated something this frame. Every rtmevt sequence step goes through
+// the T224 / #181 patches (cutscene clock, camera sequence, track time, discrete keys: games/xcde/patches.py), which
+// call xcde_cutscene_unquantize(); that marks the frame. xcde_limiter_done (once a game frame, the game thread) turns the
+// marks into the state: on from the first marked frame, off after 2 frames without one (a frame boundary can fall
+// between the engine's last step and the next frame's first). The game's own data, no lasgame.dll change.
+static _Atomic int g_evt_mark;
+static _Atomic bool g_evt_on;
+static void cutscene_evt_step(void) {
+    int marked = atomic_exchange_explicit(&g_evt_mark, 0, memory_order_relaxed);
+    static int miss;
+    bool on = atomic_load_explicit(&g_evt_on, memory_order_relaxed), was = on;
+    if (marked) { on = true; miss = 0; }
+    else if (on && ++miss >= 2) on = false;
+    if (on != was) {
+        atomic_store_explicit(&g_evt_on, on, memory_order_relaxed);
+        extern uint64_t renderer_present_count(void);
+        LOG("[cutscene] %s (frame %llu, cutscene engine)\n", on ? "start" : "end", (unsigned long long)renderer_present_count());
+    }
+}
+bool xcde_in_cutscene(void) {
+    static int mode = -1;
+    if (mode < 0) { const char *e = ENV("XCDE_CUTSCENE_DETECT"); mode = !e || atoi(e) != 0; }
+    if (!mode) return cutscene_heuristic();
+    return atomic_load_explicit(&g_evt_on, memory_order_relaxed);
+}
+// [XCDE] grass in cutscenes (xcde.ini cutscene_grass = original | same): capped at Original while a cutscene plays.
+// Each camera cut makes the game re-select every grass patch around the new view in one frame on its render thread:
+// ~70 ms at Ultra (3x the radius, ~9x the area), ~8 ms at Original (Sharla's Gaur Plain scene, 2026-12-01).
+// Read by the foliage pass (foliage_distance.c xcde_foliage_begin); the cap starts and ends on the engine's own frames.
+bool xcde_cutscene_grass_cap(void) { return !g_settings.cutscene_grass_same && xcde_in_cutscene(); }
 // The option (launcher "Cutscenes") holds a cutscene at 30 fps: the game's poses there change at 30, and with the
 // camera at 60 over them the motion looks uneven (the user: cutscenes feel like 30, Dickson's ponytail shakes).
 // cutscenes = 30fg (launcher "Frame generation in cutscenes only"): the same, plus frame generation only there -
@@ -127,6 +161,7 @@ bool xcde_cutscene_30(void) { return g_cut30; }
 // above 30 fps (cutscenes = same, fps != 30, or XCDE_FPS_INTERVAL=1). Kept off at 30 fps and in
 // cutscenes = 30 / 30fg so 30 fps output stays bit-identical.
 bool xcde_cutscene_unquantize(void) {
+    atomic_store_explicit(&g_evt_mark, 1, memory_order_relaxed);  // (the cutscene engine is running: xcde_in_cutscene)
     static int ov = -1;
     if (ov < 0) {
         const char *e = ENV("XCDE_CUTSCENE_UNQUANTIZE");
@@ -191,6 +226,13 @@ static void pace_sleep_until(uint64_t wake, uint64_t now, bool bg_cap) {
 // [XCDE] Called from device.c right after vk_submit_extra() and before vkQueuePresentKHR() on the primary present.
 // Absorbs frame-to-frame work-time variance (standing still vs moving) so present-to-present frametimes stay flat
 // without ever adding a queued frame of lag.
+// [XCDE] XCDE_PACE_TRACE=1: one "[pacetr]" line per frame start (S, game thread) and per present (P, render thread)
+// with the pacer's state (times in ms relative to that call) - to see which side pushes a frame a period late.
+static bool pace_trace_on(void) {
+    static int on = -1;
+    if (on < 0) on = ENV("XCDE_PACE_TRACE") != NULL;
+    return on;
+}
 void xcde_present_pace_wait(void) {
     extern bool xcde_window_focused(void);
     bool bg_cap = !diag_deterministic() && g_settings.bg_fps > 0 && !xcde_window_focused();
@@ -198,8 +240,15 @@ void xcde_present_pace_wait(void) {
     int target = xcde_present_fps();
     uint64_t now = plat_now_ns();
     pthread_mutex_lock(&present_pacer_lock);
+    uint64_t next0 = present_pacer.next_present_ns, st0 = present_pacer.inflight_count ? present_pacer.inflight_start[present_pacer.inflight_head] : 0;
+    uint32_t inf0 = present_pacer.inflight_count;
     uint64_t wake = xcde_present_pacer_before_present(&present_pacer, now, target);
+    uint64_t next1 = present_pacer.next_present_ns;
     pthread_mutex_unlock(&present_pacer_lock);
+    if (pace_trace_on())
+        LOG("[pacetr] P now %.3f inflight %u start %+.3f next %+.3f wake %+.3f next' %+.3f\n", (now % 100000000000ull) / 1e6, inf0,
+            st0 ? ((double)st0 - (double)now) / 1e6 : 0.0, ((double)next0 - (double)now) / 1e6, wake ? ((double)wake - (double)now) / 1e6 : 0.0,
+            ((double)next1 - (double)now) / 1e6);
     if (wake) pace_sleep_until(wake, now, false);
 }
 
@@ -218,9 +267,18 @@ static void early_limiter_pace(void) {
     uint64_t now = plat_now_ns();
     if (!bg_cap && present_pace_enabled()) {
         xcde_early_limiter_reset(&early_lim);
+        extern bool vk_frame_lag_on(void);  // (exec.c: frame lag has been switched on - see XcdePresentPacer.start_free)
+        bool lag = vk_frame_lag_on();
         pthread_mutex_lock(&present_pacer_lock);
+        present_pacer.start_free = lag;
+        uint64_t next0 = present_pacer.next_present_ns;
+        uint32_t inf0 = present_pacer.inflight_count;
+        uint64_t lead0 = xcde_present_pacer_lead_ns(&present_pacer, xcde_fps_period_ns(target));
         uint64_t wake = xcde_present_pacer_frame_start(&present_pacer, now, target);
         pthread_mutex_unlock(&present_pacer_lock);
+        if (pace_trace_on())
+            LOG("[pacetr] S now %.3f inflight %u next %+.3f lead %.3f wake %+.3f\n", (now % 100000000000ull) / 1e6, inf0,
+                next0 ? ((double)next0 - (double)now) / 1e6 : 0.0, lead0 / 1e6, wake ? ((double)wake - (double)now) / 1e6 : 0.0);
         if (!wake) return;
         pace_sleep_until(wake, now, false);
         g_limiter_slept_ns += plat_now_ns() - now;
@@ -847,6 +905,7 @@ void xcde_limiter_done(void) {
     memwatch();
     statesnap();
     deltafind();
+    cutscene_evt_step();  // (before fps_interval_force: it reads xcde_in_cutscene for the 30 fps hold)
     fps_interval_force();
     early_limiter_pace();
     menu_clock_update();

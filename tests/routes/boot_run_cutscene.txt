@@ -1,0 +1,6 @@
+# xcde input v1
+# with DRIVE_SLOT / XCDE_BOOT_SAVE=1 (the user's "save 2"; frames count from the confirmed load): hold the left stick
+# forward from 300 to 1500 (the run into the cutscene trigger; input is ignored once the cutscene starts), then nothing
+1 0 0 0 0 0
+300 0 0 32767 0 0
+1500 0 0 0 0 0

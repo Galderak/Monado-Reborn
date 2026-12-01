@@ -159,6 +159,7 @@ void settings_load(void) {
             g_settings.upscale_sharpness = x < 0.0f ? -1.0f : x > 1.0f ? 1.0f : x;
         } else if (!strcmp(k, "frame_gen")) g_settings.frame_gen = atoi(v) != 0;
         else if (!strcmp(k, "cutscenes")) g_settings.cutscene_mode = !strcmp(v, "30") ? 1 : !strcmp(v, "30fg") ? 2 : 0;
+        else if (!strcmp(k, "cutscene_grass")) g_settings.cutscene_grass_same = !strcmp(v, "same");
         else if (!strcmp(k, "gpu_index")) { int n = atoi(v); g_settings.gpu_index = n < -1 ? -1 : n > 255 ? 255 : n; }
         else if (!strcmp(k, "gpu_uuid")) snprintf(g_settings.gpu_uuid, sizeof g_settings.gpu_uuid, "%s", v);
         else if (!strcmp(k, "vulkan_api")) g_settings.vulkan_api = !strcmp(v, "1.2") ? 12 : !strcmp(v, "1.3") ? 13 : !strcmp(v, "1.4") ? 14 : 0;
@@ -270,6 +271,7 @@ void settings_save(void) {
     fprintf(f, "launcher_lang = %s\n", g_settings.ui_lang ? "en" : "es");  // (the launcher's key: kept when the game saves)
     fprintf(f, "skip_launcher = %d\n", g_settings.skip_launcher);
     fprintf(f, "cutscenes = %s\n", g_settings.cutscene_mode == 1 ? "30" : g_settings.cutscene_mode == 2 ? "30fg" : "same");
+    fprintf(f, "cutscene_grass = %s\n", g_settings.cutscene_grass_same ? "same" : "original");
     fprintf(f, "gpu_index = %d\ngpu_profile = %s\ngpu_gpl = %s\nocclusion = %s\namd_fix = %s\nsession_fix = %s\ngpu_memory_budget = %d\n",
             g_settings.gpu_index, g_settings.gpu_profile == GPU_PROFILE_COMPATIBILITY ? "compatibility" : "auto",
             g_settings.gpu_gpl == GPU_GPL_ON ? "on" : g_settings.gpu_gpl == GPU_GPL_OFF ? "off" : "auto",

@@ -38,7 +38,20 @@ void xcde_foliage_configure(int preset) {
 
 void xcde_foliage_begin(void) {
     float next = xcde_foliage_requested_scale();
+    // [XCDE] cutscenes: at most Original (framepace.c xcde_cutscene_grass_cap - a camera cut re-selects every patch in
+    // one frame; ~70 ms at Ultra). The change goes through this same live refresh, once at the start and once at the end.
+    extern bool xcde_cutscene_grass_cap(void);
+    float orig = grass_lod_scale(GRASS_ORIGINAL);
+    bool capped = next > orig && xcde_cutscene_grass_cap();
+    if (capped) next = orig;
     refresh_pass = next != active_scale;
+    static bool was_capped;
+    static int logged;
+    if (refresh_pass && capped != was_capped && logged < 200) {  // (F1 changes stay under XCDE_GRASS_TRACE)
+        logged++;
+        rt_logf("[foliage] cutscene grass cap %s: distance scale %g -> %g\n", capped ? "on" : "off", active_scale, next);
+    }
+    was_capped = capped;
     if (refresh_pass) {
         if (getenv("XCDE_GRASS_TRACE"))
             rt_logf("[foliage-live] %g -> %g; refreshing selection and materials\n", active_scale, next);

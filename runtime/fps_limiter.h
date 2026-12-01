@@ -98,6 +98,11 @@ typedef struct {
     uint32_t work_idx;
     uint32_t work_count;
     int last_fps;
+    // [XCDE] frame lag (XCDE_FRAME_LAG: the GPU a frame behind): the game ends frame N (and starts N+1) before frame N
+    // is presented, so a start pairs with the wrong present and "start -> present" is not the frame's work. The caller
+    // sets this each frame; frame starts are then not paced (the present side alone holds the cadence, and the game
+    // thread keeps all of its slack for spikes - it is already held back by its own wait for the GPU).
+    bool start_free;
 } XcdePresentPacer;
 
 static inline void xcde_present_pacer_reset(XcdePresentPacer *p) {
@@ -148,12 +153,18 @@ static inline uint64_t xcde_present_pacer_frame_start(XcdePresentPacer *p, uint6
         xcde_present_pacer_push_start(p, now_ns);
         return 0;
     }
+    if (p->start_free) {
+        xcde_present_pacer_push_start(p, now_ns);
+        return 0;
+    }
     // [XCDE] Issue #261: with async vk-render, frame N+1 may call frame_start() before frame N calls
     // before_present(). Never reset next_present_ns while an earlier frame is still in flight (doing so
     // would push frame N's present deadline forward by a full period and cause a double-frame stutter).
+    // [XCDE] A late start doesn't move the deadline at all: before_present() re-anchors when the frame is ready.
+    // (It used to set the deadline to now + a full period when nothing looked in flight; with frame lag that
+    // was frame N's own present, so a frame 1 ms late was held ~6 ms more: 17-20 ms frames in cutscenes.)
     uint64_t target_present = p->next_present_ns + (uint64_t)p->inflight_count * period_ns;
     if (now_ns >= target_present) {
-        if (!p->inflight_count) p->next_present_ns = now_ns + period_ns;
         xcde_present_pacer_push_start(p, now_ns);
         return 0;
     }
