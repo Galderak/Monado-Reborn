@@ -1198,6 +1198,14 @@ def _cutscene_curve_lerp_compressed(gen, addr):
             'c->v[0] = b0_; goto L_70005a9b64; } } ' + original)
 
 
+# [XCDE] Talk-scene detection (runtime/hle/framepace.c xcde_in_cutscene): talk / event scenes (cs/*.pcbeb, text boxes:
+# save 3's vs04040010 on Gaur Plain) never run the cutscene engine the T224 hooks below sit in. A per-frame probe of 15
+# talk-only functions (2026-12-01) found this virtual method present on every frame of both of the scene's events
+# (6397 / 6400 frames, the 3 missing = the hand-over between them) and on no field frame; it calls the check
+# f_700051e0c0, then f_70005fc240. (The script interpreter f_70004e84c0 never runs there; the MsgRtmEvt check
+# f_7000483960 fires only in bursts.) The hook only stores a flag.
+PATCHES[0x7000514da0] = Patch(0xf81e0ff3, _hook_then_original('xcde_talk_step'), 'CUTSCENE-DETECT',
+                              'str x19, [sp, #-0x20]! - talk-scene per-frame method: a talk scene is running')
 PATCHES[0x70004e6b9c] = Patch(0x1e2c1800, _cutscene_unquantize, 'T224',
                               'fdiv s0, s0, s12 - skip 30 Hz cutscene clock quantization above 30 fps')
 PATCHES[0x70004f55f8] = Patch(0x540010e0, _cutscene_cam_interp, 'T224',

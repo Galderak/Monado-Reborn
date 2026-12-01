@@ -128,16 +128,42 @@ static bool cutscene_heuristic(void) {
 // between the engine's last step and the next frame's first). The game's own data, no lasgame.dll change.
 static _Atomic int g_evt_mark;
 static _Atomic bool g_evt_on;
+// games/xcde/patches.py CUTSCENE-DETECT: a talk scene's per-frame method ran (f_7000514da0) - talk / event scenes
+// (cs/*.pcbeb, text boxes) never reach the T224 sequence / track hooks
+static _Atomic int g_talk_mark;
+static _Atomic bool g_talk_on;  // a talk scene is running (its mark within the hold below)
+void xcde_talk_step(void) { atomic_store_explicit(&g_talk_mark, 1, memory_order_relaxed); }
+// [XCDE] Talk / event scenes (text boxes, event cameras: save 3's vs04040010 on Gaur Plain) never run rtmevt. The game's
+// event manager (*(*0x7000b90f40)) holds an active event in one of its 4 slots (+0xd8, stride 0x60) while one plays -
+// GitHub #17's detector (party.c cutscene_playing), which also caught FMV-led and talk scenes. Either signal counts.
+static bool event_slot_active(void) {
+    uint64_t root = *(volatile uint64_t *)(uintptr_t)0x7000b90f40ull;
+    if (root < 0x7000000000ull || root > 0x7400000000ull) return false;
+    uint64_t emgr = *(volatile uint64_t *)(uintptr_t)root;
+    if (emgr < 0x7000000000ull || emgr > 0x7400000000ull) return false;
+    for (int k = 0; k < 4; k++)
+        if (*(volatile uint64_t *)(uintptr_t)(emgr + 0xd8 + k * 0x60)) return true;
+    return false;
+}
 static void cutscene_evt_step(void) {
     int marked = atomic_exchange_explicit(&g_evt_mark, 0, memory_order_relaxed);
-    static int miss;
+    if (!marked && event_slot_active()) marked = 2;
+    // a talk scene holds the state 15 game frames past its last mark: consecutive events of one scene hand over with a
+    // few frames between them (3 in save 3's), and each on / off switch of the caps costs a spike
+    static int talk_hold;
+    if (atomic_exchange_explicit(&g_talk_mark, 0, memory_order_relaxed)) talk_hold = 15;
+    else if (talk_hold > 0) talk_hold--;
+    if (!marked && talk_hold > 0) marked = 3;
+    atomic_store_explicit(&g_talk_on, talk_hold > 0, memory_order_relaxed);
+    static int miss, first_by;
     bool on = atomic_load_explicit(&g_evt_on, memory_order_relaxed), was = on;
-    if (marked) { on = true; miss = 0; }
+    if (marked) { if (!on) first_by = marked; on = true; miss = 0; }
     else if (on && ++miss >= 2) on = false;
     if (on != was) {
         atomic_store_explicit(&g_evt_on, on, memory_order_relaxed);
         extern uint64_t renderer_present_count(void);
-        LOG("[cutscene] %s (frame %llu, cutscene engine)\n", on ? "start" : "end", (unsigned long long)renderer_present_count());
+        LOG("[cutscene] %s (frame %llu, %s)\n", on ? "start" : "end", (unsigned long long)renderer_present_count(),
+            !on ? "no scene" : first_by == 1 ? "cutscene engine" : first_by == 3 ? "talk scene" : "event manager");
     }
 }
 bool xcde_in_cutscene(void) {
@@ -151,6 +177,12 @@ bool xcde_in_cutscene(void) {
 // ~70 ms at Ultra (3x the radius, ~9x the area), ~8 ms at Original (Sharla's Gaur Plain scene, 2026-12-01).
 // Read by the foliage pass (foliage_distance.c xcde_foliage_begin); the cap starts and ends on the engine's own frames.
 bool xcde_cutscene_grass_cap(void) { return !g_settings.cutscene_grass_same && xcde_in_cutscene(); }
+// [XCDE] enemy draw distance in talk scenes (xcde.ini cutscene_enemy_range = original | same): Original while one plays
+// (graphics.c enemy_tier, applied through the F1 live path). Talk scenes only: in engine cutscenes (Sharla's, save 2)
+// the cap added two 42-61 ms hitch pairs mid-scene and gained nothing (120 fps either way; A/B 2026-12-01).
+bool xcde_cutscene_enemy_cap(void) {
+    return !g_settings.cutscene_enemy_range_same && atomic_load_explicit(&g_talk_on, memory_order_relaxed);
+}
 // The option (launcher "Cutscenes") holds a cutscene at 30 fps: the game's poses there change at 30, and with the
 // camera at 60 over them the motion looks uneven (the user: cutscenes feel like 30, Dickson's ponytail shakes).
 // cutscenes = 30fg (launcher "Frame generation in cutscenes only"): the same, plus frame generation only there -

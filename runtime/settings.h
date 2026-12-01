@@ -115,6 +115,8 @@ typedef struct {
     int cutscene_mode;   // [XCDE] T224: 0 cutscenes at the FPS setting, 1 at 30, 2 at 30 + FSR 3 frame generation (xcde.ini cutscenes = same|30|30fg)
     bool cutscene_grass_same; // [XCDE] grass distance in cutscenes: false = capped at Original (a camera cut re-selects every grass
                               // patch in one frame: ~70 ms at Ultra), true = the grass_lod setting (xcde.ini cutscene_grass = original|same)
+    bool cutscene_enemy_range_same; // [XCDE] enemy draw distance in cutscenes: false = Original (Ultra's extra enemies cost
+                                    // game-thread CPU), true = the enemy_range setting (xcde.ini cutscene_enemy_range = original|same)
     int gpu_index;       // Vulkan enumerated physical-device index; -1 = automatic (restart required)
     char gpu_uuid[33];   // [XCDE] T248: stable device UUID, empty = automatic/legacy index
     bool gpu_performance; // [XCDE] T251: opt-in lightweight preset
