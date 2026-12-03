@@ -51,6 +51,7 @@ upscaler is just unavailable (`XCDE_NATIVE_FSR=0` skips both).
   Vulkan backend from the official SDK 1.1.4 (fetched at build time, pinned commit; needs `git` and
   `glslangValidator`). `third_party/fsr3_native/compat.h` supplies the float `abs` overloads the SDK expects:
   without them its Lanczos table was half 1.0 and stationary detail blurred (`tests/native/test_fsr3_temporal.cpp`).
+  It is the upscaler only: frame generation (`frame_gen`, `cutscenes = 30fg`) is Windows-only and ignored on Linux.
 - **AMD FSR 4 Lite INT8** (`build/linux/libmonado_fsr4.so`, `scripts/build_fsr4_linux.sh`): a native Vulkan
   implementation of FSR 4.1.2's Lite graph (GPL-2.0-or-later, `third_party/fsr4_native/`, ADR 0012). It needs the
   Lite model assets, prepared once with the preparation tool (`tools/package/fsr4_prepare.py`, packaged by
@@ -85,3 +86,17 @@ keeps being used), which gets a `targets` link to the dump and a
 The dump: the argument, `MONADO_GAME_ROOT`, a `targets/` folder next to the AppImage, the one chosen with the
 launcher's **Select game dump** button (also in a checkout: it links `targets/` there), or the one used last time.
 Needs [appimagetool](https://github.com/AppImage/appimagetool).
+
+### Local game-textured Options and HUD overlays
+
+Monado loads the overlay artwork and font from the game dump’s RomFS at startup.
+If it cannot read those assets, it looks for a local skin pack. To generate one
+from a named XCDE texture export and an extracted RomFS, use Python and Pillow:
+
+```sh
+python3 tools/extract/pack_overlay_skin.py /path/to/xcde-textures /path/to/romfs overlay-skin.bin
+```
+
+Keep `overlay-skin.bin` in the Monado data directory or beside the executable.
+The pack contains extracted game assets and is excluded from version control.
+Monado uses its built-in theme if neither asset source is available.

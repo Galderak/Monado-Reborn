@@ -149,7 +149,7 @@ class LauncherManifest(unittest.TestCase):
 
     def test_manifest_starts_the_windows_exe_or_the_appimage(self):
         start = self.manifest()['start']
-        self.assertEqual(start['program'], ['build/xcde.exe', 'Monado-x86_64.AppImage'])
+        self.assertEqual(start['program'], ['build/xcde.exe', 'Monado-x86_64.AppImage', 'AppRun'])  # (AppRun: the tarball)
         self.assertEqual(start['args'], ['--game', '{input:game}'])
 
     def test_manifest_keeps_the_linux_data_in_the_install_folder(self):
@@ -159,7 +159,7 @@ class LauncherManifest(unittest.TestCase):
 
     def test_manifest_prepares_the_game_code_from_the_players_copy(self):
         prep = self.manifest()['prepare']
-        self.assertEqual(prep['program'], ['build/gamebuild/monado-gamebuild.exe', 'Monado-x86_64.AppImage'])
+        self.assertEqual(prep['program'], ['build/gamebuild/monado-gamebuild.exe', 'Monado-x86_64.AppImage', 'AppRun'])
         self.assertEqual(prep['args'], ['--prepare', '--root', '{input:game}', '--out', '{install}/gamebuild'])
 
     def test_manifest_counts_a_finished_build_on_both_systems(self):
@@ -180,6 +180,22 @@ class LauncherManifest(unittest.TestCase):
         cfg = self.manifest()['config'][0]
         self.assertEqual(cfg['file'][0]['path'], '{install}/xcde.ini')
         self.assertIn('fps', cfg['new'])
+
+
+class LegalFiles(unittest.TestCase):
+    """The project's LICENSE and NOTICE.md go into every package, unchanged (MIT; LASRecomp / Monado II attribution)."""
+
+    def test_license_and_notice_are_copied_unchanged(self):
+        with tempfile.TemporaryDirectory() as out:
+            mp.copy_legal(out)
+            for name in ('LICENSE', 'NOTICE.md'):
+                with open(os.path.join(out, name), 'rb') as f, open(os.path.join(mp.REPO, name), 'rb') as g:
+                    self.assertEqual(f.read(), g.read(), name)
+
+    def test_the_appimage_ships_them_too(self):
+        with open(os.path.join(mp.REPO, 'tools', 'package', 'make_appimage.py'), encoding='utf-8') as f:
+            src = f.read()
+        self.assertIn("for name in ('LICENSE', 'NOTICE.md')", src)
 
 
 if __name__ == '__main__':

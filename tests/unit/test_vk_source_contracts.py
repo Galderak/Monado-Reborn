@@ -7,6 +7,87 @@ DEVICE = (ROOT / "runtime/nvn/vulkan/device.c").read_text(encoding="utf-8")
 
 
 class VulkanSourceContracts(unittest.TestCase):
+    def test_first_compute_dispatch_waits_for_its_pipeline(self):
+        draw = (ROOT / "runtime/nvn/vulkan/exec.c").read_text(encoding="utf-8")
+        dispatch = draw.split("static void dispatch_compute(uint32_t gx", 1)[1]
+        code = dispatch.split("if (!st.program || !gx || !gy || !gz) return;", 1)[1]
+        self.assertIn("wait_ready(&cp->p.state, cp)", code.split("SKIPPED(); return;", 1)[0])
+
+    def test_repeat_draw_cannot_bypass_hud_state_initialization(self):
+        draw = (ROOT / "runtime/nvn/vulkan/exec.c").read_text(encoding="utf-8")
+        code = draw.split("static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {", 1)[1]
+        self.assertIn("bool ui_box = false;", code.split("goto fast_draw_vtx;", 1)[0])
+        self.assertIn("fast_ok = native && !ui_box && !ui_s_draw", code)
+
+    def test_deferred_clear_is_recorded_before_target_restore_and_fence(self):
+        draw = (ROOT / "runtime/nvn/vulkan/exec.c").read_text(encoding="utf-8")
+        clear = draw.split("clear(0, (int)r->x[6], ct->color", 1)[1].split("st.rt = saved;", 1)[0]
+        self.assertRegex(clear, r"flush_pending_clear\(\);\s+vk_end_pass\(\);")
+        fence = draw.split("case CMD_FENCE_SYNC: {", 1)[1].split("case CMD_REPORT_COUNTER:", 1)[0]
+        self.assertRegex(fence, r"flush_pending_clear\(\);\s+if \(fence_flush\)")
+
+    def test_empty_submit_does_not_reclaim_an_unused_slot(self):
+        draw = (ROOT / "runtime/nvn/vulkan/exec.c").read_text(encoding="utf-8")
+        body = draw.split("void vk_submit_extra(VkSemaphore wait", 1)[1].split("VkCommandBufferSubmitInfo cbs", 1)[0]
+        self.assertRegex(body, r"if \(!wait && !signal && .*?\) return;\s+Sub \*s = sub\(\);")
+
+    def test_transfer_clear_rejects_mixed_extents_and_3d_views(self):
+        draw = (ROOT / "runtime/nvn/vulkan/exec.c").read_text(encoding="utf-8")
+        body = draw.split("static bool try_fast_flush_clear(void) {", 1)[1].split("memset(&pending_clear,", 1)[0]
+        self.assertIn("b->base_type == VK_IMAGE_VIEW_TYPE_3D", body)
+        self.assertIn("w != width || h != height", body)
+        self.assertNotIn("vk_tex(", body)
+
+    def test_explicit_texture_clear_does_not_transfer_clear_3d_slices(self):
+        draw = (ROOT / "runtime/nvn/vulkan/exec.c").read_text(encoding="utf-8")
+        path = draw.split("case CMD_CLEAR_TEXTURE: {", 1)[1].split("vkCmdClearColorImage", 1)[0]
+        self.assertIn("b->base_type != VK_IMAGE_VIEW_TYPE_3D", path)
+
+    def test_depth_clear_alias_proof_uses_color_mip_physical_extent(self):
+        draw = (ROOT / "runtime/nvn/vulkan/exec.c").read_text(encoding="utf-8")
+        path = draw.split('case CMD_CLEAR_DEPTH_STENCIL:\n            snap_reason = "clear-depth";', 1)[1].split("alias_before_write(d, full", 1)[0]
+        self.assertIn("st.rt.cview[i].base_level", path)
+        self.assertIn("level_extent(cb->width, lv)", path)
+
+    def test_direct_readbacks_transition_the_source_to_general(self):
+        draw = (ROOT / "runtime/nvn/vulkan/exec.c").read_text(encoding="utf-8")
+        paths = (("static void copy_texture_to_buffer(", "texture -> buffer readback"),
+                 ("static void writeback_texture(NvnTexture *t) {", "thumbnail readback"))
+        for start, end in paths:
+            with self.subTest(path=end):
+                body = draw.split(start, 1)[1].split(end, 1)[0]
+                self.assertIn("vk_tex_transition(cb, b, VK_IMAGE_LAYOUT_GENERAL);",
+                              body.split("VmaAllocation small_mem", 1)[0])
+
+    def test_depth_alias_cannot_swap_incompatible_layouts(self):
+        draw = (ROOT / "runtime/nvn/vulkan/exec.c").read_text(encoding="utf-8")
+        alias = draw.split("static void alias_before_write(NvnTexture *t, VkImageAspectFlags full, const char *why) {", 1)[1]
+        self.assertIn("cur_layout ==", alias.split("VkImage im = s->image;", 1)[0])
+
+    def test_a_corrupt_spirv_pack_record_does_not_block_replacement(self):
+        shaders = (ROOT / "runtime/nvn/vulkan/shaders.c").read_text(encoding="utf-8")
+        put = shaders.split("static bool pack_put(", 1)[1].split("static uint32_t *loose_load", 1)[0]
+        self.assertIn("pack_load_entry(pack_find(h))", put)
+        self.assertIn("pack_payload_crc(spv, bytes)", put)
+        load = shaders.split("static uint32_t *pack_load_entry(", 1)[1].split("static uint32_t *pack_get", 1)[0]
+        self.assertIn("pack_payload_crc(d, c.bytes)", load)
+        self.assertIn("pack_legacy_words_valid(d, c.bytes / 4)", load)
+
+    def test_enhanced_bloom_uses_fixed_tuning_and_original_reference_extent(self):
+        # [XCDE] T284
+        vulkan = ROOT / "runtime/nvn/vulkan"
+        shader = (vulkan / "bloom.h").read_text(encoding="utf-8")
+        draw = (vulkan / "exec.c").read_text(encoding="utf-8")
+        for name, value in (
+            ("blur_radius", "3.0f"),
+            ("vertical_spread", "0.5f"),
+            ("horizontal_spread", "0.5f"),
+            ("combine_spread", "2.0f"),
+        ):
+            self.assertIn(f"enhanced_bloom_{name} = {value};", shader)
+            self.assertIn(f"? enhanced_bloom_{name} : 1.0f", draw)
+        self.assertIn("vk_bloom_reference_extent(src, reference)", draw)
+
     def test_validation_fallback_removes_debug_extension_by_name(self):
         self.assertIn("strcmp(ext[i], VK_EXT_DEBUG_UTILS_EXTENSION_NAME) != 0", DEVICE)
         self.assertNotIn("ci.enabledExtensionCount--;", DEVICE)
@@ -68,15 +149,14 @@ class VulkanSourceContracts(unittest.TestCase):
         self.assertIn('"gpu_profile"', settings)
         self.assertIn('"gpu_gpl"', settings)
         self.assertIn('"gpu_memory_budget"', settings)
-        self.assertIn('"amd_fix"', settings)
-        self.assertIn('"session_fix"', settings)
-        self.assertIn("AMD_FIX_AUTO", header)
         self.assertIn("g_settings.gpu_index", DEVICE)
         self.assertIn("GPU_PROFILE_COMPATIBILITY", header)
 
     def test_gpu_menu_exposes_restart_scoped_controls_and_diagnostics(self):
         menu = (ROOT / "runtime/ui/menu_vk.cpp").read_text(encoding="utf-8")
-        self.assertIn('BeginTabItem(T("GPU / Vulkan"))', menu)
+        # The GPU / Vulkan controls live in the Options overlay's Advanced section.
+        self.assertIn('g_settings.ui_lang ? "Advanced" : "Avanzado"', menu)
+        self.assertIn('T("Adaptador Vulkan activo")', menu)
         self.assertIn("g_vk.props.deviceName", menu)
         self.assertIn("g_settings.gpu_memory_budget", menu)
         self.assertIn("g_vk.driver_props.driverName", menu)
@@ -147,20 +227,72 @@ class VulkanSourceContracts(unittest.TestCase):
         self.assertIn("FFX_API_DISPATCH_DESC_TYPE_FGSWAPCHAIN_WAIT_FOR_PRESENTS_VK", temporal)
 
     def test_char_light_patch_survives_structured_cfg(self):
-        """GitHub #58 / #268: try_emit_structured() removes `switch (pc)` / `case 5400u:` labels.
-
-        char_light_src() must anchor on the emitted epilogue instruction (inserting before it) so the
-        local-light scaling applies in structured CFG, switch CFG, and annotated dumps alike.
+        """GitHub #58 / #268: char_light_src() matches the deferred character lighting epilogue
+        structurally via char_light.h so fogged and no-fog (space scene) variants are both scaled
+        in structured CFG, switch CFG, and annotated dumps alike.
         """
         exec_c = (ROOT / "runtime/nvn/vulkan/exec.c").read_text(encoding="utf-8")
+        char_h = (ROOT / "runtime/nvn/vulkan/char_light.h").read_text(encoding="utf-8")
         start = exec_c.index("static const char *char_light_src(")
         end = exec_c.index("static const char *tmaa_texel_src(", start)
         fn = exec_c[start:end]
         code = "\n".join(line.split("//")[0] for line in fn.splitlines())
         self.assertNotIn("case 5400u:", code)
-        self.assertIn('static const char anchor[] = "    r2 = as_u((as_f(r40) * as_f(cb3[13][0])));\\n";', code)
-        self.assertNotIn("at += sizeof anchor - 1;", code)
-        self.assertIn("r41 = as_u(as_f(r41) * %sf);", code)
+        self.assertIn("xcde_char_light_patch(src, scale, regs)", code)
+        self.assertIn("cb3[13][0]", char_h)
+        self.assertIn("cb3[9][2]", char_h)
+        self.assertIn("0x3ea2f983u", char_h)
+
+    def test_character_skinning_and_mirror_coherency_invariants(self):
+        """Character vertex coherency across skinning hoist, snapshots, compute, copies, and mirrors."""
+        exec_c = (ROOT / "runtime/nvn/vulkan/exec.c").read_text(encoding="utf-8")
+
+        # 1. Storage remapping clamps size to the snapshot's available bytes (prevents spilling into next slot).
+        remap = exec_c.split("static uint64_t cw_remap_storage(uint64_t addr, uint64_t *size) {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("uint64_t avail = o->base + o->size - addr;", remap)
+        self.assertIn("if (size && (*size == 0 || *size > avail)) *size = avail;", remap)
+
+        # 2. CW_SLACK respects maxStorageBufferRange and waits on in-flight 3-frame ring slot reuse.
+        new_frame = exec_c.split("static void cw_new_frame(void) {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("g_vk.props.limits.maxStorageBufferRange", new_frame)
+        self.assertIn("cw_third_seq[slot_idx] > vk_completed_seq()", new_frame)
+        self.assertIn("xsh_retire_cpu_written();", new_frame)
+
+        # 3. Linear hoisting rejects partial writes (first != 0), checks cw overrides on inputs,
+        # clamps slot storage size, tracks dedupe seqs, and never hits/poisons drv_c while gw_recording.
+        gw = exec_c.split("static bool gw_draw(", 1)[1].split("static void draw(", 1)[0]
+        self.assertIn("if (!sparse && first != 0)", gw)
+        self.assertIn("gw_range_cw_overridden(u.addr, usz)", gw)
+        self.assertIn("gw_range_cw_overridden(v.addr, v.size)", gw)
+        self.assertIn("vc_mark_gpu(s0.addr - HEAP_BASE, s0.addr - HEAP_BASE + s0.size);", gw)
+        self.assertIn("st.sbuf[0][0] = (Range){slot, need};", gw)
+        self.assertIn("st.sbuf[0][0] = s0;", gw)
+        cbuf = exec_c.split("static VkDescriptorBufferInfo cbuf_info(", 1)[1].split("if (k == 1) {", 1)[0]
+        self.assertEqual(cbuf.count("!cw_novr && !gw_recording && !g_debug_frame"), 2)
+        submit = exec_c.split("void vk_submit_extra(", 1)[1].split("void renderer_submit(", 1)[0]
+        self.assertIn("cw_note_submit(submit_seq);", submit)
+        note_sub = exec_c.split("static void cw_note_submit(uint64_t seq) {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("cw_sub_used", note_sub)
+        gpu_acc = exec_c.split("static void cw_gpu_access(const Prog *pr, bool xfb) {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("si->uses_gmem_store && !(stage == 0 && xfb && si->xfb_only_store)", gpu_acc)
+        self.assertIn("pr->point_writer != WRITER_UNKNOWN", gpu_acc)
+
+        # 4. Compute dispatches and buffer commands invalidate snapshots and track GPU stores.
+        dispatch = exec_c.split("static void dispatch_compute(", 1)[1].split("stat_dispatches++;", 1)[0]
+        self.assertIn("cw_invalidate_gpu_write(", dispatch)
+        self.assertIn("gw_note_gpu_store_stage(5);", dispatch)
+        cmd_exec = exec_c.split("case CMD_BARRIER:", 1)[1]
+        for cmd in ("case CMD_UPDATE_UNIFORM_BUFFER:", "case CMD_COPY_BUFFER_TO_BUFFER:", "case CMD_CLEAR_BUFFER:"):
+            body = cmd_exec.split(cmd, 1)[1].split("break;", 1)[0]
+            self.assertIn("cw_invalidate_gpu_write(", body, f"missing snapshot invalidation in {cmd}")
+
+        # 5. Store/XFB mirrors retire when CPU overwrites their guest pages and invalidate cached bindings on drop.
+        drop = exec_c.split("static void xsh_drop(int k)", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("ss.vb_known = 0;", drop)
+        self.assertIn("ss.known &= ~SS_IB;", drop)
+        reset = exec_c.split("void vk_exec_reset(void) {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("cw_reset();", reset)
+        self.assertIn("gw_reset();", reset)
 
 
 if __name__ == "__main__":

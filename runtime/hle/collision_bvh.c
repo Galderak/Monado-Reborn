@@ -1395,6 +1395,10 @@ void xcde_anim_eval_vec3(Cpu *c) {
 
     uint64_t begin = *(const uint64_t *)(uintptr_t)track;
     uint32_t count = *(const uint32_t *)(uintptr_t)(track + 8u);
+    if (__builtin_expect(!begin || !count, 0)) {
+        out[0] = 0.0f; out[1] = 0.0f; out[2] = 0.0f;
+        return;
+    }
     uint32_t lo = 0, hi = count;
     while (lo < hi) {
         uint32_t mid = lo + ((hi - lo) >> 1);
@@ -1422,6 +1426,10 @@ void xcde_anim_eval_quat(Cpu *c) {
 
     uint64_t begin = *(const uint64_t *)(uintptr_t)track;
     uint32_t count = *(const uint32_t *)(uintptr_t)(track + 8u);
+    if (__builtin_expect(!begin || !count, 0)) {
+        out[0] = 0.0f; out[1] = 0.0f; out[2] = 0.0f; out[3] = 1.0f;
+        return;
+    }
     uint32_t lo = 0, hi = count;
     while (lo < hi) {
         uint32_t mid = lo + ((hi - lo) >> 1);
@@ -1441,7 +1449,7 @@ void xcde_anim_eval_quat(Cpu *c) {
     }
     float len_sq = (q[2] * q[2] + q[0] * q[0]) + (q[3] * q[3] + q[1] * q[1]);
     float eps = **(const float *const *)(uintptr_t)0x7000b80378ull;
-    if (eps > len_sq) {
+    if (!(len_sq >= eps)) {  // catches len_sq < eps and NaN
         out[0] = 0.0f; out[1] = 0.0f; out[2] = 0.0f; out[3] = 0.0f;
     } else {
         float inv_len = rsqrte_s(c, len_sq);
@@ -1992,6 +2000,93 @@ void xcde_str_hash(Cpu *c) {
     c->x[0] = tbl[len] ^ h;
 }
 
+// The layout evaluator runs each game frame but its channel callbacks use
+// integer key indices. Read the next affine sample before composing the node.
+void xcde_speech_interpolate(Cpu *c) {
+    if (c->x[23] != 0) return;
+    extern int xcde_present_fps(void);
+    int fps = xcde_present_fps();
+    if (fps > 0 && fps <= 30) return;
+
+    uint64_t desc = c->x[25], list = c->x[20], node = c->x[22];
+    if (LD16(desc + 6) != 0) return;
+    uint64_t track = LD64(list + 24);
+    if (LD32(track) != 17 || (LD16(track + 0x32) & 3) ||
+        LD16(track + 0x38) != 16 || LD16(track + 0x3a) != 0)
+        return;
+
+    unsigned key = LD16(node + 0x68);
+    if (key >= 16) return;
+    uint64_t mgr = LD64(c->sp + 16), times = LD64(mgr + 0x2e0);
+    uint32_t time_bits = LD32(times + 12 * LD16(desc + 2) + 4);
+    float time;
+    memcpy(&time, &time_bits, sizeof time);
+    uint64_t data = LD64(list + 16), keys = data + LD32(track + 4);
+    unsigned start = LD16(keys + key * 4), end = LD16(keys + (key + 1) * 4);
+    if (!(time > start && time < end) || (LD8(keys + (key + 1) * 4 + 2) & 1))
+        return;
+
+    unsigned count = LD16(track + 0x30);
+    if (count > 4) return;
+    uint64_t selectors = LD64(0x7000b94aa8ull), setters = LD64(0x7000b94ab8ull);
+    float next[6];
+    memcpy(next, (const void *)(uintptr_t)(node + 52), sizeof next);
+    bool opening_curve = false;
+    for (unsigned i = 0; i < count; ++i) {
+        uint64_t selector = LD64(selectors + 8 * LD8(track + 0x2c + i));
+        unsigned index_size;
+        switch (selector) {
+        case 0x7000755130ull: index_size = 1; break;
+        case 0x7000755150ull: index_size = 2; break;
+        case 0x7000755170ull: index_size = 4; break;
+        default: continue;
+        }
+        uint64_t setter = LD64(setters + 8 * LD8(track + 0x28 + i));
+        unsigned offset, fields;
+        switch (setter) {
+        case 0x7000755190ull: offset = 0; fields = 2; break; // translation
+        case 0x70007551b0ull: offset = 2; fields = 2; break; // first basis pair
+        case 0x70007551d0ull: offset = 4; fields = 2; break; // second basis pair
+        case 0x70007551f0ull: offset = 2; fields = 4; break; // both basis pairs
+        default: continue;
+        }
+
+        uint64_t indices = data + LD32(track + 0x18 + i * 4);
+        uint64_t samples = data + LD32(track + 8 + i * 4);
+        uint32_t index[4] = {0};
+        unsigned sample_keys[] = {key + 1, 0, 1, 4};
+        for (unsigned j = 0; j < 4; ++j)
+            memcpy(index + j, (const void *)(uintptr_t)(indices + sample_keys[j] * index_size), index_size);
+        float values[4];
+        memcpy(values, (const void *)(uintptr_t)(samples + index[0] * fields * 4ull), fields * 4);
+        if (fields == 4) {
+            // The combined setter stores the second basis pair first.
+            next[2] = values[2]; next[3] = values[3];
+            next[4] = values[0]; next[5] = values[1];
+        } else {
+            memcpy(next + offset, values, fields * 4);
+        }
+        if (offset == 2) {
+            // The captured bubble begins near zero, grows to approximately
+            // quarter scale at key 1, and reaches full scale at key 4.
+            float scale[3];
+            for (unsigned j = 0; j < 3; ++j)
+                memcpy(scale + j, (const void *)(uintptr_t)(samples +
+                       (index[j + 1] * fields + (fields == 4 ? 2 : 0)) * 4ull), 4);
+            opening_curve = scale[2] > 0 &&
+                fabsf(scale[0]) < 0.06f * scale[2] &&
+                scale[1] > 0.20f * scale[2] && scale[1] < 0.32f * scale[2];
+        }
+    }
+    if (!opening_curve) return;
+    float *local = (float *)(uintptr_t)(node + 52);
+    float fraction = (time - start) / (end - start);
+    for (unsigned i = 0; i < 6; ++i)
+        if (!isfinite(next[i]) || !isfinite(local[i])) return;
+    for (unsigned i = 0; i < 6; ++i)
+        local[i] = fmaf(fraction, next[i] - local[i], local[i]);
+}
+
 // [XCDE] Wave 15: Native replacement for f_7000754b30 (UI/HUD layout animation evaluator on guest t83,
 // 2.37B PGO blocks / 0.41% perf). Replaces emulated NEON sl_ldm/sl_gen keyframe search + 30+ fp_op_s calls.
 void xcde_ui_layout_eval(Cpu *c) {
@@ -2175,7 +2270,7 @@ void xcde_skel_blend_norm(Cpu *c) {
     for (uint32_t i = 0; i < n_bones; i++) {
         float *o = out_trs + (size_t)i * 12u;
         float w = weights[i];
-        if (w == 0.0f) {
+        if (!(w != 0.0f)) {  // catches 0.0f and NaN
             memcpy(o, bind_trs + (size_t)i * 12u, 48u);
             continue;
         }
@@ -2184,7 +2279,7 @@ void xcde_skel_blend_norm(Cpu *c) {
         o[8] *= inv_w; o[9] *= inv_w; o[10] *= inv_w; o[11] *= inv_w;
         float q0 = o[4] * inv_w, q1 = o[5] * inv_w, q2 = o[6] * inv_w, q3 = o[7] * inv_w;
         float len2 = (q0 * q0 + q2 * q2) + (q1 * q1 + q3 * q3);
-        if (eps >= len2) {
+        if (!(len2 > eps)) {  // catches len2 <= eps and NaN
             o[4] = 0.0f; o[5] = 0.0f; o[6] = 0.0f; o[7] = 0.0f;
         } else {
             float inv_len = 1.0f / sqrtf(len2);

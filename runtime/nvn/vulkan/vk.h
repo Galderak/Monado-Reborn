@@ -43,7 +43,8 @@ typedef struct {
     VkSemaphore timeline;      // value = last completed submission number
     VkCommandPool pool;        // render thread only
     bool custom_border, divisor, host_import, robust2, logic_op, minmax;
-    bool multi_draw_indirect, draw_indirect_first_instance;
+    bool multi_draw_indirect, draw_indirect_first_instance, draw_indirect_count;
+    bool draw_material_indexing;
     bool sampler_anisotropy;  // [XCDE] the enabled samplerAnisotropy feature (texture filtering option)
     bool dmabuf_import;  // [XCDE] T-LINUX-GTT: VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf
     bool feedback_loop;  // [XCDE] VK_EXT_attachment_feedback_loop_layout (#7): colour attachments sampled by the draw that writes them
@@ -65,6 +66,8 @@ typedef struct {
     VkSurfaceKHR surface;
     VkSwapchainKHR swapchain;
     VkFormat sc_format;
+    VkColorSpaceKHR sc_color_space;
+    bool hdr_requested, hdr_colorspace, hdr_output;
     VkExtent2D sc_extent;
     uint32_t sc_count;
     VkImage sc_images[8];
@@ -122,9 +125,13 @@ typedef struct TexBackend {
     uint64_t first_up_frame;  // [XCDE] glitch watch: the frame of the first upload
     bool first_up_zero;       // that upload's data was all zero bytes
     uint32_t wgen;  // page write tracking generation at the last upload check (textures.c)
+    bool bloom_target;  // [XCDE] T283: tracked bloom pyramid attachment
     uint8_t scalable;  // 0 fixed size, 1 the 16:9 scene targets (sx, sy), 2 [XCDE] T182 portrait targets (uniform), 3 sub-full-res 16:9 post-process targets (capped scale)
     bool presented;
     uint64_t touched_frame, frame_cleared;
+    bool hdr_menu_blur_linear;  // Menu blur stores linear BT.2020 in units of 100 nits.
+    bool hdr_area_map_mask;
+    uint64_t hdr_portrait_frame;  // Present counter plus one for a PQ menu portrait.
     uint64_t tmp_scene_frame;  // [XCDE] #168: last present frame in which jittered 3D scene content reached this offscreen image
     uint32_t level_gen;
     float sx, sy;
@@ -141,8 +148,9 @@ typedef struct TexBackend {
     int nshare;
     uint32_t w_epoch, w_att, r_epoch;  // [XCDE] T162: full-barrier epoch of the last attachment write, attachment-barrier
                                        // epoch of that write, full-barrier epoch of the last sampling (exec.c pass_barrier)
-    uint64_t w_att_layers;             // [XCDE] Perf: disjoint layer bitmask (0..63) written at level 0 in w_att
-    uint32_t w_att_levels;             // [XCDE] Perf: disjoint mip level bitmask (0..31) written at layer 0 in w_att
+    uint64_t w_att_mask[16];           // [XCDE] Perf: exact per-mip-level (0..15) disjoint layer bitmask (0..63) written in w_att
+    uint16_t w_att_all;                // bit lv set when any layer >= 64 was written at mip lv in w_att
+    bool w_att_overflow;               // true when any mip >= 16 was written in w_att
     bool has_storage;  // [XCDE] T192: created with STORAGE usage (SULD / SUST views)
     uint8_t nlean;      // [XCDE] spec_lowend_gpu R6b: > 0: the image may only be viewed in lean_fmt[0..nlean)
     VkFormat lean_fmt[3];
@@ -159,15 +167,17 @@ typedef struct TexBackend {
 } TexBackend;
 
 TexBackend *vk_tex(NvnTexture *t, bool for_render);  // backend image (uploads CPU contents unless for_render)
+bool vk_texture_sample_ready(const TexBackend *b);
 void vk_texture_gone(NvnTexture *t);  // [XCDE] issue #25: drop snapshot caches for a freed texture
-// [XCDE] issue #7: AMD RDNA 3 only (Navi 31/32/33 + Phoenix1/Phoenix2 iGPUs).
-// Everything else (RDNA 1/2/4, Vega, NVIDIA, Intel) returns false.
-bool vk_amd_rdna3(void);
 // [XCDE] Steam Deck: an AMD integrated GPU on a driver that is not Mesa RADV. The [VEGA-FIX] pipeline workarounds
 // (no pipeline libraries, no whole-pipeline precompile, 2 precompile threads) answer crashes in AMD's own driver
 // compiler (amdvlk64.dll on Windows); RADV (SteamOS, Linux) has its own compiler, fast-linking pipeline libraries, and
 // needs them to avoid shader stutter. GPU-cost workarounds (occlusion counters, heavy volume effects) don't use this.
 bool vk_amd_igpu_vendor_driver(void);
+bool vk_bloom_half_res(void);
+void vk_tag_bloom_target(NvnTexture *t);
+// [XCDE] T284: Original bloom extent for Enhanced filter sampling.
+void vk_bloom_reference_extent(const NvnTexture *t, float extent[2]);
 bool vk_tex_add_storage(NvnTexture *t, VkCommandBuffer cb);  // [XCDE] T192 (textures.c)
 bool vk_tex_add_feedback(NvnTexture *t, VkCommandBuffer cb);  // [XCDE] lazy feedback-loop usage (textures.c)
 VkFormat vk_format(uint32_t nvn_format);

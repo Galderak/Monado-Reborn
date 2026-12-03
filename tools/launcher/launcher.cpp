@@ -37,6 +37,7 @@
 #include "../../runtime/graphics_options.h"
 #include "../../runtime/audio_options.h"  // [XCDE] audio output channel policy (auto / stereo / 5.1)
 #include "../../runtime/hotkeys.h"        // [XCDE] customizable overlay / party / screenshot / HUD hotkeys
+#include "../../runtime/key_names.h"      // [XCDE] RecompLauncher's key names (bind_keys_ lines)
 #include "update_check.h"  // GitHub #119
 
 // [XCDE] T275: the launcher does not link runtime/log.c; the shared settings code (graphics_options.h) logs through it.
@@ -67,6 +68,7 @@ extern "C" void rt_logf(const char *fmt, ...) {
 #ifdef _WIN32
 #include <windows.h>
 #define GAME_EXE "build/xcde.exe"
+#define GAME_EXE_NAME "xcde.exe"
 #define IS_WINDOWS true
 #else
 // [XCDE] T-LINUX: the same launcher on Linux. The game is build/linux/monado (scripts/build_linux.sh); processes are
@@ -80,6 +82,7 @@ extern "C" void rt_logf(const char *fmt, ...) {
 #include <unistd.h>
 extern char **environ;
 #define GAME_EXE "build/linux/monado"
+#define GAME_EXE_NAME "monado"
 #define IS_WINDOWS false
 #endif
 
@@ -213,7 +216,32 @@ static const char *key_ini_name(int k) { return k > MOUSE_BASE && k < MOUSE_END 
 static const char *key_ui_name(int k) { return k > MOUSE_BASE && k < MOUSE_END ? T(k_mouse_ui[k - MOUSE_BASE]) : k ? SDL_GetScancodeName((SDL_Scancode)k) : T("(ninguna)"); }
 static int key_from_ini(const char *v) {
     for (int i = 1; i < 8; i++) if (!strcmp(v, k_mouse_ini[i])) return MOUSE_BASE + i;
-    return strcmp(v, "none") ? SDL_GetScancodeFromName(v) : SDL_SCANCODE_UNKNOWN;
+    if (!strcmp(v, "none")) return SDL_SCANCODE_UNKNOWN;
+    int sc = SDL_GetScancodeFromName(v);
+    const char *alias = sc ? nullptr : xcde_key_alias(v);  // [XCDE] RecompLauncher's name for it (key_names.h)
+    return alias ? key_from_ini(alias) : sc;
+}
+// [XCDE] bind_keys_<input> = "F|Return" (both keys on one line, RecompLauncher's form; runtime/hle/bindings.c has the
+// rules): false when a name can't be read or there are more than two keys, and the two-line form applies.
+static bool keys_from_ini(const char *v, int *k1, int *k2) {
+    int keys[2] = {0, 0}, n = 0;
+    std::string s(v);
+    size_t at = 0;
+    while (at <= s.size()) {
+        size_t bar = s.find('|', at);
+        if (bar == std::string::npos) bar = s.size();
+        std::string tok = s.substr(at, bar - at);
+        at = bar + 1;
+        size_t b = tok.find_first_not_of(" \t"), e = tok.find_last_not_of(" \t");
+        if (b == std::string::npos) continue;
+        tok = tok.substr(b, e - b + 1);
+        int k = key_from_ini(tok.c_str());
+        if ((!k && tok != "none") || n >= 2) return false;
+        if (k) keys[n++] = k;
+    }
+    *k1 = keys[0];
+    *k2 = keys[1];
+    return true;
 }
 
 // [XCDE] Environment variables for the game (Diagnostics tab): NAME=VALUE lines in xcde_env.ini, applied to the game
@@ -232,12 +260,10 @@ struct Cfg {
     int quality_preset=0, dynamic_min_height=0, dynamic_max_height=0;
     unsigned effects_off=0;
     int gpu_profile = 0, gpu_gpl = -1;
-    int occlusion = -1;     // [XCDE][FSR3] -1 automatic (off on AMD iGPUs), 0 off, 1 on (xcde.ini occlusion)
+    int occlusion = -1;     // [XCDE] -1 automatic (on), 0 off, 1 on (xcde.ini occlusion)
     int grass_lod = GRASS_DEFAULT;  // [XCDE] grass draw distance preset (xcde.ini grass_lod)
-    int amd_fix = -1;       // issue #7: -1 automatic (on for AMD RDNA 3), 0 off, 1 on (xcde.ini amd_fix)
     GraphicsOptions graphics = gfx_defaults();  // [XCDE] graphics options (xcde.ini keys in graphics_options.h)
-    int session_fix = -1;   // issue #25: -1 automatic (worker stays on), 0 off, 1 on = no async render worker (xcde.ini session_fix)
-    bool gpu_memory_budget = true, gpu_performance = false, gpu_keep_heavy = false;
+    bool gpu_memory_budget = true, gpu_performance = false;
     bool fullscreen = false;
     int fullscreen_mode = FULLSCREEN_BORDERLESS;
     int display_index = -1;
@@ -251,8 +277,15 @@ struct Cfg {
     bool frame_gen = false;
     bool smaa = false;
     bool dof = true;        // the game's depth of field (T183)
-    bool game_blur = true;  // the game's own AA / temporal AA / motion blur (lib_nx.ini)
-    bool taa = true;        // the game's temporal AA alone (lib_nx.ini tmaa; false removes only it)
+    bool game_blur = false; // the game's own AA / temporal AA / motion blur (lib_nx.ini); off by default
+    bool taa = false;       // the game's temporal AA alone (lib_nx.ini tmaa; false removes only it); off by default
+    bool hdr_enabled = false;
+    int hdr_tonemapper = 1;
+    int hdr_gamma_percent = 120;
+    int hdr_saturation_percent = 100;
+    int hdr_peak_nits = 1000;
+    int hdr_paper_white_nits = 350;
+    int hdr_ui_nits = 250;
     bool vsync = true;      // FIFO presentation at 30 / 60 fps
     int cutscenes = 0;      // T224: 0 at the FPS setting, 1 at 30 (xcde.ini cutscenes = same | 30)
     bool cut_fg = false;    // T224: cutscenes at 30 + frame generation, gameplay without it (xcde.ini cutscenes = 30fg)
@@ -265,7 +298,7 @@ struct Cfg {
     bool show_fps = false;
     int fps = 30;           // target FPS (15..1000, 0 = unlimited)
     int fps_limiter = FPS_LIMITER_DEFAULT;  // [XCDE] default (game) or early (RTSS / MangoHud style)
-    int bg_fps = 0;         // [XCDE] background FPS cap when unfocused: 0 = off, 15, 30
+    int bg_fps = 15;        // [XCDE] background FPS cap when unfocused: 0 = off, 15 (default), 30
     int volume = 100;
     int audio_channels = AUDIO_OUT_AUTO;  // [XCDE] AUDIO_OUT_*: auto / stereo / 5.1
     char audio_device[128] = "";  // [XCDE] SDL3 playback device name (empty = system default)
@@ -283,6 +316,7 @@ struct Cfg {
     bool menu_pad_combo = true;
     int hotkey_party = XCDE_KEY_F2;
     int hotkey_screenshot = XCDE_KEY_F12;
+    int hotkey_hud_config = XCDE_KEY_F3;
     int hotkey_hud = XCDE_KEY_F4;
     int ui_lang = 1;            // the launcher's own language: 0 Spanish, 1 English (xcde.ini launcher_lang)
     bool skip_launcher = false; // [XCDE] Skip launcher on next launch when game code is ready (xcde.ini skip_launcher)
@@ -370,10 +404,12 @@ static const char *const k_en[][2] = {
     {"Nativo (solo antialiasing: DLAA / FSR Native AA)", "Native (anti-aliasing only: DLAA / FSR Native AA)"},
     {"Calidad (67 %)", "Quality (67 %)"}, {"Equilibrado (59 %)", "Balanced (59 %)"}, {"Rendimiento (50 %)", "Performance (50 %)"},
     {"Ultra rendimiento (33 %)", "Ultra performance (33 %)"}, {"Calidad del escalado", "Upscaling quality"},
-    {"Con 'Resolución interna' en 'Igual que la ventana': la resolución a la que se renderiza\n"
-     "antes de reconstruir (porcentaje del lado de la ventana).",
-     "With 'Internal resolution' on 'Match the window': the resolution rendered\n"
-     "before reconstruction (percentage of the window's side)."},
+    {"Con FSR 3.1 o FSR 4, una escala fija (por ejemplo, 3x) define la resolución de salida.\n"
+     "La calidad define el porcentaje de esa resolución que se renderiza.\n"
+     "Con 'Igual que la ventana', la ventana define la salida (también para DLSS).",
+     "With FSR 3.1 or FSR 4, a fixed scale (for example, 3x) sets the output resolution.\n"
+     "Quality sets the percentage of that resolution to render.\n"
+     "'Match the window' uses the window size as the output (also for DLSS)."},
     {"Generación de frames (FSR 3)", "Frame generation (FSR 3)"},
     {"Inserta un frame interpolado entre cada dos del juego en todo el juego: el doble de imágenes\n"
      "por segundo (p. ej. FPS 30 -> 60 en pantalla). La de AMD: funciona con FSR 3.1 y con DLSS.\n"
@@ -489,7 +525,7 @@ static const char *const k_en[][2] = {
     {"Recompilación nativa para PC · configuración", "Native PC recompilation · settings"},
     {"Gráficos", "Graphics"}, {"Controles", "Controls"}, {"Audio e idioma", "Audio and language"},
     {"Faltan los archivos del juego en targets/ (exefs y romfs de tu copia).", "The game files are missing in targets/ (exefs and romfs of your copy)."},
-    {"Falta build/xcde.exe (compila el juego primero).", "build/xcde.exe is missing (build the game first)."},
+    {"Falta %s (compila el juego primero).", "%s is missing (build the game first)."},
     {"Listo. Guardado: save/   Ajustes: xcde.ini", "Ready. Saves: save/   Settings: xcde.ini"},
     {"Listo. La primera vez, JUGAR prepara los shaders antes (unos minutos)", "Ready. The first time, PLAY prepares the shaders first (a few minutes)"},
     {"Omitir", "Skip"}, {"Detener", "Stop"},
@@ -508,7 +544,7 @@ static const char *const k_en[][2] = {
      "Puts in a .zip the logs of the last two sessions, the settings (xcde.ini / xcde_env.ini)\n"
      "and the latest crash report (no saves or game files), to attach to a bug report."},
     {"AMD FSR 4 Lite (temporal, nativo)", "AMD FSR 4 Lite (temporal, native)"},
-    {"Salir", "Quit"}, {"No se pudo iniciar build/xcde.exe (error ", "Could not start build/xcde.exe (error "},
+    {"Salir", "Quit"}, {"No se pudo iniciar el juego (error ", "Could not start the game (error "},
     {"Juego iniciado. Registro: build/last_game.log", "Game started. Log: build/last_game.log"},
     {"No se pudo iniciar la precompilación (error ", "Could not start the precompilation (error "},
     {"Buscando shaders en los archivos del juego...", "Looking for shaders in the game files..."},
@@ -548,18 +584,10 @@ static const char *const k_en[][2] = {
      "También se puede cambiar dentro del juego, en el menú, pestaña Controles.",
      "Turns on the controller's motor when the game sends vibration (for example in battle).\n"
      "It can also be changed in the game, in the menu's Controls tab."},
-    {"Resuelve lo que se ve tras el suelo / el suelo que desaparece con FSR 3 en algunas GPUs.\n"
-     "Automático: solo lo apaga en las gráficas integradas AMD donde falla.",
-     "Resolves what is seen behind the floor / the floor disappearing with FSR 3 on some GPUs.\n"
-     "Automatic: only turns it off on AMD integrated graphics where it fails."},
-    {"Puntos de color de 1-2 px en gráficas AMD RDNA 3 (issue #7).\n"
-     "Automático: solo se activa en RDNA 3. Desactivado si te baja el rendimiento.",
-     "1-2 px colour dots on AMD RDNA 3 graphics (issue #7).\n"
-     "Automatic: only enabled on RDNA 3. Turn it off if performance drops."},
-    {"Evita que modelos y texturas se corrompan en partidas largas.\n"
-     "Desactiva el hilo de render asíncrono (algo menos de rendimiento).",
-     "Prevents models and textures from corrupting in long sessions.\n"
-     "Disables the async render thread (slightly less performance)."},
+    {"Desactiva el culling por oclusión si desaparece el suelo o algún objeto con tu GPU/controlador.\n"
+     "Automático: activado.",
+     "Turn occlusion culling off if the floor or objects disappear on your GPU/driver.\n"
+     "Automatic: on."},
     {"Idioma del launcher", "Launcher language"},
     {"Variables de entorno", "Environment variables"},
     {"Se pasan al juego al iniciar. Ejemplo: XCDE_RSC_PIXEL=1 (se aplica la próxima vez que pulses JUGAR).",
@@ -595,6 +623,22 @@ static std::string path(const char *rel) { return g_root + "/" + rel; }
 static bool exists(const char *rel) {
     SDL_PathInfo pi;
     return SDL_GetPathInfo(path(rel).c_str(), &pi);
+}
+// The game executable: the one beside this launcher first (CMake writes both to the same folder, also with
+// -DMONADO_OUT_DIR; the AppImage has both in usr/bin), else GAME_EXE under the root (build/xcde.exe on Windows,
+// build/linux/monado on Linux, which AppRun links into the data folder).
+static std::string g_exe_dir;  // (the launcher's own folder)
+static std::string game_exe() {
+    SDL_PathInfo pi;
+    if (!g_exe_dir.empty()) {
+        std::string beside = g_exe_dir + "/" + GAME_EXE_NAME;
+        if (SDL_GetPathInfo(beside.c_str(), &pi) && pi.type == SDL_PATHTYPE_FILE) return beside;
+    }
+    return path(GAME_EXE);
+}
+static bool have_game_exe() {
+    SDL_PathInfo pi;
+    return SDL_GetPathInfo(game_exe().c_str(), &pi);
 }
 #ifndef _WIN32
 // [XCDE] T-LINUX: start args[0] in g_root with stdout/stderr in log (truncated), in its own process group; 0 = failed.
@@ -751,6 +795,7 @@ static void load() {
     FILE *f = xcde_utf8_fopen(path("xcde.ini").c_str(), "r");
     if (!f) return;
     int layout = 1;  // (bind_layout: an older file's keyboard lines are the old layout - the new defaults replace them)
+    bool joined[NACT] = {};  // (inputs set by a bind_keys_ line)
     char line[1200];
     while (fgets(line, sizeof line, f)) {
         char *eq = strchr(line, '=');
@@ -787,6 +832,13 @@ static void load() {
         else if (!strcmp(k, "depth_of_field")) g.dof = atoi(v) != 0;
         else if (!strcmp(k, "game_blur")) g.game_blur = atoi(v) != 0;
         else if (!strcmp(k, "taa")) g.taa = atoi(v) != 0;
+        else if (!strcmp(k, "hdr_enabled")) g.hdr_enabled = atoi(v) != 0;
+        else if (!strcmp(k, "hdr_tonemapper")) g.hdr_tonemapper = atoi(v);
+        else if (!strcmp(k, "hdr_gamma_percent")) g.hdr_gamma_percent = atoi(v);
+        else if (!strcmp(k, "hdr_saturation_percent")) g.hdr_saturation_percent = atoi(v);
+        else if (!strcmp(k, "hdr_peak_nits")) g.hdr_peak_nits = atoi(v);
+        else if (!strcmp(k, "hdr_paper_white_nits")) g.hdr_paper_white_nits = atoi(v);
+        else if (!strcmp(k, "hdr_ui_nits")) g.hdr_ui_nits = atoi(v);
         else if (!strcmp(k, "vsync")) g.vsync = atoi(v) != 0;
         else if (!strcmp(k, "cutscenes")) { g.cutscenes = !strcmp(v, "30") || !strcmp(v, "30fg") ? 1 : 0; g.cut_fg = !strcmp(v, "30fg"); }
         else if (!strcmp(k, "party_switch")) g.party_switch = atoi(v) != 0;
@@ -815,8 +867,6 @@ static void load() {
         else if (!strcmp(k, "gpu_memory_budget")) g.gpu_memory_budget = atoi(v) != 0;
         else if (!strcmp(k, "occlusion")) g.occlusion = !strcmp(v, "on") ? 1 : !strcmp(v, "off") ? 0 : -1;
         else if (!strcmp(k, "grass_lod")) g.grass_lod = grass_lod_parse(v);
-        else if (!strcmp(k, "amd_fix")) g.amd_fix = !strcmp(v, "on") ? 1 : !strcmp(v, "off") ? 0 : -1;
-        else if (!strcmp(k, "session_fix")) g.session_fix = !strcmp(v, "on") ? 1 : !strcmp(v, "off") ? 0 : -1;
         else if (!strcmp(k, "rumble")) g.rumble = atoi(v) != 0;
         else if (gfx_load_key(&g.graphics, k, v)) {}  // [XCDE]
         else if (!strcmp(k, "gpu_preset")) { g.quality_preset=xcde_quality_parse(v); g.gpu_performance=xcde_quality_is_performance(g.quality_preset); }
@@ -824,7 +874,6 @@ static void load() {
         else if (!strcmp(k, "dynamic_min_height")) g.dynamic_min_height=std::clamp(atoi(v),0,4320);
         else if (!strcmp(k, "dynamic_max_height")) g.dynamic_max_height=std::clamp(atoi(v),0,4320);
         else if (!strcmp(k, "effects_off")) g.effects_off=(unsigned)strtoul(v,nullptr,10)&31u;
-        else if (!strcmp(k, "gpu_keep_heavy")) g.gpu_keep_heavy = atoi(v) != 0;
         else if (!strcmp(k, "fps")) g.fps = xcde_fps_parse(v);
         else if (!strcmp(k, "fps_limiter")) g.fps_limiter = xcde_fps_limiter_parse(v);
         else if (!strcmp(k, "bg_fps")) { int b = atoi(v); g.bg_fps = (b == 15 || b == 30) ? b : 0; }
@@ -836,6 +885,7 @@ static void load() {
         else if (!strcmp(k, "menu_pad_combo")) g.menu_pad_combo = atoi(v) != 0;
         else if (!strcmp(k, "hotkey_party")) g.hotkey_party = xcde_hotkey_parse(v, XCDE_KEY_F2, true);
         else if (!strcmp(k, "hotkey_screenshot")) g.hotkey_screenshot = xcde_hotkey_parse(v, XCDE_KEY_F12, true);
+        else if (!strcmp(k, "hotkey_hud_config")) g.hotkey_hud_config = xcde_hotkey_parse(v, XCDE_KEY_F3, true);
         else if (!strcmp(k, "hotkey_hud")) g.hotkey_hud = xcde_hotkey_parse(v, XCDE_KEY_F4, true);
         else if (!strcmp(k, "movie_audio")) g.movie_audio = atoi(v) != 0;
         else if (!strcmp(k, "language") && (i = find(k_lang_ini, 10, v)) >= 0) g.lang = i;
@@ -857,9 +907,12 @@ static void load() {
             int h = find(k_pad_ini, PADB_COUNT, v);
             if (h >= 0) g.pad[i] = h;
         } else if (!strncmp(k, "bind_key_", 9) && (i = find(k_ini, NACT, k + 9)) >= 0) {
-            g.key[i] = key_from_ini(v);
+            if (!joined[i]) g.key[i] = key_from_ini(v);
         } else if (!strncmp(k, "bind_key2_", 10) && (i = find(k_ini, NACT, k + 10)) >= 0) {
-            g.key2[i] = key_from_ini(v);
+            if (!joined[i]) g.key2[i] = key_from_ini(v);
+        } else if (!strncmp(k, "bind_keys_", 10) && (i = find(k_ini, NACT, k + 10)) >= 0) {
+            int k1, k2;  // (wins over the two-line form wherever it is: see keys_from_ini)
+            if (keys_from_ini(v, &k1, &k2)) g.key[i] = k1, g.key2[i] = k2, joined[i] = true;
         } else if (!strcmp(k, "bind_layout")) layout = atoi(v);
         else if (!strcmp(k, "mouse_look")) g.mouse_look = std::clamp(atoi(v), 0, 2);
         else if (!strcmp(k, "mouse_sens")) g.mouse_sens = std::clamp(atoi(v), 1, 100);
@@ -872,8 +925,10 @@ static void load() {
         else if (!strcmp(k, "gamebuild_in_dump")) g.gamebuild_in_dump = atoi(v) != 0;
     }
     fclose(f);
+    g.hotkey_hud_config = xcde_hotkey_hud_config_resolve(g.hotkey_hud_config, g.hotkey_menu, g.hotkey_party,
+                                                         g.hotkey_screenshot, g.hotkey_hud);
     gfx_fold_effects_off(&g.graphics, &g.effects_off);  // [XCDE] the old effect checkboxes -> their Off choices
-    if (layout < 2) for (int i = 0; i < NACT; i++) g.key[i] = k_def_key[i], g.key2[i] = k_def_key2[i];
+    if (layout < 2) for (int i = 0; i < NACT; i++) if (!joined[i]) g.key[i] = k_def_key[i], g.key2[i] = k_def_key2[i];
 }
 
 static bool save() {
@@ -883,13 +938,11 @@ static bool save() {
     FILE *f = xcde_ini_begin(settings_path.c_str(), tmp, sizeof tmp);
     if (!f) return false;
     fprintf(f, "# Monado settings (written by the launcher)\n");
-    fprintf(f, "gpu_uuid = %s\ngpu_index = %d\ngpu_profile = %s\ngpu_gpl = %s\ngpu_memory_budget = %d\ngpu_preset = %s\ngpu_keep_heavy = %d\n",
+    fprintf(f, "gpu_uuid = %s\ngpu_index = %d\ngpu_profile = %s\ngpu_gpl = %s\ngpu_memory_budget = %d\ngpu_preset = %s\n",
         g.gpu_uuid, g.gpu_index, g.gpu_profile ? "compatibility" : "auto", g.gpu_gpl < 0 ? "auto" : g.gpu_gpl ? "on" : "off",
-        g.gpu_memory_budget, xcde_quality_name(g.quality_preset), g.gpu_keep_heavy);
+        g.gpu_memory_budget, xcde_quality_name(g.quality_preset));
     fprintf(f, "occlusion = %s\n", g.occlusion == 1 ? "on" : g.occlusion == 0 ? "off" : "auto");
     fprintf(f, "grass_lod = %s\n", grass_lod_ini[grass_lod_valid(g.grass_lod)]);
-    fprintf(f, "amd_fix = %s\n", g.amd_fix == 1 ? "on" : g.amd_fix == 0 ? "off" : "auto");
-    fprintf(f, "session_fix = %s\n", g.session_fix == 1 ? "on" : g.session_fix == 0 ? "off" : "auto");
     gfx_save(f, &g.graphics);  // [XCDE]
     fprintf(f,"low_memory = %d\ndynamic_min_height = %d\ndynamic_max_height = %d\neffects_off = %u\n",g.gpu_performance,g.dynamic_min_height,g.dynamic_max_height,g.effects_off);
     fprintf(f, "fullscreen = %d\nfullscreen_mode = %s\ndisplay_index = %d\nwindow = %dx%d\nresolution = %s\nupscaler = %s\nantialias = %s\nshow_fps = %d\n",
@@ -907,6 +960,10 @@ static bool save() {
     fprintf(f, "depth_of_field = %d\n", g.dof);
     fprintf(f, "game_blur = %d\n", g.game_blur);
     fprintf(f, "taa = %d\n", g.taa);
+    fprintf(f, "hdr_enabled = %d\nhdr_tonemapper = %d\nhdr_gamma_percent = %d\nhdr_saturation_percent = %d\n",
+            g.hdr_enabled, g.hdr_tonemapper, g.hdr_gamma_percent, g.hdr_saturation_percent);
+    fprintf(f, "hdr_peak_nits = %d\nhdr_paper_white_nits = %d\nhdr_ui_nits = %d\n",
+            g.hdr_peak_nits, g.hdr_paper_white_nits, g.hdr_ui_nits);
     fprintf(f, "vsync = %d\n", g.vsync);
     fprintf(f, "cutscenes = %s\n", g.cut_fg ? "30fg" : g.cutscenes ? "30" : "same");
     fprintf(f, "party_switch = %d\n", g.party_switch);
@@ -924,10 +981,11 @@ static bool save() {
     fprintf(f, "camera_follow_jump = %d\n", g.cheats.camera_follow_jump);  // [XCDE] T276: camera follows jumps
     fprintf(f, "volume = %d\naudio_channels = %s\naudio_device = %s\nmute_unfocused = %d\nbg_fps = %d\nmovie_audio = %d\nlanguage = %s\n",
             g.volume, audio_out_ini[audio_out_valid(g.audio_channels)], g.audio_device, g.mute_unfocused, g.bg_fps, g.movie_audio, k_lang_ini[g.lang]);
-    fprintf(f, "hotkey_menu = %s\nmenu_pad_combo = %d\nhotkey_party = %s\nhotkey_screenshot = %s\nhotkey_hud = %s\n",
+    fprintf(f, "hotkey_menu = %s\nmenu_pad_combo = %d\nhotkey_party = %s\nhotkey_screenshot = %s\nhotkey_hud_config = %s\nhotkey_hud = %s\n",
             xcde_hotkey_ini(g.hotkey_menu, XCDE_KEY_F1), g.menu_pad_combo,
             xcde_hotkey_ini(g.hotkey_party, XCDE_KEY_F2),
             xcde_hotkey_ini(g.hotkey_screenshot, XCDE_KEY_F12),
+            xcde_hotkey_ini(g.hotkey_hud_config, XCDE_KEY_F3),
             xcde_hotkey_ini(g.hotkey_hud, XCDE_KEY_F4));
     if (g.fps > 0) fprintf(f, "fps = %d\n", xcde_fps_clamp(g.fps)); else fprintf(f, "fps = unlimited\n");
     fprintf(f, "fps_limiter = %s\n", xcde_fps_limiter_ini[xcde_fps_limiter_valid(g.fps_limiter)]);
@@ -949,6 +1007,11 @@ static bool save() {
     for (int i = 0; i < NACT; i++) {
         fprintf(f, "bind_key_%s = %s\n", k_ini[i], key_ini_name(g.key[i]));
         fprintf(f, "bind_key2_%s = %s\n", k_ini[i], key_ini_name(g.key2[i]));
+    }
+    for (int i = 0; i < NACT; i++) {  // [XCDE] RecompLauncher's one-line form, after the two-line one (bindings.c)
+        const char *a = g.key[i] ? xcde_key_ini_safe(key_ini_name(g.key[i])) : "";
+        const char *b = g.key2[i] ? xcde_key_ini_safe(key_ini_name(g.key2[i])) : "";
+        fprintf(f, "bind_keys_%s = %s%s%s\n", k_ini[i], a, *a && *b ? "|" : "", b);
     }
     fprintf(f, "mouse_look = %d\nmouse_sens = %d\nmouse_invert = %d\n", g.mouse_look, g.mouse_sens, g.mouse_invert);
     fprintf(f, "stick_deadzone = %d\nrumble = %d\n", g.stick_deadzone, g.rumble);
@@ -1096,7 +1159,7 @@ static void launch_game_process() {
     apply_env();  // [XCDE] the variables from the Diagnostics tab (xcde_env.ini); the game inherits them
     std::string dump_arg = effective_dump_arg();
 #ifdef _WIN32
-    std::string exe = path("build/xcde.exe");
+    std::string exe = game_exe();
     std::string cmd = "\"" + exe + "\" \"" + dump_arg + "\"";
     // the game's DLLs (SDL3, Vulkan loader, FFmpeg, opus) come from MSYS2
     std::wstring p = WPath(g_root) + L"\\build;C:\\msys64\\ucrt64\\bin;" + env_w(L"PATH");  // [portable] the folder's own DLLs first
@@ -1117,16 +1180,16 @@ static void launch_game_process() {
     std::wstring wexe = WPath(exe), wcmd = W(cmd);
     BOOL ok = CreateProcessW(wexe.c_str(), wcmd.data(), NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, WPath(g_root).c_str(), &si, &pi);
     if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-    if (!ok) { g_status = std::string(T("No se pudo iniciar build/xcde.exe (error ")) + std::to_string(GetLastError()) + ")"; return; }
+    if (!ok) { g_status = std::string(T("No se pudo iniciar el juego (error ")) + exe + ", " + std::to_string(GetLastError()) + ")"; return; }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     g_status = T("Juego iniciado. Registro: build/last_game.log");
     g_launched_ok = true;
 #else
-    std::string exe = path(GAME_EXE), log = path("build/last_game.log");
+    std::string exe = game_exe(), log = path("build/last_game.log");
     xcde_utf8_rename(log.c_str(), path("build/last_game.prev.log").c_str());  // [XCDE] T260: keep the previous run's log
     pid_t pid = spawn_logged({exe, dump_arg}, log, false);
-    if (!pid) { g_status = std::string("Could not start " GAME_EXE " (") + strerror(errno) + ")"; return; }
+    if (!pid) { g_status = std::string(T("No se pudo iniciar el juego (error ")) + exe + ", " + strerror(errno) + ")"; return; }
     g_status = T("Juego iniciado. Registro: build/last_game.log");
     g_launched_ok = true;
 #endif
@@ -1180,7 +1243,7 @@ static Sint64 g_pc_exe_size = -1, g_pc_exe_mtime = -1;
 static void pc_check_exe() {
     SDL_PathInfo pi;
     Sint64 sz = -1, mt = -1;
-    if (SDL_GetPathInfo(path(GAME_EXE).c_str(), &pi)) {
+    if (SDL_GetPathInfo(game_exe().c_str(), &pi)) {
         sz = (Sint64)pi.size;
         mt = (Sint64)(pi.modify_time / SDL_NS_PER_SECOND);
     }
@@ -1193,11 +1256,11 @@ static void pc_check_exe() {
 // cannot be verified; the game can still compile shaders as it reaches them.
 static int pc_status_now() {
     apply_env();  // [XCDE] T282 review: the signature covers xcde_env.ini options: ask with the same env pc_start uses
-    if (!exists(GAME_EXE)) return PC_STATUS_UNKNOWN;  // (no executable yet: the builder makes it; there is nothing to verify)
+    if (!have_game_exe()) return PC_STATUS_UNKNOWN;  // (no executable yet: the builder makes it; there is nothing to verify)
     std::string log = path("build/last_precompile_status.log");
     std::string dump_arg = effective_dump_arg();
 #ifdef _WIN32
-    std::string exe = path(GAME_EXE);
+    std::string exe = game_exe();
     std::string cmd = "\"" + exe + "\" --precompile-status \"" + dump_arg + "\"";
     std::wstring p = WPath(g_root) + L"\\build;C:\\msys64\\ucrt64\\bin;" + env_w(L"PATH");  // [portable] the folder's own DLLs first
     SetEnvironmentVariableW(L"PATH", p.c_str());
@@ -1225,7 +1288,7 @@ static int pc_status_now() {
     return code == 0 ? PC_STATUS_CURRENT : code == 1 ? PC_STATUS_STALE : code == 2 ? PC_STATUS_UNREADABLE :
            code == 3 ? PC_STATUS_DISABLED : PC_STATUS_UNKNOWN;
 #else
-    pid_t pid = spawn_logged({path(GAME_EXE), "--precompile-status", dump_arg}, log, false);
+    pid_t pid = spawn_logged({game_exe(), "--precompile-status", dump_arg}, log, false);
     if (!pid) return PC_STATUS_UNKNOWN;  // (cannot ask it: do not start a precompile that would fail the same way)
     int st = 0;
     for (int i = 0; i < 300; i++) {  // (up to 30 s: a game-files walk from a slow disk)
@@ -1326,7 +1389,7 @@ static bool pc_start(bool then_play, bool fresh = false) {
     g_pc_t0 = SDL_GetTicks();
     std::string dump_arg = effective_dump_arg();
 #ifdef _WIN32
-    std::string exe = path("build/xcde.exe");
+    std::string exe = game_exe();
     std::string cmd = "\"" + exe + "\" --precompile \"" + dump_arg + "\"";
     std::wstring p = WPath(g_root) + L"\\build;C:\\msys64\\ucrt64\\bin;" + env_w(L"PATH");  // [portable] the folder's own DLLs first
     SetEnvironmentVariableW(L"PATH", p.c_str());
@@ -1369,7 +1432,7 @@ static bool pc_start(bool then_play, bool fresh = false) {
     pid_t pid = 0;
     int spawn_err = 0;
     { PcForce force(fresh);  // [review] the child gets XCDE_PRECOMPILE_FORCE=1; a failed spawn leaves the stamps alone
-      pid = spawn_logged({path(GAME_EXE), "--precompile", dump_arg}, path("build/last_precompile.log"), true);
+      pid = spawn_logged({game_exe(), "--precompile", dump_arg}, path("build/last_precompile.log"), true);
       spawn_err = errno; }  // (PcForce's destructor calls setenv/unsetenv and may replace the error)
     if (!pid) {
         g_status = std::string(T("No se pudo iniciar la precompilación (error ")) + strerror(spawn_err) + ")";
@@ -2012,7 +2075,7 @@ static void upd_notes_popup() {
     if (!ImGui::BeginPopupModal("##update_notes", NULL, ImGuiWindowFlags_NoSavedSettings)) return;
     ImGui::TextColored(monado_teal(), "%s", upd_latin1(g_upd_rel.title.empty() ? g_upd_rel.tag : g_upd_rel.title).c_str());
     ImGui::TextDisabled(g.ui_lang ? "Version %s - you have %s" : "Versión %s - tienes la %s",
-                        upd_plain(g_upd_rel.tag).c_str(), MONADO_VERSION);
+                        upd_display(g_upd_rel.tag).c_str(), upd_display(MONADO_VERSION).c_str());
     ImGui::Separator();
     static std::string shown_tag, notes;
     if (shown_tag != g_upd_rel.tag) { shown_tag = g_upd_rel.tag; notes = upd_plain_notes(g_upd_rel.notes, 12000); }
@@ -2042,9 +2105,9 @@ static void upd_banner() {
         ImGui::BeginChild("update_banner", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
         ImGui::AlignTextToFramePadding();
         ImGui::TextColored(monado_teal(), g.ui_lang ? "Monado %s is available" : "Monado %s ya está disponible",
-                           upd_plain(g_upd_rel.tag).c_str());
+                           upd_display(g_upd_rel.tag).c_str());
         ImGui::SameLine();
-        ImGui::TextDisabled(g.ui_lang ? "(you have %s)" : "(tienes la %s)", MONADO_VERSION);
+        ImGui::TextDisabled(g.ui_lang ? "(you have %s)" : "(tienes la %s)", upd_display(MONADO_VERSION).c_str());
         ImGui::SameLine();
         if (ImGui::Button(g.ui_lang ? "What's new" : "Novedades")) ImGui::OpenPopup("##update_notes");
         ImGui::SameLine();
@@ -2071,7 +2134,7 @@ static void upd_banner() {
 // (Home tab) the version, the startup setting and a manual check
 static void upd_section() {
     ImGui::SeparatorText(g.ui_lang ? "Updates" : "Actualizaciones");
-    ImGui::TextDisabled(g.ui_lang ? "This version: %s" : "Esta versión: %s", MONADO_VERSION);
+    ImGui::TextDisabled(g.ui_lang ? "This version: %s" : "Esta versión: %s", upd_display(MONADO_VERSION).c_str());
     if (ImGui::Checkbox(g.ui_lang ? "Check for updates when the launcher starts" : "Buscar actualizaciones al abrir el launcher",
                         &g_upd_auto)) upd_save();
     ImGui::SetItemTooltip("%s", g.ui_lang ? "Asks GitHub for the latest release (" MONADO_UPDATE_REPO "). Nothing is installed by itself." :
@@ -2259,8 +2322,8 @@ static void tab_diagnostics() {
     // [XCDE] environment variables for the game: NAME=VALUE rows, saved to xcde_env.ini and applied when PLAY starts (the game also reads the file itself: runtime/host/env_file.c)
     // the game (or the shader precompiler). Useful for the XCDE_* diagnostic switches (e.g. XCDE_RSC_PIXEL=1).
     ImGui::SeparatorText(T("Variables de entorno"));
-    ImGui::TextWrapped(T("Se pasan al juego al iniciar. Ejemplo: XCDE_RSC_PIXEL=1 (se aplica la próxima vez que pulses JUGAR)."));
-    ImGui::TextDisabled(T("Se guardan en xcde_env.ini (también puedes editarlas ahí). El juego también las lee al iniciarse sin el lanzador (un acceso directo de Steam)."));
+    ImGui::TextWrapped("%s", T("Se pasan al juego al iniciar. Ejemplo: XCDE_RSC_PIXEL=1 (se aplica la próxima vez que pulses JUGAR)."));
+    ImGui::TextDisabled("%s", T("Se guardan en xcde_env.ini (también puedes editarlas ahí). El juego también las lee al iniciarse sin el lanzador (un acceso directo de Steam)."));
     int focus_row = -1;  // (an existing blank row is reused instead of adding another one)
     bool env_changed = false;
     ImGui::BeginDisabled(g.nenv >= NENV);
@@ -2309,7 +2372,7 @@ static void tab_diagnostics() {
         apply_env();  // (the rows are status/precompile inputs: make the edit effective before the next action)
         pc_env_changed();
     }
-    if (!g.nenv) ImGui::TextDisabled(T("No hay variables de entorno."));
+    if (!g.nenv) ImGui::TextDisabled("%s", T("No hay variables de entorno."));
     bool bad_name = false;
     for (int i = 0; i < g.nenv; i++) if (g.env[i].name[0] && !env_name_valid(g.env[i].name)) bad_name = true;
     if (bad_name) ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s", T("Nombre no válido: usa letras, números y _ (sin empezar por un número)."));
@@ -2391,38 +2454,16 @@ static void tab_graphics() {
     xcde_vulkan_picker(selected_gpu, loader_api, &g.vulkan_api, g.ui_lang != 0);
     if (*gpu_error) ImGui::TextWrapped("%s", gpu_error);
     if (ImGui::Button(g.ui_lang ? "Refresh adapters" : "Actualizar adaptadores")) { free(adapters); adapters = nullptr; probed = false; }
-    ImGui::Checkbox(g.ui_lang ? "Restore heavy AMD volume effects" : "Restaurar efectos volumétricos pesados AMD", &g.gpu_keep_heavy);
-    {   // [XCDE][FSR3] GitHub #14: occlusion culling misresolves on AMD integrated GPUs (the floor-vanishing
-        // class of bug, oq_enabled in exec.c); automatic = off there, on elsewhere, overridable from here
+    {   // [XCDE] Occlusion culling override (oq_enabled in exec.c): automatic = on, overridable here
         // and from the in-game menu (xcde.ini occlusion = auto | off | on, read at startup).
-        static const char *occl_ui[] = {"Automático (AMD integrada: apagada)", "Desactivada", "Activada"};
-        static const char *occl_en[] = {"Automatic (AMD integrated: off)", "Off", "On"};
+        static const char *occl_ui[] = {"Automático (activada)", "Desactivada", "Activada"};
+        static const char *occl_en[] = {"Automatic (on)", "Off", "On"};
         int occl = g.occlusion == 0 ? 1 : g.occlusion == 1 ? 2 : 0;
-        if (monado_combo(g.ui_lang ? "Occlusion culling (may help FSR 3) (restart)" : "Culling por oclusión (puede ayudar a FSR 3) (al reiniciar)",
+        if (monado_combo(g.ui_lang ? "Occlusion culling (restart)" : "Culling por oclusión (al reiniciar)",
                          &occl, g.ui_lang ? occl_en : occl_ui, 3))
             g.occlusion = occl == 1 ? 0 : occl == 2 ? 1 : -1;
-        ImGui::SetItemTooltip(T("Resuelve lo que se ve tras el suelo / el suelo que desaparece con FSR 3 en algunas GPUs.\n"
-                                "Automático: solo lo apaga en las gráficas integradas AMD donde falla."));
-    }
-    {   // [XCDE] issue #7: confirmed on RDNA 3 (RX 7800 XT and Ryzen 8600G iGPU).
-        static const char *amd_ui[] = {"Automático (RDNA 3: activado)", "Desactivado", "Activado"};
-        static const char *amd_en[] = {"Automatic (RDNA 3: on)", "Off", "On"};
-        int fix = g.amd_fix == 0 ? 1 : g.amd_fix == 1 ? 2 : 0;
-        if (monado_combo(g.ui_lang ? "AMD flicker fix (restart)" : "Fix de parpadeo AMD (al reiniciar)",
-                         &fix, g.ui_lang ? amd_en : amd_ui, 3))
-            g.amd_fix = fix == 1 ? 0 : fix == 2 ? 1 : -1;
-        ImGui::SetItemTooltip(T("Puntos de color de 1-2 px en gráficas AMD RDNA 3 (issue #7).\n"
-                                "Automático: solo se activa en RDNA 3. Desactivado si te baja el rendimiento."));
-    }
-    {   // [XCDE] issue #25: long-session corruption. Conservative mode: no async render worker.
-        static const char *ss_ui[] = {"Automático (desactivado)", "Desactivado", "Activado"};
-        static const char *ss_en[] = {"Automatic (off)", "Off", "On"};
-        int ss = g.session_fix == 0 ? 1 : g.session_fix == 1 ? 2 : 0;
-        if (monado_combo(g.ui_lang ? "Long-session compatibility (restart)" : "Compatibilidad de sesión larga (al reiniciar)",
-                         &ss, g.ui_lang ? ss_en : ss_ui, 3))
-            g.session_fix = ss == 1 ? 0 : ss == 2 ? 1 : -1;
-        ImGui::SetItemTooltip(T("Evita que modelos y texturas se corrompan en partidas largas.\n"
-                                "Desactiva el hilo de render asíncrono (algo menos de rendimiento)."));
+        ImGui::SetItemTooltip("%s", T("Desactiva el culling por oclusión si desaparece el suelo o algún objeto con tu GPU/controlador.\n"
+                                "Automático: activado."));
     }
     ImGui::TextDisabled(g.ui_lang ? "GPU changes apply on next launch." : "Los cambios GPU se aplican al iniciar el juego.");
     }
@@ -2491,14 +2532,17 @@ static void tab_graphics() {
     ImGui::SeparatorText(T("Resolución y escalado"));
     ImGui::SetNextItemWidth(360 * g_scale);
     monado_combo(T("Resolución interna"), &g.res, TL(k_res_ui, 8).p, 8);
-    ImGui::TextDisabled(T("El juego original renderiza a 720p. Más resolución = imagen más nítida y más carga para la GPU."));
+    ImGui::TextDisabled("%s", T("El juego original renderiza a 720p. Más resolución = imagen más nítida y más carga para la GPU."));
     const char *ups[] = {"Bilineal (suave)", "AMD FSR 1.0 (nítido)", "AMD FSR 3.1 (temporal, cualquier GPU)",
                          "NVIDIA DLSS (temporal, GPU RTX)", "AMD FSR 4 Lite (temporal, nativo)"};
     const int nups = 5;  // [XCDE] T-FSR4-LITE: the native component (Linux and Windows)
     ImGui::SetNextItemWidth(320 * g_scale);
-    const char *up_preview = g.upscaler_auto ? (g.ui_lang ? "Automatic (DLSS on supported RTX)" : "Automático (DLSS en RTX compatible)") : T(ups[g.upscaler]);
+    const char *up_preview = g.upscaler_auto ? (g.ui_lang ? "Automatic (DLSS / FSR 4 / FSR 3 by GPU)" : "Automático (DLSS / FSR 4 / FSR 3 según la GPU)") : T(ups[g.upscaler]);
     if (monado_begin_combo(T("Escalado / antialiasing"), up_preview)) {
         if (ImGui::Selectable(g.ui_lang ? "Automatic (recommended)" : "Automático (recomendado)", g.upscaler_auto)) g.upscaler_auto = true;
+        // [XCDE] runtime/upscaler_policy.h decides at launch
+        ImGui::SetItemTooltip("%s", g.ui_lang ? "DLSS on NVIDIA RTX; FSR 4 on AMD RDNA 4, and on RDNA 2/3 and Intel Arc cards with 8 GB or more; FSR 3.1 on integrated GPUs and smaller cards." :
+            "DLSS en NVIDIA RTX; FSR 4 en AMD RDNA 4, y en RDNA 2/3 e Intel Arc con 8 GB o más; FSR 3.1 en GPU integradas y tarjetas menores.");
         for (int i = 0; i < nups; ++i) {
             ImGui::BeginDisabled(i == 3 && !dlss_candidate);
             if (ImGui::Selectable(T(ups[i]), !g.upscaler_auto && g.upscaler == i)) { g.upscaler_auto = false; g.upscaler = i; }
@@ -2522,7 +2566,7 @@ static void tab_graphics() {
 #endif
     if (!g.upscaler_auto && g.upscaler == 4) fp_section();  // [XCDE] FSR 4 Lite's model files (prepared on this PC)
     else if (dlss_candidate) ImGui::TextDisabled(g.ui_lang ? "DLSS runtime installed; GPU/driver checked on launch." : "DLSS instalado; la GPU/controlador se comprueba al iniciar.");
-    ImGui::SetItemTooltip(T("FSR 1.0: escalado espacial, solo cuando la resolución interna es menor que la ventana.\n"
+    ImGui::SetItemTooltip("%s", T("FSR 1.0: escalado espacial, solo cuando la resolución interna es menor que la ventana.\n"
                           "FSR 3.1 y DLSS: reconstrucción temporal - renderizan a menos resolución (según la calidad)\n"
                           "y reconstruyen la imagen de la ventana con varios frames: más FPS y bordes sin dientes.\n"
                           "Sustituyen al antialiasing temporal del juego. DLSS necesita una GPU NVIDIA RTX; si no\n"
@@ -2543,31 +2587,34 @@ static void tab_graphics() {
                             "Rendimiento (50 %)", "Ultra rendimiento (33 %)"};
         ImGui::SetNextItemWidth(320 * g_scale);
         monado_combo(T("Calidad del escalado"), &g.uquality, TL(uq, 5).p, 5);
-        ImGui::SetItemTooltip(T("Con 'Resolución interna' en 'Igual que la ventana': la resolución a la que se renderiza\n"
-                              "antes de reconstruir (porcentaje del lado de la ventana)."));
+        ImGui::SetItemTooltip("%s", T("Con FSR 3.1 o FSR 4, una escala fija (por ejemplo, 3x) define la resolución de salida.\n"
+                                      "La calidad define el porcentaje de esa resolución que se renderiza.\n"
+                                      "Con 'Igual que la ventana', la ventana define la salida (también para DLSS)."));
+#ifndef __linux__  // [XCDE] no frame generation on Linux (the runtime ignores frame_gen / cutscenes = 30fg there)
         ImGui::Checkbox(T("Generación de frames (FSR 3)"), &g.frame_gen);
-        ImGui::SetItemTooltip(T("Inserta un frame interpolado entre cada dos del juego en todo el juego: el doble de imágenes\n"
+        ImGui::SetItemTooltip("%s", T("Inserta un frame interpolado entre cada dos del juego en todo el juego: el doble de imágenes\n"
                               "por segundo (p. ej. FPS 30 -> 60 en pantalla). La de AMD: funciona con FSR 3.1 y con DLSS.\n"
                               "Añade algo de latencia. Se aplica al iniciar el juego."));
         ImGui::BeginDisabled(g.frame_gen);
         ImGui::Checkbox(T("Generación de frames solo en cinemáticas"), &g.cut_fg);
         ImGui::EndDisabled();
-        ImGui::SetItemTooltip(T("El juego va a tus FPS sin generación de frames; en las cinemáticas (donde el juego anima a\n"
+        ImGui::SetItemTooltip("%s", T("El juego va a tus FPS sin generación de frames; en las cinemáticas (donde el juego anima a\n"
                               "los personajes a 30) baja a 30 parejos y la generación las lleva a 60 en pantalla.\n"
                               "Pensado para jugar a 60 en un monitor de 60 Hz. Se aplica al iniciar el juego."));
+#endif
     } else {
-        ImGui::TextDisabled(T("Se aplica cuando la resolución interna es menor que la ventana."));
+        ImGui::TextDisabled("%s", T("Se aplica cuando la resolución interna es menor que la ventana."));
     }
     // [XCDE] One place per option, grouped as in Monado-Reborn: anti-aliasing, shadows, detail, effects, indicators.
     const bool en = g.ui_lang != 0;
     ImGui::SeparatorText("Antialiasing");
     ImGui::Checkbox(T("Antialiasing SMAA"), &g.smaa);
     ImGui::Checkbox(T("Antialiasing y desenfoque de movimiento del juego"), &g.game_blur);
-    ImGui::SetItemTooltip(T("El antialiasing temporal (TMAA), el desenfoque de movimiento y el del pelo que el juego\n"
+    ImGui::SetItemTooltip("%s", T("El antialiasing temporal (TMAA), el desenfoque de movimiento y el del pelo que el juego\n"
                           "aplica para los 720p de la Switch: a 1080p o más suavizan toda la imagen.\n"
                           "Desactivado: imagen nítida (combínalo con SMAA para los bordes)."));
     ImGui::Checkbox(T("Antialiasing temporal (TAA) del juego"), &g.taa);
-    ImGui::SetItemTooltip(T("Solo el TAA, sin tocar el desenfoque de movimiento ni el del pelo.\nDesactivado: quita el emborronado del TAA (combínalo con SMAA para los bordes)."));
+    ImGui::SetItemTooltip("%s", T("Solo el TAA, sin tocar el desenfoque de movimiento ni el del pelo.\nDesactivado: quita el emborronado del TAA (combínalo con SMAA para los bordes)."));
     ImGui::SeparatorText(en ? "Shadows" : "Sombras");
     monado_gfx_group(&g.graphics, gfx_ui_shadows, en, 260 * g_scale);
     ImGui::SeparatorText(en ? "Detail" : "Detalle");
@@ -2580,11 +2627,13 @@ static void tab_graphics() {
     monado_gfx_group(&g.graphics, gfx_ui_detail, en, 260 * g_scale);
     ImGui::SeparatorText(en ? "Effects" : "Efectos");
     ImGui::Checkbox(T("Profundidad de campo (desenfoque del juego)"), &g.dof);
-    ImGui::SetItemTooltip(T("El desenfoque de lo cercano y lo lejano que el juego aplica también en Switch.\n"
+    ImGui::SetItemTooltip("%s", T("El desenfoque de lo cercano y lo lejano que el juego aplica también en Switch.\n"
                           "Desactivado: toda la escena nítida (y algo menos de trabajo para la GPU)."));
     monado_gfx_group(&g.graphics, gfx_ui_effects, en, 260 * g_scale);
     ImGui::TextDisabled("%s", en ? "Original keeps the game's (and mods') own values. Also in F1 (live, except \"restart\")."
                                  : "Original conserva los valores del juego (y de los mods). También en F1 (en vivo, salvo \"al reiniciar\").");
+    ImGui::SeparatorText("HDR");
+    ImGui::Checkbox(en ? "Enable HDR" : "Activar HDR", &g.hdr_enabled);
     ImGui::SeparatorText(en ? "Indicators" : "Indicadores");
     {   // [XCDE] GitHub #39: off / simple (FPS + frame time) / detailed (frame-time graph, lows, GPU / CPU / memory)
         const char *modes_en[] = {"Off", "Simple", "Detailed"}, *modes_es[] = {"Desactivado", "Simple", "Detallado"};
@@ -2607,12 +2656,12 @@ static void tab_graphics() {
     ImGui::Checkbox(T("Mostrar FPS en la barra de título"), &g.show_fps);
     ImGui::SeparatorText(T("Velocidad"));
     ImGui::Checkbox(T("V-Sync (con 30 / 60 FPS)"), &g.vsync);
-    ImGui::SetItemTooltip(T("Cada imagen se muestra exactamente una vez, sincronizada con la pantalla: movimiento\n"
+    ImGui::SetItemTooltip("%s", T("Cada imagen se muestra exactamente una vez, sincronizada con la pantalla: movimiento\n"
                           "fluido (sin imágenes repetidas o saltadas). Con más de 60 FPS o sin límite no se aplica."));
     static const char *cut_ui[] = {"Como el resto del juego", "30 estables (como en Switch)"};
     ImGui::SetNextItemWidth(320 * g_scale);
     monado_combo(T("Cinemáticas"), &g.cutscenes, TL(cut_ui, 2).p, 2);
-    ImGui::SetItemTooltip(T("Como el resto del juego: las cinemáticas en tiempo real se animan suavemente a tus FPS.\n"
+    ImGui::SetItemTooltip("%s", T("Como el resto del juego: las cinemáticas en tiempo real se animan suavemente a tus FPS.\n"
                           "30 estables: las cinemáticas van a 30 parejos como en Switch (con V-Sync en un monitor\n"
                           "de 60 Hz cada imagen dura exactamente dos refrescos).\n"
                           "Con 'Generación de frames solo en cinemáticas' también van a 30, con generación encima."));
@@ -2642,7 +2691,7 @@ static void tab_controls() {
         ImGui::TextColored(ImVec4(1, 0.8f, 0.2f, 1), T("Pulsa %s para \"%s\"... (%d s, Supr = ninguna)"),
                            cap_dev == 1 ? T("un botón del mando") : T("una tecla o un botón del ratón"), T(k_names[cap_slot]), left);
     } else {
-        ImGui::TextDisabled(T("Haz clic en una asignación y pulsa la tecla, botón del ratón o del mando nuevo. Si ya estaba en uso, se intercambian."));
+        ImGui::TextDisabled("%s", T("Haz clic en una asignación y pulsa la tecla, botón del ratón o del mando nuevo. Si ya estaba en uso, se intercambian."));
     }
     if (ImGui::Button(T("Restaurar teclado"))) for (int i = 0; i < NACT; i++) g.key[i] = k_def_key[i], g.key2[i] = k_def_key2[i];
     ImGui::SameLine();
@@ -2655,16 +2704,16 @@ static void tab_controls() {
         pad_name=name ? name : ""; SDL_free(ids); pad_at=SDL_GetTicks();
     }
     if (!pad_name.empty()) ImGui::Text(T("   Mando conectado: %s"),pad_name.c_str());
-    else ImGui::TextDisabled(T("   (ningún mando detectado)"));
+    else ImGui::TextDisabled("%s", T("   (ningún mando detectado)"));
     ImGui::Checkbox(T("Cambiar de personaje como en Xenoblade 3 (mantén L2 y pulsa L1 / R1: el de arriba / abajo; F2)"), &g.party_switch);
-    ImGui::SetItemTooltip(T("Pasa el control al siguiente miembro del grupo, en el campo y en combate. Cada uno se queda\n"
+    ImGui::SetItemTooltip("%s", T("Pasa el control al siguiente miembro del grupo, en el campo y en combate. Cada uno se queda\n"
                           "donde está y conserva sus recargas de artes; el anterior pasa a la IA. No funciona en menús ni\n"
                           "escenas, y en combate salta a los miembros caídos."));
     ImGui::Checkbox(T("Ranura de gema Paso Veloz dedicada (Cambiar equipo, a la derecha de las botas)"), &g.quickstep_slot);
-    ImGui::SetItemTooltip(T("Cada personaje tiene una ranura extra solo para una gema Paso Veloz que ya tengas.\n"
+    ImGui::SetItemTooltip("%s", T("Cada personaje tiene una ranura extra solo para una gema Paso Veloz que ya tengas.\n"
                           "Se guarda con cada partida (en una carpeta oculta junto a la partida). Actívalo antes de jugar."));
     ImGui::Checkbox(T("Vibración del mando"), &g.rumble);  // [XCDE] the game's vibration -> SDL gamepad rumble
-    ImGui::SetItemTooltip(T("Activa el motor del mando cuando el juego manda vibración (por ejemplo en combate).\n"
+    ImGui::SetItemTooltip("%s", T("Activa el motor del mando cuando el juego manda vibración (por ejemplo en combate).\n"
                             "También se puede cambiar dentro del juego, en el menú, pestaña Controles."));
     {
         static const char *ic_ui[] = {"Automático (el mando conectado; sin mando, teclado)", "Switch", "Xbox", "PlayStation",
@@ -2675,14 +2724,14 @@ static void tab_controls() {
         if ((ic == 2 || ic == 3) && !exists((std::string("mods/") + k_icon_mod[ic - 2] + "/romfs").c_str()))  // (4: keyboard, no pack)
             ImGui::TextColored(ImVec4(1, 0.6f, 0.2f, 1), T("Falta el pack: descarga \"%s\" de GameBanana y pon su carpeta romfs en mods\\%s"),
                                ic == 2 ? "Xbox control layout" : "PS5 DualSense control layout", k_icon_mod[ic - 2]);
-        ImGui::SetItemTooltip(T("Xbox / PlayStation: packs de iconos de CompC (GameBanana). Teclado: el juego dibuja en cada\n"
+        ImGui::SetItemTooltip("%s", T("Xbox / PlayStation: packs de iconos de CompC (GameBanana). Teclado: el juego dibuja en cada\n"
                               "icono la tecla asignada a ese botón (también ratón). Se aplica al iniciar el juego."));
     }
     {
         static const char *ml_ui[] = {"No", "Manteniendo el botón derecho", "Siempre"};
         ImGui::SetNextItemWidth(260 * g_scale);
         monado_combo(T("Cámara con el ratón"), &g.mouse_look, TL(ml_ui, 3).p, 3);
-        ImGui::SetItemTooltip(T("Siempre: el ratón mueve la cámara directamente y el cursor queda oculto dentro del juego.\n"
+        ImGui::SetItemTooltip("%s", T("Siempre: el ratón mueve la cámara directamente y el cursor queda oculto dentro del juego.\n"
                               "F1 (menú) o Alt+Tab lo liberan; al mover el ratón sobre el juego vuelve a capturarse."));
     }
     ImGui::BeginDisabled(!g.mouse_look);
@@ -2694,7 +2743,7 @@ static void tab_controls() {
     ImGui::EndDisabled();
     ImGui::SetNextItemWidth(140 * g_scale);
     ImGui::SliderInt(T("Zona muerta de los sticks (%)"), &g.stick_deadzone, 0, 30);
-    ImGui::SetItemTooltip(T("Para un mando con drift (el personaje o la cámara se mueven solos): esa parte del recorrido\n"
+    ImGui::SetItemTooltip("%s", T("Para un mando con drift (el personaje o la cámara se mueven solos): esa parte del recorrido\n"
                           "del stick cuenta como centrada. 0 = sin cambios (el juego ya tiene la suya)."));
     if (ImGui::CollapsingHeader(g.ui_lang ? "Overlay, Party Switch, Screenshot & HUD Hotkeys" : "Atajos de menú, cambio de personaje, captura y HUD")) {
         auto hk_combo = [](const char *label, int *sc, int fb, bool allow_none, bool en) {
@@ -2703,7 +2752,11 @@ static void tab_controls() {
                 for (int i = allow_none ? 0 : 1; i < XCDE_HOTKEY_COUNT; i++) {
                     const char *txt = i == 0 ? (en ? "None" : "Ninguna") : xcde_hotkey_choices[i].label;
                     bool sel = (*sc == xcde_hotkey_choices[i].scancode);
+                    const int *const all[] = {&g.hotkey_menu, &g.hotkey_party, &g.hotkey_screenshot,
+                                              &g.hotkey_hud_config, &g.hotkey_hud};
+                    ImGui::BeginDisabled(xcde_hotkey_taken(xcde_hotkey_choices[i].scancode, sc, all, 5));
                     if (ImGui::Selectable(txt, sel)) *sc = xcde_hotkey_choices[i].scancode;
+                    ImGui::EndDisabled();
                     if (sel) ImGui::SetItemDefaultFocus();
                 }
                 ImGui::EndCombo();
@@ -2716,9 +2769,10 @@ static void tab_controls() {
         hk_combo(en ? "Party switch key" : "Tecla cambio de personaje", &g.hotkey_party, XCDE_KEY_F2, true, en);
         ImGui::SameLine();
         hk_combo(en ? "Screenshot key" : "Tecla captura de pantalla", &g.hotkey_screenshot, XCDE_KEY_F12, true, en);
+        hk_combo(en ? "HUD Scaling menu key" : "Tecla del menú de escala del HUD", &g.hotkey_hud_config, XCDE_KEY_F3, true, en);
         hk_combo(en ? "Toggle field HUD key" : "Tecla ocultar/mostrar HUD", &g.hotkey_hud, XCDE_KEY_F4, true, en);
     }
-    ImGui::TextDisabled(T("Artes 1-8 y talento: en combate seleccionan el arte de ese hueco de la paleta y lo usan."));
+    ImGui::TextDisabled("%s", T("Artes 1-8 y talento: en combate seleccionan el arte de ese hueco de la paleta y lo usan."));
     if (ImGui::BeginTable("binds", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_ScrollY,
                           ImVec2(0, ImGui::GetContentRegionAvail().y))) {
         ImGui::TableSetupColumn(T("Acción (botón de Switch)"), ImGuiTableColumnFlags_WidthFixed, 220 * g_scale);
@@ -2744,9 +2798,9 @@ static void tab_controls() {
                 snprintf(lbl, sizeof lbl, "%s##p", cap_dev == 1 && cap_slot == i ? "..." : T(k_pad_label[g.pad[i]]));
                 if (ImGui::Button(lbl, ImVec2(-1, 0))) { cap_dev = 1; cap_slot = i; cap_since = SDL_GetTicks(); cap_until = cap_since + 5000; }
             } else if (i < NSTICK) {
-                ImGui::TextDisabled(T("(stick del mando)"));
+                ImGui::TextDisabled("%s", T("(stick del mando)"));
             } else if (i < NACT - 2) {
-                ImGui::TextDisabled(T("(cruceta + A)"));
+                ImGui::TextDisabled("%s", T("(cruceta + A)"));
             } else {
                 ImGui::TextDisabled(i == NACT - 2 ? "(L2 + L1)" : "(L2 + R1)");
             }
@@ -2773,12 +2827,12 @@ static void tab_cheats() {
     int rsi = g.run_speed >= 1.75f ? 2 : g.run_speed >= 1.25f ? 1 : 0;
     ImGui::SetNextItemWidth(340 * g_scale);
     if (monado_combo(T("Velocidad al correr"), &rsi, TL(rs_ui, 3).p, 3)) g.run_speed = rs_val[rsi];
-    ImGui::SetItemTooltip(T("Multiplica la velocidad del personaje controlado (también en combate). El juego sigue\n"
+    ImGui::SetItemTooltip("%s", T("Multiplica la velocidad del personaje controlado (también en combate). El juego sigue\n"
                             "resolviendo el suelo y las colisiones; las animaciones mantienen su ritmo original.\n"
                             "También se puede cambiar dentro del juego, en el menú, pestaña Trucos."));
     // [XCDE] Monado II cheats, with the F1 menu's own controls (runtime/ui/cheats_controls.h): Combat, Rewards and
     // Exploration. live = false: the game is not running, so they apply at the next launch.
-    monado_cheat_controls(&g.cheats, g.ui_lang != 0, false);
+    monado_cheat_controls(&g.cheats, g.ui_lang != 0);
     ImGui::TextWrapped("%s", g.ui_lang ? "You can also change them in the F1 menu during play, where they apply at once."
                                        : "También puedes cambiarlos en el menú F1 durante la partida, donde se aplican al momento.");
 }
@@ -3011,7 +3065,7 @@ static void tab_mods() {
     for (size_t i = 0; i < g_mods.size(); i++)
         if (g_mods[i].present && !is_icon_mod(g_mods[i].name)) visible.push_back(i);
     if (visible.empty()) {
-        ImGui::TextDisabled(T("No hay mods instalados."));
+        ImGui::TextDisabled("%s", T("No hay mods instalados."));
         return;
     }
     for (size_t vi = 0; vi < visible.size(); vi++) {
@@ -3079,7 +3133,7 @@ static void tab_audio() {
     ImGui::SeparatorText(T("Idioma del juego"));
     ImGui::SetNextItemWidth(260 * g_scale);
     monado_combo(T("Idioma"), &g.lang, TL(k_lang_ui, 10).p, 10);
-    ImGui::TextDisabled(T("Textos del juego. Solo los idiomas que incluya tu copia; si uno falla, vuelve a Inglés."));
+    ImGui::TextDisabled("%s", T("Textos del juego. Solo los idiomas que incluya tu copia; si uno falla, vuelve a Inglés."));
 }
 
 // [XCDE] start-up trace (build/launcher.log) and a visible error instead of a silent exit: a PC where the launcher "did
@@ -3225,6 +3279,7 @@ int main(int argc, char **argv) {
     const char *base = SDL_GetBasePath();
     g_root = base ? base : ".";
     while (!g_root.empty() && (g_root.back() == '/' || g_root.back() == '\\')) g_root.pop_back();
+    g_exe_dir = g_root;
 #ifndef _WIN32
     if (g_root.size() > 6 && g_root.compare(g_root.size() - 6, 6, "/linux") == 0) g_root.resize(g_root.size() - 6);  // build/linux/
 #endif
@@ -3250,7 +3305,7 @@ int main(int argc, char **argv) {
     llog("launcher start, root %s", g_root.c_str());
     load();
     check_game_version();  // [XCDE] GitHub #18: refuse launching on another game version's files
-    if (!shot && !force_launcher && g.skip_launcher && exists("targets/exefs/main") && exists(GAME_EXE) &&
+    if (!shot && !force_launcher && g.skip_launcher && exists("targets/exefs/main") && have_game_exe() &&
         !*g_mismatch_desc && gc_ready()) {
         llog("skip_launcher enabled and gamebuild ready: starting game directly");
         launch_game_process();
@@ -3316,7 +3371,7 @@ int main(int argc, char **argv) {
     if (!shot && g_upd_auto && upd_is_release_build() && !from_recomplauncher) upd_start(false);
     if (shot && argc>4 && !strcmp(argv[4],"es")) g.ui_lang=0;
     bool have_game = dump_is_valid(effective_dump_dir());
-    bool have_exe = exists(GAME_EXE);
+    bool have_exe = have_game_exe();
     bool run = true, launched = false;
     Cfg saved_cfg; memcpy(&saved_cfg,&g,sizeof g);
     // [review] The status probe and the precompile child read xcde.ini, not the in-memory settings: a changed GPU policy
@@ -3424,7 +3479,7 @@ int main(int argc, char **argv) {
         ImGui::Separator();
         int frame_pc_status = pc_status();  // (the central backoff keeps a slow UNKNOWN probe from freezing every frame)
         if (!have_game) ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s", T("Faltan los archivos del juego en targets/ (exefs y romfs de tu copia)."));
-        else if (!have_exe) ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s", T("Falta build/xcde.exe (compila el juego primero)."));
+        else if (!have_exe) ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), T("Falta %s (compila el juego primero)."), GAME_EXE);
         else if (*g_mismatch_desc) ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), g.ui_lang ?
             "The game files in targets\\exefs\\%s are from another game version (their build id is %s).\n"
             "This build only works with the game version inside this package (build id %s). Restore the\n"

@@ -304,16 +304,17 @@ static uint8_t tex_scalable(const NvnTexture *t) {
     return 0;
 }
 // [XCDE] Cap scaling on sub-full-res 16:9 post-process targets (<= 640x360: bloom, SSAO/TSSAO, godrays, SSR, DoF blur).
-// At 4K (3x) these low-frequency passes otherwise run at 9x pixel count (~30% of total GPU time on RADV). Default cap
-// 1.25x for half-res (<=640x360) and 1.0x for quarter-res (<=320x180) keeps full-res 1280x720 scene/G-buffer/lighting/UI
-// at native 4K while cutting heavy volumetric/blur fillrate. XCDE_SUBRES_SCALE_CAP=0 / XCDE_QRES_SCALE_CAP=0 restore uncapped.
-// [XCDE] T-ORB-EDGE: the "Effects resolution" option (graphics_options.h) High raises the half-res cap to 2x (read once:
-// the targets are sized at creation, so it applies at the next start); the environment variable still wins.
+// [XCDE] T283: Half-res (<=640x360) defaults to a 2.0x integer cap (1280x720): avoids the coarse fractional-scale
+// shadow/grass haloing and flicker seen at 1.25x while keeping 4K half-res pixel count at 44% of uncapped.
+// Quarter-res (<=320x180) defaults to a 1.0x cap so Original Bloom and quarter-res post stay fast at 4K; Enhanced Bloom
+// overrides target_scale() directly. XCDE_SUBRES_SCALE_CAP and XCDE_QRES_SCALE_CAP override these defaults (0 = uncapped).
+// (Merge of upstream v21.0.0-pre1: this 2x default is what custom's T-ORB-EDGE "Effects resolution" High gave, so the
+// option no longer changes the cap.)
 static float subres_scale_cap(void) {
     static float cap = -1.0f;
     if (cap < 0.0f) {
         const char *e = getenv("XCDE_SUBRES_SCALE_CAP");
-        cap = e ? strtof(e, NULL) : g_settings.graphics.value[GFX_EFFECTS_RES] == GFX_EFFECTS_HIGH ? 2.0f : 1.25f;
+        cap = e ? strtof(e, NULL) : 2.0f;
         if (cap < 0.0f) cap = 0.0f;
         LOG("[vk] sub-res post-process scale cap: %.2fx%s\n", cap, cap == 0.0f ? " (uncapped)" : "");
     }
@@ -330,7 +331,17 @@ static float qres_scale_cap(void) {
     return cap;
 }
 // the scale a scalable target is allocated at (now)
-static void target_scale(const TexBackend *b, float *sx, float *sy) {
+// [XCDE] T283: Known bloom targets follow the live Enhanced choice.
+bool vk_bloom_half_res(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *option = getenv("XCDE_BLOOM_HALF_RES");
+        enabled = !getenv("LARECOMP_NO_SCALE") && (!option || atoi(option) != 0);
+    }
+    return enabled && xcde_graphics_bloom_enhanced();
+}
+
+static void target_base_scale(const TexBackend *b, float *sx, float *sy) {
     if (b->scalable == 2) { *sx = *sy = fminf(g_rs_x, g_rs_y); return; }
     if (b->scalable == 3 || b->scalable == 4) {
         float cap = b->scalable == 4 ? qres_scale_cap() : subres_scale_cap();
@@ -343,6 +354,24 @@ static void target_scale(const TexBackend *b, float *sx, float *sy) {
     }
     *sx = b->scalable ? g_rs_x : 1;
     *sy = b->scalable ? g_rs_y : 1;
+}
+
+static void target_scale(const TexBackend *b, float *sx, float *sy) {
+    if (b->bloom_target && vk_bloom_half_res()) {
+        *sx = 2.0f * g_rs_x;
+        *sy = 2.0f * g_rs_y;
+        return;
+    }
+    target_base_scale(b, sx, sy);
+}
+
+// [XCDE] T284: Derive the Enhanced Bloom filter grid from the uncapped render scale (ratio = 2.0 to half-res)
+// so capping quarter-res targets for Original Bloom does not inflate Enhanced Bloom's downsample tap count.
+void vk_bloom_reference_extent(const NvnTexture *t, float extent[2]) {
+    const TexBackend *b = t->backend;
+    if (!b || !b->bloom_target || !vk_bloom_half_res()) return;
+    extent[0] = fmaxf(1.0f, roundf(t->width * g_rs_x));
+    extent[1] = fmaxf(1.0f, roundf(t->height * g_rs_y));
 }
 
 bool renderer_texture_first_write(NvnTexture *t) {
@@ -393,7 +422,7 @@ bool renderer_texture_presented(NvnTexture *t) {
 
 void renderer_texture_scale(NvnTexture *t, float *sx, float *sy) {
     TexBackend *b = t ? (TexBackend *)t->backend : NULL;
-    if (b && b->scalable) { *sx = b->sx; *sy = b->sy; }
+    if (b && (b->scalable || b->bloom_target)) { *sx = b->sx; *sy = b->sy; }
     else { *sx = 1; *sy = 1; }
 }
 
@@ -431,8 +460,8 @@ static void layout_stage_access(VkImageLayout l, bool src, VkPipelineStageFlags2
                   : (VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
         return;
     case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
-        *st = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        *st = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
+              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         *ac = src ? VK_ACCESS_2_NONE : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
         return;
     case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
@@ -533,11 +562,34 @@ static bool is_int_format(VkFormat f) {
 }
 
 static void tex_bytes_add(TexBackend *b, int sign);
+static bool hdr_float_input_target(const NvnTexture *t) {
+    return t->addr == 0x7311254000ull && t->format == 0x3f &&
+           t->width == 1280 && t->height == 720 && t->target == 1 &&
+           t->levels <= 1 && t->samples <= 1 && (t->flags & 0xc) == 0xc;
+}
+
+static bool hdr_float_input_wanted(const NvnTexture *t) {
+    if (!hdr_float_input_target(t)) return false;
+    extern int vk_hdr_input_pair_mode(void);
+    static int float_input = -1;
+    if (float_input < 0) {
+        const char *value = getenv("XCDE_HDR_FLOAT_INPUT");
+        float_input = !value || atoi(value) != 0;
+    }
+    int pair_mode = vk_hdr_input_pair_mode();
+    return (pair_mode < 0 ? float_input : pair_mode) &&
+        format_supports(VK_FORMAT_R16G16B16A16_SFLOAT,
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+            VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT);
+}
+
 static void create_image(NvnTexture *t, TexBackend *b, bool for_render) {
     VkFmt mf = fmt_of(t->format);
     target_scale(b, &b->sx, &b->sy);
     uint32_t tw = t->width ? t->width : 1, th = t->height ? t->height : 1;
-    if (b->scalable) {
+    if (b->scalable || b->bloom_target) {
         tw = (uint32_t)lroundf(tw * b->sx); th = (uint32_t)lroundf(th * b->sy);
         if (tw < 1) tw = 1;
         if (th < 1) th = 1;
@@ -567,6 +619,8 @@ static void create_image(NvnTexture *t, TexBackend *b, bool for_render) {
         if (!(seen & samples)) { seen |= samples; LOG("[vk] multisampled image: %u samples (%ux%u fmt 0x%x)\n", samples, t->width, t->height, t->format); }
     }
     VkFormat vf = mf.vf;
+    if (for_render && hdr_float_input_wanted(t))
+        vf = VK_FORMAT_R16G16B16A16_SFLOAT;
     VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     b->astc_bw = b->astc_bh = 0;
     if (!format_supports(vf, need)) {
@@ -654,6 +708,9 @@ static void create_image(NvnTexture *t, TexBackend *b, bool for_render) {
         depthfmt = false;
     }
     b->format = vf;
+    if (t->format == 0x3f && vf == VK_FORMAT_R16G16B16A16_SFLOAT)
+        LOG("[hdr] pre-tone-map scene addr %llx allocated in RGBA16F (%ux%u)\n",
+            (unsigned long long)t->addr, tw, th);
     tex_bytes_add(b, 1);
     b->width = tw; b->height = th; b->depth = depth; b->layers = layers; b->levels = levels; b->samples = samples;
     b->aspect = depthfmt ? aspect_of(t->format) : VK_IMAGE_ASPECT_COLOR_BIT;
@@ -755,10 +812,12 @@ static void live_remove(TexBackend *b) {
 }
 
 static TexBackend *shared_backend(NvnTexture *t) { return xcde_texture_index_find(&address_index,g_live,t); }
-static void resize_backend_if_needed(NvnTexture *t, TexBackend *b, bool for_render) {
+static void resize_backend_if_needed(NvnTexture *t, TexBackend *b, bool for_render, bool refresh_format) {
     float wx, wy;
     target_scale(b, &wx, &wy);
-    if (!b->scalable || (b->sx == wx && b->sy == wy)) return;
+    bool change_format = refresh_format && b->gpu_owned && hdr_float_input_target(t) &&
+        ((b->format == VK_FORMAT_R16G16B16A16_SFLOAT) != hdr_float_input_wanted(t));
+    if (b->sx == wx && b->sy == wy && !change_format) return;
     TexBackend old = *b;
     views_forget(b);
     tex_bytes_add(b, -1);
@@ -777,7 +836,7 @@ static void resize_backend_if_needed(NvnTexture *t, TexBackend *b, bool for_rend
     bool blit_src = old.image && format_supports(old.format, VK_FORMAT_FEATURE_BLIT_SRC_BIT);
     bool blit_dst = b->image && format_supports(b->format, VK_FORMAT_FEATURE_BLIT_DST_BIT);
     bool lin_ok = old.image && format_supports(old.format, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
-    XcdeTexResizePlan plan = xcde_tex_plan_resize(&od, &nd, preserve != 0, blit_src, blit_dst, lin_ok);
+    XcdeTexResizePlan plan = xcde_tex_plan_resize(&od, &nd, preserve != 0 || change_format, blit_src, blit_dst, lin_ok);
     if (plan.invalidate_upload) {
         b->uploaded = false;
         b->checked_frame = 0;
@@ -810,10 +869,17 @@ static void resize_backend_if_needed(NvnTexture *t, TexBackend *b, bool for_rend
     }
     if (old.image || old.mem) defer((Dead){.img = old.image, .mem = old.mem});
 }
+void vk_hdr_input_refresh_format(void) {
+    for (int i = 0; i < g_nlive; i++) {
+        NvnTexture *t = g_live[i];
+        if (hdr_float_input_target(t) && t->backend)
+            resize_backend_if_needed(t, t->backend, false, true);
+    }
+}
 static TexBackend *tex_backend(NvnTexture *t, bool for_render) {
     TexBackend *b = t->backend;
     if (b) {
-        resize_backend_if_needed(b->reg ? g_live[b->reg - 1] : t, b, for_render);
+        resize_backend_if_needed(b->reg ? g_live[b->reg - 1] : t, b, for_render, false);
         return b;
     }
     // [XCDE] NVN lets several texture objects describe the same storage (a stencil-mode texture over a depth-stencil
@@ -828,7 +894,7 @@ static TexBackend *tex_backend(NvnTexture *t, bool for_render) {
             static int nlog;
             if (nlog++ < 20) LOG("[vk] texture %p shares the image of %p (addr %llx, %ux%u fmt %#x / %#x)\n", (void *)t, (void *)o,
                                  (unsigned long long)t->addr, t->width, t->height, t->format, o->format);
-            resize_backend_if_needed(o, ob, for_render);
+            resize_backend_if_needed(o, ob, for_render, false);
             return ob;
         }
     }
@@ -839,6 +905,11 @@ static TexBackend *tex_backend(NvnTexture *t, bool for_render) {
     t->backend = b;
     live_add(t, b);
     return b;
+}
+
+void vk_tag_bloom_target(NvnTexture *t) {
+    TexBackend *b = tex_backend(t, true);
+    b->bloom_target = true;
 }
 
 void backend_texture_destroyed(NvnTexture *t) {
@@ -1162,15 +1233,40 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
             t->height, t->format, t->layout.levels, t->layout.layers, (prof_tex_full_bytes - h0) / 1048576.0, b->astc_bw != 0,
             up_wc_ns / 1e6, up_hash_ns / 1e6, up_cmd_ns / 1e6, up_tr_ns / 1e6, up_cp_ns / 1e6, (unsigned)t->flags, (unsigned long long)t->stride);
 }
+static bool texture_upload_exact(void) {
+    static int exact = -1;  // XCDE_TEX_EXACT=1: every texture every frame, full hash (T122 experiments)
+    if (exact < 0) exact = getenv("XCDE_TEX_EXACT") != NULL;
+    return exact;
+}
+
+static bool texture_upload_due(const TexBackend *b, uint64_t frame) {
+    if (!b->uploaded) return true;
+    if (b->checked_frame == frame) return false;
+    if (texture_upload_exact() || b->dynamic) return true;
+    uint64_t mask = (b->up_changes == 0 && frame - b->first_up_frame >= 120) ? 31ull : 7ull;
+    return !((frame + ((uintptr_t)b >> 6)) & mask);
+}
+
+uint32_t vk_tex_memo_next_frame(const TexBackend *b, uint64_t frame) {
+    if (!b) return (uint32_t)frame + 1u;
+    if (b->pending_rgba) return (uint32_t)frame;
+    if (b->gpu_owned) return (uint32_t)frame + 64u;
+    if (!b->uploaded || b->dynamic || texture_upload_exact()) return (uint32_t)frame + 1u;
+    uint64_t mask = (b->up_changes == 0 && frame - b->first_up_frame >= 120) ? 31ull : 7ull;
+    uint64_t rem = (mask + 1ull) - ((frame + ((uintptr_t)b >> 6)) & mask);
+    return (uint32_t)(frame + rem);
+}
+
+bool vk_texture_sample_ready(const TexBackend *b) {
+    return b->uploaded && !b->pending_rgba && !dz_nchecks && !texture_upload_due(b, vk_frame_counter());
+}
+
 static void upload_texture_(NvnTexture *t, TexBackend *b) {
     if (b->gpu_owned) vk_feedback_write_boundary();
     if (!t->addr || t->target == 10) return;
     if (dz_nchecks) dz_check_poll();  // (XCDE_DZ_CHECK)
     uint64_t frame = vk_frame_counter();
-    if (b->uploaded && b->checked_frame == frame) return;
-    static int exact = -1;  // XCDE_TEX_EXACT=1: every texture every frame, full hash (T122 experiments)
-    if (exact < 0) exact = getenv("XCDE_TEX_EXACT") != NULL;
-    if (!exact && b->uploaded && !b->dynamic && ((frame + ((uintptr_t)b >> 6)) & 7)) return;
+    if (!texture_upload_due(b, frame)) return;
     const FormatInfo *fi = t->layout.fmt;
     if (!fi || !fi->bpb) return;
     uint64_t total = b->total_size;
@@ -1184,7 +1280,7 @@ static void upload_texture_(NvnTexture *t, TexBackend *b) {
     if (full_hash_budget_frame != frame) { full_hash_budget_frame = frame; full_hash_budget = 512 << 10; }
     const uint8_t *mem = (const uint8_t *)(uintptr_t)t->addr;
     static int always_full = -1;
-    if (always_full < 0) always_full = getenv("LARECOMP_TEX_FULLHASH") || exact ? 1 : 0;
+    if (always_full < 0) always_full = getenv("LARECOMP_TEX_FULLHASH") || texture_upload_exact();
     bool full = b->dynamic || !b->uploaded || always_full;
     static int64_t periodic_frames = -1;
     if (periodic_frames < 0) { const char *e = getenv("XCDE_TEX_PERIODIC"); periodic_frames = e ? atoll(e) : 600; }
@@ -1429,6 +1525,8 @@ void renderer_upload_rgba(NvnTexture *t, const void *rgba, uint32_t w, uint32_t 
     b->pending_rgba = copy;
     b->pending_w = w; b->pending_h = h; b->pending_stride = stride;
     b->gpu_owned = true;
+    extern uint32_t vk_view_gen;
+    vk_view_gen++;
     pthread_mutex_unlock(&pending_lock);
 }
 
@@ -1617,13 +1715,15 @@ VkImageView vk_view(NvnTexture *t, const NvnTextureView *v, bool has_view, bool 
         const uint8_t *s = v && (v->setmask & 8) ? v->swizzle : t->swizzle;
         uint8_t c[4];
         for (int i = 0; i < 4; i++) c[i] = s[i] <= 5 ? s[i] : (uint8_t)(2 + i);
+        bool alpha_one = fmt_of(t->format).alpha_one ||
+                         (t->format == 0x3f && b->format == VK_FORMAT_R16G16B16A16_SFLOAT);
         if (c[0] || c[1] || c[2] || c[3]) {  // never set: identity
-            if (fmt_of(t->format).alpha_one)
+            if (alpha_one)
                 for (int i = 0; i < 4; i++) if (c[i] == 5) c[i] = 1;
             // NVN swizzle 0 zero, 1 one, 2..5 r,g,b,a == VkComponentSwizzle - 1
             sw = (VkComponentMapping){(VkComponentSwizzle)(c[0] + 1), (VkComponentSwizzle)(c[1] + 1), (VkComponentSwizzle)(c[2] + 1),
                                       (VkComponentSwizzle)(c[3] + 1)};
-        } else if (fmt_of(t->format).alpha_one) {
+        } else if (alpha_one) {
             sw.a = VK_COMPONENT_SWIZZLE_ONE;
         }
     }

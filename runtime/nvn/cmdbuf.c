@@ -340,7 +340,7 @@ NVN(nvnCommandBufferBindStorageBuffer) {
     memcpy(r->extra, &s.x[3], 16);
 }
 // (cmd, stage, first, count, const handle*)
-NVN(nvnCommandBufferBindTextures) {
+static void bind_textures(Cpu *c) {
     NvnCmdBuf *cb = cb_of(A(0));
     uint32_t stg = (uint32_t)A(1), first = (uint32_t)A(2), cnt = (uint32_t)A(3);
     const uint64_t *src = (const uint64_t *)(uintptr_t)A(4);
@@ -354,7 +354,7 @@ NVN(nvnCommandBufferBindTextures) {
     }
     record_copy(c, CMD_BIND_TEXTURES, 4, cnt * 8);
 }
-NVN(nvnCommandBufferBindTexture) {
+static void bind_texture(Cpu *c) {
     Snap s = snap(c);
     NvnCmdBuf *cb = cb_of(s.x[0]);
     if (s.x[1] < 6 && s.x[2] < 32 && cmdbuf_elide_on()) {
@@ -367,6 +367,8 @@ NVN(nvnCommandBufferBindTexture) {
     r->x[0] = s.x[1]; r->x[1] = s.x[2]; r->x[2] = 1;
     memcpy(r->extra, &s.x[3], 8);
 }
+NVN(nvnCommandBufferBindTextures) { bind_textures(c); }
+NVN(nvnCommandBufferBindTexture) { bind_texture(c); }
 NVN(nvnCommandBufferBindImages) { record_copy(c, CMD_BIND_IMAGES, 4, (uint32_t)A(3) * 8); }
 NVN(nvnCommandBufferBindImage) {
     Snap s = snap(c);
@@ -374,13 +376,8 @@ NVN(nvnCommandBufferBindImage) {
     r->x[0] = s.x[1]; r->x[1] = s.x[2]; r->x[2] = 1;
     memcpy(r->extra, &s.x[3], 8);
 }
-NVN(nvnCommandBufferBindSeparateTextures) { record_copy(c, CMD_BIND_TEXTURES, 4, (uint32_t)A(3) * 8); }
-NVN(nvnCommandBufferBindSeparateTexture) {
-    Snap s = snap(c);
-    CmdRec *r = record(c, CMD_BIND_TEXTURES, 8, &s);
-    r->x[0] = s.x[1]; r->x[1] = s.x[2]; r->x[2] = 1;
-    memcpy(r->extra, &s.x[3], 8);
-}
+NVN(nvnCommandBufferBindSeparateTextures) { bind_textures(c); }
+NVN(nvnCommandBufferBindSeparateTexture) { bind_texture(c); }
 NVN(nvnCommandBufferBindSeparateSamplers) { (void)c; }
 NVN(nvnCommandBufferBindSeparateSampler) { (void)c; }
 // [XCDE] T134: transform feedback - (cmd, first, count, const NVNbufferRange*) and (cmd, index, address, size)
@@ -491,22 +488,10 @@ NVN(nvnCommandBufferSetProgramSubroutines) { (void)c; }
 NVN(nvnCommandBufferSaveZCullData) { (void)c; }
 NVN(nvnCommandBufferRestoreZCullData) { (void)c; }
 
-static uint64_t copy_row_stride, copy_image_stride;
-RT_ON_RESET(cmdbuf_reset) { copy_row_stride = copy_image_stride = 0; }
-NVN(nvnCommandBufferSetCopyRowStride) {
-    Snap s = snap(c);
-    copy_row_stride = s.x[1];
-    CmdRec *r = record(c, CMD_SET_COPY_STRIDES, 0, &s);
-    r->x[0] = copy_row_stride; r->x[1] = copy_image_stride;
-}
-NVN(nvnCommandBufferSetCopyImageStride) {
-    Snap s = snap(c);
-    copy_image_stride = s.x[1];
-    CmdRec *r = record(c, CMD_SET_COPY_STRIDES, 0, &s);
-    r->x[0] = copy_row_stride; r->x[1] = copy_image_stride;
-}
-NVN(nvnCommandBufferGetCopyRowStride) { RET(copy_row_stride); }
-NVN(nvnCommandBufferGetCopyImageStride) { RET(copy_image_stride); }
+NVN(nvnCommandBufferSetCopyRowStride) { cb_of(A(0))->copy_row_stride = A(1); }
+NVN(nvnCommandBufferSetCopyImageStride) { cb_of(A(0))->copy_image_stride = A(1); }
+NVN(nvnCommandBufferGetCopyRowStride) { RET(cb_of(A(0))->copy_row_stride); }
+NVN(nvnCommandBufferGetCopyImageStride) { RET(cb_of(A(0))->copy_image_stride); }
 
 // ---- clears
 NVN(nvnCommandBufferClearColor) { record_copy(c, CMD_CLEAR_COLOR, 2, 16); }
@@ -545,6 +530,20 @@ NVN(nvnCommandBufferDiscardColor) {
     r->x[5] = 0;    // float clear
 }
 NVN(nvnCommandBufferDiscardDepthStencil) { (void)c; }
+
+// Direct draw calls carry their guest return address only during inventory runs.
+static CmdRec *record_draw_inventory(Cpu *c, uint32_t op, Snap *s) {
+    static _Thread_local int enabled = -1;
+    if (enabled < 0) {
+        const char *value = getenv("XCDE_UI_INVENTORY");
+        enabled = value && atoi(value) != 0;
+    }
+    if (!enabled) return NULL;
+    uint64_t caller = c->x[30];
+    CmdRec *r = record(c, op, sizeof caller, s);
+    memcpy(r->extra, &caller, sizeof caller);
+    return r;
+}
 
 // ---- draws (all integer arguments fit in x1..x7)
 static CmdRec *record_draw(Cpu *c, uint32_t op, Snap *s);
@@ -590,6 +589,8 @@ static int ui_origin_trace(void) {
 }
 static inline bool ui_guest_ptr(uint64_t a) { return a >= 0x7000000000ull && a < 0x8000000000ull && !(a & 7); }
 static CmdRec *record_draw(Cpu *c, uint32_t op, Snap *s) {
+    CmdRec *inv = record_draw_inventory(c, op, s);  // (upstream's XCDE_UI_INVENTORY caller record wins when on)
+    if (inv) return inv;
     uint64_t lr = c->x[30];
     if (!ui_objects_on() || lr - 0x7000750000ull >= 0x20000ull) return record(c, op, 0, s);
     uint64_t ob = 0, fp = c->x[29];
@@ -660,19 +661,24 @@ static void tex_ref(TexRef *t, uint64_t tex, uint64_t view, uint64_t region) {
     if (view) { t->has_view = 1; memcpy(&t->view, (void *)(uintptr_t)view, sizeof t->view); }
     if (region) memcpy(t->region, (void *)(uintptr_t)region, sizeof t->region);
 }
+static void record_buffer_texture_copy(Cpu *c, uint32_t op, Snap *s, const TexRef *ref) {
+    const NvnCmdBuf *cb = cb_of(s->x[0]);
+    s->x[1 + CMD_COPY_ROW_STRIDE_ARG] = cb->copy_row_stride;
+    s->x[1 + CMD_COPY_IMAGE_STRIDE_ARG] = cb->copy_image_stride;
+    CmdRec *r = record(c, op, sizeof *ref, s);
+    memcpy(r->extra, ref, sizeof *ref);
+}
 NVN(nvnCommandBufferCopyBufferToTexture) {  // (cmd, src, dst, dstView, dstRegion, flags)
     Snap s = snap(c);
     TexRef t = {0};
     tex_ref(&t, s.x[2], s.x[3], s.x[4]);
-    CmdRec *r = record(c, CMD_COPY_BUFFER_TO_TEXTURE, sizeof t, &s);
-    memcpy(r->extra, &t, sizeof t);
+    record_buffer_texture_copy(c, CMD_COPY_BUFFER_TO_TEXTURE, &s, &t);
 }
 NVN(nvnCommandBufferCopyTextureToBuffer) {  // (cmd, src, srcView, srcRegion, dst, flags)
     Snap s = snap(c);
     TexRef t = {0};
     tex_ref(&t, s.x[1], s.x[2], s.x[3]);
-    CmdRec *r = record(c, CMD_COPY_TEXTURE_TO_BUFFER, sizeof t, &s);
-    memcpy(r->extra, &t, sizeof t);
+    record_buffer_texture_copy(c, CMD_COPY_TEXTURE_TO_BUFFER, &s, &t);
 }
 NVN(nvnCommandBufferCopyTextureToTexture) {  // (cmd, src, srcView, srcRegion, dst, dstView, dstRegion, flags)
     Snap s = snap(c);
@@ -719,7 +725,64 @@ PLAIN(nvnCommandBufferReportCounter, CMD_REPORT_COUNTER)
 NVN(nvnCommandBufferReportValue) { (void)c; }
 PLAIN(nvnCommandBufferResetCounter, CMD_RESET_COUNTER)  // [XCDE] T139 (cmd, counter type): occlusion queries
 NVN(nvnCommandBufferCallCommands) { cmdbuf_cache_reset(cb_of(A(0))); record_copy(c, CMD_CALL, 2, (uint32_t)A(1) * 8); }
-NVN(nvnCommandBufferCopyCommands) { cmdbuf_cache_reset(cb_of(A(0))); record_copy(c, CMD_CALL, 2, (uint32_t)A(1) * 8); }
+
+typedef struct {
+    uint8_t *bytes;
+    size_t used, capacity;
+    unsigned records_left;
+} CmdSnapshot;
+
+static void snapshot_commands(CmdSnapshot *dst, uint64_t handle, unsigned depth) {
+    if (depth >= 64) FATAL("nvn: CopyCommands nesting limit exceeded\n");
+    for (uint64_t p = handle; ; ) {
+        if (!p || (p & 7) || !dst->records_left--)
+            FATAL("nvn: CopyCommands invalid handle or list did not terminate\n");
+        const CmdRec *r = (const CmdRec *)(uintptr_t)p;
+        size_t size = r->size;
+        if (r->op >= CMD_COUNT || size < sizeof *r || (size & 7) || size > UINT32_MAX - JUMP_RESERVE || p > UINT64_MAX - size)
+            FATAL("nvn: CopyCommands invalid command record\n");
+        if (r->op == CMD_END) return;
+        if (r->op == CMD_JUMP) { p = r->x[0]; continue; }
+        if (r->op == CMD_CALL) {
+            if (r->x[0] > (size - sizeof *r) / sizeof(uint64_t))
+                FATAL("nvn: CopyCommands invalid call payload\n");
+            const uint64_t *handles = (const uint64_t *)r->extra;
+            for (uint64_t i = 0; i < r->x[0]; i++) snapshot_commands(dst, handles[i], depth + 1);
+        } else {
+            if (size > SIZE_MAX - dst->used) FATAL("nvn: CopyCommands snapshot too large\n");
+            size_t need = dst->used + size;
+            if (need > dst->capacity) {
+                size_t capacity = dst->capacity && dst->capacity <= SIZE_MAX / 2 ? dst->capacity * 2 : 4096;
+                if (capacity < need) capacity = need;
+                uint8_t *bytes = realloc(dst->bytes, capacity);
+                if (!bytes) FATAL("nvn: CopyCommands snapshot allocation failed\n");
+                dst->bytes = bytes;
+                dst->capacity = capacity;
+            }
+            memcpy(dst->bytes + dst->used, r, size);
+            dst->used = need;
+        }
+        p += size;
+    }
+}
+
+NVN(nvnCommandBufferCopyCommands) {
+    NvnCmdBuf *cb = cb_of(A(0));
+    const uint64_t *handles = (const uint64_t *)(uintptr_t)A(2);
+    CmdSnapshot copy = {.records_left = 10000000};
+    // Snapshot everything before rec() can call guest code or write into a
+    // reused source chunk. Resource references retain normal NVN lifetimes;
+    // their command-owned descriptors and inline data move with the record.
+    for (uint64_t i = 0; i < A(1); i++) snapshot_commands(&copy, handles[i], 0);
+    cmdbuf_cache_reset(cb);
+    for (size_t pos = 0; pos < copy.used; ) {
+        const CmdRec *r = (const CmdRec *)(copy.bytes + pos);
+        CmdRec *out = rec(c, cb, r->op, r->size - sizeof *r);
+        memcpy(out, r, r->size);
+        pos += r->size;
+    }
+    free(copy.bytes);
+}
 NVN(nvnCommandBufferInsertDebugMarker) { (void)c; }
 NVN(nvnCommandBufferInsertDebugMarkerDynamic) { (void)c; }
 NVN(nvnCommandBufferInsertDebugMarkerStatic) { (void)c; }

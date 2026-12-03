@@ -68,6 +68,16 @@ static bool fg_on(void) {
     return g_settings.frame_gen || (g_settings.cutscene_mode == 2 && xcde_cutscene_30());
 }
 bool tmp_frame_gen_wanted(void) {
+#ifdef __linux__
+    // [XCDE] Linux: no frame generation. The native libmonado_fsr3.so is AMD's upscaler only; a port of AMD's SDK 1.1.4
+    // frame-generation swapchain worked (2 presents per frame) but cost game FPS and added latency for little gain, so
+    // frame_gen = 1 and cutscenes = 30fg (then plain 30) are ignored here.
+    if (g_settings.frame_gen || g_settings.cutscene_mode == 2) {
+        static bool logged;
+        if (!logged) { logged = true; LOG("[tmp] frame generation is not available on Linux: off\n"); }
+    }
+    return false;
+#endif
     // [XCDE] with DLSS too: AMD's frame generation takes the same depth and motion vectors (prep) whichever upscaler
     // ran, and fg_frame follows either (user: frame generation with DLSS on an RTX GPU)
     return g_settings.gpu_profile != GPU_PROFILE_COMPATIBILITY && g_vk.api_version >= VK_API_VERSION_1_3 &&
@@ -159,8 +169,9 @@ static ffxReturnCode_t fg_dispatch_cb(ffxDispatchDescFrameGeneration *p, void *c
 static void fg_frame(VkCommandBuffer cb, bool enabled, const TmpCamera *cam, const float jit[2], uint32_t rw, uint32_t rh, float dt,
                      bool reset) {
     if (!fg_active) return;
-    if (!fg_context(g_vk.sc_extent.width, g_vk.sc_extent.height)) return;
-    enabled = enabled && fg_on();  // (the F1 menu can turn it off; the swapchain stays)
+    if (!g_vk.hdr_output && !fg_context(g_vk.sc_extent.width, g_vk.sc_extent.height)) return;
+    // The interpolation context and HUD-less input are configured for SDR.
+    enabled = enabled && !g_vk.hdr_output && fg_on();  // (the F1 menu can turn it off; the swapchain stays)
     struct ffxConfigureDescFrameGeneration c;
     memset(&c, 0, sizeof c);
     c.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
@@ -182,6 +193,7 @@ static void fg_frame(VkCommandBuffer cb, bool enabled, const TmpCamera *cam, con
             c.HUDLessColor = res(hl, FFX_API_SURFACE_FORMAT_B8G8R8A8_UNORM, FFX_API_RESOURCE_USAGE_READ_ONLY);
         }
     }
+    if (!fg_ctx) return;
     ffxReturnCode_t r = ffx_configure(&fg_ctx, &c.header);
     if (r != FFX_API_RETURN_OK) { static int n; if (n++ < 5) LOG("[tmp] frame generation configure failed: %u\n", r); }
     if (enabled) {

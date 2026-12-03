@@ -318,6 +318,35 @@ for _site in _MENU_HOLD_TIME_LOADS:
     PATCHES[_site] = Patch(0xbd400681, _menu_input_elapsed, 'T-MENU-INPUT',
                            'ldr s1, [x20, #4] -> elapsed seconds at +8 for menu hold timers')
 
+# [XCDE] GitHub #331: Automatic Event Scrolling dialogue countdowns above 30 FPS.
+# f_70003b36a0 initializes two 30-Hz frame countdowns from 0x70009d0140 (+0xec = 9
+# frames / 0.3 s after voice ends, +0xf0 = 30 frames / 1.0 s after text finishes)
+# and f_70003b2450 decrements each by 1 per rendered frame before checking Event
+# Scrolling (option 38 == 0, Automatic). Pace both countdowns in real time
+# (runtime/hle/party.c xcde_event_scroll_step) while preserving 30 FPS and manual
+# A-press skipping.
+def _event_scroll_reset(gen, addr):
+    ins = gen.lift(addr)
+    if ins.kind != 'op':
+        raise ValueError(f'{addr:#x}: event scroll reset requires a plain instruction, got {ins.kind}')
+    return ('{ extern void xcde_event_scroll_reset(uint64_t owner); '
+            'xcde_event_scroll_reset(c->x[20]); } ' + ins.code)
+
+
+def _event_scroll_step(slot):
+    def emit(gen, addr):
+        return ('{ extern uint32_t xcde_event_scroll_step(uint64_t owner, int slot, uint32_t remaining); '
+                f'c->x[8] = xcde_event_scroll_step(c->x[20], {slot}, (uint32_t)c->x[8]); }}')
+    return emit
+
+
+PATCHES[0x70003b3b5c] = Patch(0xfc0ec280, _event_scroll_reset, 'T-EVENT-SCROLL',
+                              'stur d0, [x20, #0xec] - reset event-scroll countdown timers on new dialogue line')
+PATCHES[0x70003b2544] = Patch(0x51000508, _event_scroll_step(0), 'T-EVENT-SCROLL',
+                              'sub w8, w8, #1 - pace post-text event-scroll countdown (+0xf0) at 30 Hz')
+PATCHES[0x70003b256c] = Patch(0x51000508, _event_scroll_step(1), 'T-EVENT-SCROLL',
+                              'sub w8, w8, #1 - pace post-voice event-scroll countdown (+0xec) at 30 Hz')
+
 # [XCDE] Graphics options (runtime/hle/graphics.c, graphics_options.h, prop_lod.h).
 # T-GRAPHICS-SCALABILITY: f_70006b24e0 has just copied the complete 0x1220
 # render configuration. Invalidate any previous per-view overlay backup.
@@ -451,6 +480,15 @@ def _prefix(helper, returns=False):
     return emit
 
 
+def _speech_compose(gen, addr):
+    return ('{ extern void xcde_speech_interpolate(Cpu *c); xcde_speech_interpolate(c); } '
+            'if (c->x[19] == 0) { goto L_7000754fec; }')
+
+
+PATCHES[0x7000754ef8] = Patch(0xb40007b3, _speech_compose, 'T-SPEECH-FPS',
+                              'interpolate the NPC speech opening transform before parent composition')
+
+
 def _after(helper):
     def emit(gen, addr):
         return _plain(gen, addr) + f' {{ extern void {helper}(Cpu *c); {helper}(c); }}'
@@ -537,6 +575,33 @@ PATCHES[0x7000458fb8] = Patch(0x1e2e1000, _cheats_high_jump, 'T276',
                               'fmov s0, #1.0 - jump-height scale (optional x8); native impulse and landing kept')
 
 
+# Recomp Achievements (runtime/hle/achievements.c, docs/guides/RECOMPLAUNCHER.md): the game's own achievements
+# (MNU_playaward, rows 1..200) are completed in one native setter, f_70000b5c50(context, id, set, notify). It writes the
+# award's flag (0x325800c8 + id) and, when `set`, tail-calls the award's reward and notice (f_70000b5cc0). Its only
+# caller, the award checker f_700007af60, returns first when the award is already done (f_70000b5bc0), so the set path
+# runs once per award. The hook sits on that path, right after `tbz w21, #0`: x19 = the award id. The native code is
+# unchanged; the hook only sends the event when RecompLauncher started the game.
+AWARD_SET_CONTEXT = {
+    0x70000b5c60: 0x2a0203f5,  # mov w21, w2: the set flag
+    0x70000b5c6c: 0x2a0103f3,  # mov w19, w1: the award id
+    0x70000b5c84: 0x97ffe3a3,  # bl 0x70000aeb10: the native award flag write
+    0x70000b5c88: 0x360000f5,  # tbz w21, #0: only a set (completion) continues to the hook
+    0x70000b5ca0: 0x14000008,  # b 0x70000b5cc0: the native reward and notice
+    0x700007b188: 0x9400eab2,  # the award checker's call of this setter
+}
+
+
+def _award_unlocked(gen, addr):
+    for site, expected in AWARD_SET_CONTEXT.items():
+        if gen.word(site) != expected:
+            raise ValueError(f'{site:#x}: Recomp Achievements native award setter changed')
+    return _prefix('xcde_award_unlocked')(gen, addr)
+
+
+PATCHES[0x70000b5c8c] = Patch(0xaa1403e0, _award_unlocked, 'RL-ACH',
+                              'mov x0, x20 - award newly completed: report it to RecompLauncher, native path kept')
+
+
 # LINUX-033 (runtime/hle/title_exit.c): an "Exit to desktop" row in the title menu, in the title controller's spare
 # preallocated row, through the game's own confirmation dialog; rendering, navigation and cleanup stay native.
 def _title_rows(gen, addr):
@@ -545,8 +610,10 @@ def _title_rows(gen, addr):
 
 
 def _title_render_action(gen, addr):
-    return (_plain(gen, addr) + ' { extern _Bool xcde_title_exit_row_is_exit(uint64_t ui, uint64_t row); '
-            'if ((uint32_t)c->x[8] == 7 && xcde_title_exit_row_is_exit(c->x[19], c->x[25])) c->x[8] = 4; }')
+    # Exit (7) and Monado Options (8) render as the game's Options row (4).
+    return (_plain(gen, addr) + ' { extern _Bool xcde_title_exit_row_is_authored(uint64_t ui, uint64_t row); '
+            'if (((uint32_t)c->x[8] == 7 || (uint32_t)c->x[8] == 8) && '
+            'xcde_title_exit_row_is_authored(c->x[19], c->x[25])) c->x[8] = 4; }')
 
 
 def _title_label(gen, addr):
@@ -559,8 +626,18 @@ def _title_label(gen, addr):
 
 
 def _title_confirm_action(gen, addr):
+    # UINT32_MAX (Monado Options) leaves through the native rejected-selection path: the title menu stays put.
     return ('{ extern uint32_t xcde_title_exit_action(uint64_t sequence, uint32_t action); '
-            'c->x[0] = xcde_title_exit_action(c->x[19], (uint32_t)c->x[0]); } ' + _plain(gen, addr))
+            'uint32_t action = xcde_title_exit_action(c->x[19], (uint32_t)c->x[0]); '
+            'if (action == 0xffffffffu) goto L_70003c49ac; c->x[0] = action; } ' + _plain(gen, addr))
+
+
+def _title_options_sound(gen, addr):
+    # After the Monado Options row, the rejected-selection path plays the title's confirm sound (4) instead.
+    native = _native_call(gen, addr, 0x70001b7650)
+    return ('{ extern _Bool xcde_title_options_take_sound(void); '
+            'if (xcde_title_options_take_sound()) { extern void f_70001b7610(Cpu *c); '
+            f'c->x[30] = 0x{addr + 4:x}ull; f_70001b7610(c); }} else {{ ' + native + '} }')
 
 
 def _title_force_prompt(gen, addr):
@@ -595,6 +672,7 @@ TITLE_EXIT_PATCHES = {
     0x70003c4c54: (0x12800014, _title_prompt_label, 'native confirmation construction after original bypass conditions'),
     0x70003c4ff8: (0x97f4bd4a, _title_dialog_text, 'native dialog call; authored prompt with original localized choices'),
     0x70003c5ef0: (0xf9400408, _prefix('xcde_title_exit_reply', True), 'native reply entry; Cancel bookkeeping then host exit on Yes'),
+    0x70003c49b4: (0x97f7cb27, _title_options_sound, 'native rejected-selection sound; Monado Options row plays the confirm sound'),
     0x70003c5248: (0x7100181f, _title_dispatch_guard, 'native action dispatch; Exit must not become a story-mode transition'),
 }
 for _site, (_word, _emit, _note) in TITLE_EXIT_PATCHES.items():
@@ -640,6 +718,16 @@ def _system_child(gen, addr):
             'extern void xcde_system_exit_child(Cpu *c); xcde_system_exit_child(c); }')
 
 
+def _system_options_sound(gen, addr):
+    # The Monado Options row leaves through the native rejected-selection path (it only opens the host overlay):
+    # play the confirm sound (0x6b, as the native rows do) instead of the reject sound there.
+    native = _native_call(gen, addr, 0x70001b7650)
+    return ('{ extern _Bool xcde_system_options_take_sound(void); '
+            'if (xcde_system_options_take_sound()) { extern void f_70001b75f0(Cpu *c); '
+            f'c->v[0] = 0x3f800000ull; c->x[1] = 0x6bull; c->x[30] = 0x{addr + 4:x}ull; f_70001b75f0(c); }} '
+            'else { ' + native + '} }')
+
+
 def _system_dialog(gen, addr):
     return ('{ extern void xcde_system_exit_dialog(Cpu *c); '
             'xcde_system_exit_dialog(c); ' + _native_call(gen, addr, 0x7000331840) + '}')
@@ -658,6 +746,7 @@ SYSTEM_EXIT_PATCHES = {
     0x70003b6138: (0x97fdedc2, _system_dialog, 'native System confirmation; authored prompt, default No and bound Exit caption'),
     0x70003b6350: (0xf9400408, _prefix('xcde_system_exit_reply', True), 'native System confirmation reply; Cancel bookkeeping before host exit'),
     0x70002f1e08: (0x910043e0, _prefix('xcde_exit_caption_render'), 'native MsgInfo UI post-build; caption only the bound Exit confirmation'),
+    0x70003b5b30: (0x97f806c8, _system_options_sound, 'native rejected-selection sound; Monado Options row plays the confirm sound'),
 }
 for _site, (_word, _emit, _note) in SYSTEM_EXIT_PATCHES.items():
     assert _site not in PATCHES, f'Conflicting System exit patch at {_site:#x}'
@@ -1234,6 +1323,34 @@ def _cloud_dt_scale(gen, addr):
 
 PATCHES[0x700062fa60] = Patch(0xbd784a60, _cloud_dt_scale, 'GH-179',
                               'ldr s0, [x19, #0x3848] -> scale CloudManager dt by Scene+0x37e0 (UpdateInfo+0xc)')
+
+
+# [XCDE] Rain and cloud-shadow scroll speed above 30 FPS (same bug class as GH-179).
+# The scene draw (f_7000631f30, under f_700061bd80) resets Scene+0x3840 to
+# Scene+0x37d4 * Scene+0x3844 - one 30 Hz frame per presented frame, without the
+# per-view elapsed-frames factor Scene+0x37e0 that f_7000631a20 applies during the
+# update. Only two draw-time code paths read it, and both integrate it into a phase:
+#   - f_7000693020 (rain: gTRainDrop / gTRainDepth / gTRainNormal) advances the three
+#     rain layer phases at +0x28/+0x2c/+0x30 by Scene+0x3840 / 30 * speed (+0x3d4);
+#   - f_7000694ac0 (full-screen shadow, gTCloudShadow) adds Scene+0x3840 * the
+#     shadowCloudScrollSpeed vector to the cloud-shadow offset at 0x70012d3440.
+# So at 60 fps the rain fell (and cloud shadows drifted) at 2x, at 120 fps 4x. Multiply
+# the load by Scene+0x37e0: bit-identical at 30 fps (1.0f), still 0 when paused.
+def _scene_step_dt_scaled(scene_reg, dst):
+    def emit(gen, addr):
+        return (f'{{ uint64_t scn_ = c->x[{scene_reg}]; '
+                'uint32_t step_bits_ = LD32(scn_ + 0x3840ull), dt_bits_ = LD32(scn_ + 0x37e0ull), out_bits_; '
+                'float step_, dt_, out_; '
+                'memcpy(&step_, &step_bits_, 4); memcpy(&dt_, &dt_bits_, 4); '
+                'out_ = step_ * dt_; memcpy(&out_bits_, &out_, 4); '
+                f'c->v[{dst}] = out_bits_; }}')
+    return emit
+
+
+PATCHES[0x70006938a4] = Patch(0xbd784106, _scene_step_dt_scaled(8, 6), 'T-RAIN-SPEED',
+                              'ldr s6, [x8, #0x3840] -> rain layer scroll step scaled by Scene+0x37e0')
+PATCHES[0x70006959dc] = Patch(0xbd784101, _scene_step_dt_scaled(8, 1), 'T-RAIN-SPEED',
+                              'ldr s1, [x8, #0x3840] -> cloud-shadow scroll step scaled by Scene+0x37e0')
 
 
 # Native C replacements for hot math/culling kernels (runtime/hle/collision_bvh.c)

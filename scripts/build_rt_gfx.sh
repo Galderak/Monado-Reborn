@@ -11,7 +11,7 @@ Z=".venv/Scripts/python -m ziglang cc"
 CF="-O1 -march=x86_64_v2 -fno-strict-aliasing -fvisibility=hidden -Iruntime -Iruntime/nvn -Ithird_party -I/c/msys64/ucrt64/include -w"
 RT="loader dispatch kernel ipc fnprof log platform/windows services/fs services/romfs_virtual services/game_files services/am services/acc services/time
     services/hid_set services/kbicons services/misc services/audio services/hwopus hle/heaps hle/pl hle/vi hle/nvn_boot hle/fibers hle/input hle/party
-    hle/bindings hle/movie hle/framepace hle/foliage_distance hle/foliage_pool hle/graphics hle/cheats_options hle/cheats_combat hle/cheats_rewards hle/cheats_enemy_health hle/title_exit hle/boot_save hle/system_exit hle/desktop_exit_caption hle/expanded_saves hle/expanded_save_scan hle/quickstep_native hle/quickstep_picker hle/quickstep_save hle/quickstep_slot hle/quickstep_stats hle/quickstep_stats_ui hle/quickstep_ui_memory hle/collision_bvh host/stubs host/settings_ini host/env_file host/gamelib_static host/main_boot diag/diag diag/sampler diag/watchdog
+    hle/bindings hle/movie hle/framepace hle/foliage_distance hle/foliage_pool hle/graphics hle/cheats_options hle/cheats_combat hle/cheats_rewards hle/cheats_enemy_health hle/title_exit hle/boot_save hle/system_exit hle/desktop_exit_caption hle/expanded_saves hle/expanded_save_scan hle/quickstep_native hle/quickstep_picker hle/quickstep_save hle/quickstep_slot hle/quickstep_stats hle/quickstep_stats_ui hle/quickstep_ui_memory hle/collision_bvh hle/achievements host/rl_achievements_sdk host/stubs host/settings_ini host/env_file host/gamelib_static host/main_boot diag/diag diag/sampler diag/watchdog
     diag/crashdump"
 NVN="astc cmdbuf formats maxwell/translate objects output_scale smaa_data tegra vulkan/device vulkan/exec vulkan/post vulkan/vkq vulkan/precompile vulkan/precompile_sig vulkan/shaders vulkan/textures vulkan/temporal vulkan/fsr4"
 mkdir -p build/rt build/nvn build/inc
@@ -27,6 +27,8 @@ for f in $RT; do
   o=build/rt/$(echo $f | tr / _).o; extra=""
   [ "$f" = host/main_boot ] && { o=build/rt/host_main_boot_gfx.o; extra="-DXCDE_GFX"; }
   case "$f" in kernel|platform/windows|hle/collision_bvh) extra="$extra -O2" ;; esac
+  # [XCDE] Recomp Achievements: the vendored SDK's include paths (third_party/rl_achievements/README.md)
+  [ "$f" = host/rl_achievements_sdk ] && extra="$extra -Ithird_party/rl_achievements/sdk/include -Ithird_party/rl_achievements/sdk/third_party/rcheevos/include -Ithird_party/rl_achievements/sdk/third_party/rcheevos/src -Ithird_party/rl_achievements/sdk/third_party/cjson"
   $Z -c runtime/$f.c -o $o.$$.tmp $CF -DGAMELIB_ID='"dev"' $extra && mv -f $o.$$.tmp $o || { echo "FAIL $f"; fail=1; }  # (tmp + rename: a parallel link never reads half an object)
 done
 for f in $NVN; do
@@ -42,6 +44,11 @@ for f in $NVN; do
   fi
   if [ "$f" = vulkan/precompile_sig ]; then  # [XCDE] T282: the shader precompile fingerprint (generated above)
     extra="-Ibuild/inc"
+  fi
+  if [ "$f" = vulkan/exec ]; then  # [XCDE] T285: the HDR LUT shader (tools/hdr) as a C string; without it HDR has no grade
+    mkdir -p build/inc
+    .venv/Scripts/python tools/build/gen_smaa_inc.py tools/hdr/72c28b6200_fs.glsl build/inc/hdr_lut.inc || fail=1
+    extra="$extra -Ibuild/inc"
   fi
   o=build/nvn/nvn_$(echo $f | tr / _).o
   $Z -c runtime/nvn/$f.c -o $o.$$.tmp $CF -DGAMELIB_ID='"dev"' $extra && mv -f $o.$$.tmp $o || { echo "FAIL nvn/$f"; fail=1; }

@@ -12,6 +12,16 @@
 void rt_logf(const char *fmt, ...) { (void)fmt; }
 bool bind_settings_load(const char *key, const char *value) { (void)key; (void)value; return false; }
 void bind_settings_save(FILE *f) { fputs("mouse_look = 1\n", f); }
+static int g_cheats_reported = -1;  // [XCDE] what runtime/hle/achievements.c would be told (Casual for cheats)
+void xcde_achievements_cheats(bool any_active) { g_cheats_reported = any_active; }
+bool settings_mod_enabled(const char *name);
+static void set_env(const char *name, const char *value) {
+#ifdef _WIN32
+    assert(!_putenv_s(name, value ? value : ""));
+#else
+    assert(value ? !setenv(name, value, 1) : !unsetenv(name));
+#endif
+}
 int main(int argc, char **argv) {
     assert(argc == 2);
 #ifdef _WIN32
@@ -21,8 +31,8 @@ int main(int argc, char **argv) {
 #endif
     FILE *f = fopen(argv[1], "w"); assert(f);
     fputs("gpu_uuid = 0123456789abcdef0123456789abcdef\nresolution = 1.5\ngpu_index = 1\ngpu_profile = compatibility\n"
-          "gpu_gpl = off\ngpu_memory_budget = 0\ngpu_preset = performance\ngpu_keep_heavy = 1\n"
-          "occlusion = on\namd_fix = off\nsession_fix = off\n"
+          "gpu_gpl = off\ngpu_memory_budget = 0\ngpu_preset = performance\n"
+          "occlusion = on\n"
           "vulkan_api = 1.2\nfps_overlay = 0\nfps_overlay_style = simple\nupscaler = auto\n"
           "stick_deadzone = 20\neffects_off = 1\nrun_speed = 1.5\nui_scale = 30\nfps_overlay_scale = 300\nfps_overlay_position = bottom-right\n"
           "window = 1920x1080\n"
@@ -32,6 +42,17 @@ int main(int argc, char **argv) {
           "audio_channels = 5.1\n"
           "future_plugin = preserve this\n", f); fclose(f);
     settings_load();
+    assert(g_cheats_reported == 1);  // [XCDE] damage dealt at 250 %: the achievements session goes Casual
+    // [XCDE] RecompLauncher: button_icons is auto (not in the file), so RECOMPLAUNCHER_PAD picks the prompt pack; other
+    // mods keep their default (on) and nothing is remembered once the variable is gone.
+    assert(!settings_mod_enabled("icons_xbox") && settings_mod_enabled("some_mod"));
+    set_env("RECOMPLAUNCHER_PAD", "xbox");
+    assert(settings_mod_enabled("icons_xbox") && !settings_mod_enabled("icons_playstation"));
+    assert(!settings_mod_enabled("icons_keyboard") && settings_mod_enabled("some_mod"));
+    set_env("RECOMPLAUNCHER_PAD", "playstation");
+    assert(!settings_mod_enabled("icons_xbox") && settings_mod_enabled("icons_playstation"));
+    set_env("RECOMPLAUNCHER_PAD", NULL);
+    assert(!settings_mod_enabled("icons_xbox") && !settings_mod_enabled("icons_playstation"));
     assert(g_settings.audio_channels == AUDIO_OUT_SURROUND_51);
     assert(g_settings.grass_lod == GRASS_ULTRA);
     // [XCDE] GitHub #171: the enlarged MPF block supports Ultra (3x), legacy
@@ -62,8 +83,8 @@ int main(int argc, char **argv) {
     assert(!strcmp(g_settings.gpu_uuid, "0123456789abcdef0123456789abcdef"));
     assert(g_settings.gpu_index == 1 && g_settings.gpu_profile == GPU_PROFILE_COMPATIBILITY);
     assert(g_settings.gpu_gpl == GPU_GPL_OFF && !g_settings.gpu_memory_budget);
-    assert(g_settings.occlusion == OCCL_ON && g_settings.amd_fix == AMD_FIX_OFF && g_settings.session_fix == SESSION_FIX_OFF);
-    assert(g_settings.gpu_performance && g_settings.gpu_keep_heavy);
+    assert(g_settings.occlusion == OCCL_ON);
+    assert(g_settings.gpu_performance);
     assert(g_settings.vulkan_api == 12 && !g_settings.fps_overlay && g_settings.upscaler_auto);
     assert(g_settings.fps_overlay_style == FPS_OVERLAY_SIMPLE);
     assert(g_settings.fps_overlay_scale == PERF_OVERLAY_SCALE_MAX && g_settings.fps_overlay_pos == PERF_POS_BOTTOM_RIGHT);  // GitHub #147
@@ -145,11 +166,13 @@ int main(int argc, char **argv) {
     g_settings.display_index = 2;
     snprintf(g_settings.audio_device, sizeof g_settings.audio_device, "%s", "HDMI 5.1 AVR");
     g_settings.mute_unfocused = true;
-    g_settings.bg_fps = 15;
+    g_settings.bg_fps = 30;
     g_settings.hotkey_menu = XCDE_KEY_INSERT;
     g_settings.menu_pad_combo = false;
     g_settings.hotkey_party = XCDE_KEY_F3;
     g_settings.hotkey_screenshot = XCDE_KEY_PRINTSCREEN;
+    assert(g_settings.hotkey_hud_config == XCDE_KEY_F3);
+    g_settings.hotkey_hud_config = XCDE_KEY_F8;
     g_settings.hotkey_hud = XCDE_KEY_NONE;
     settings_save();
     g_settings.fullscreen_mode = FULLSCREEN_BORDERLESS;
@@ -161,13 +184,25 @@ int main(int argc, char **argv) {
     g_settings.menu_pad_combo = true;
     g_settings.hotkey_party = XCDE_KEY_F2;
     g_settings.hotkey_screenshot = XCDE_KEY_F12;
+    g_settings.hotkey_hud_config = XCDE_KEY_F3;
     g_settings.hotkey_hud = XCDE_KEY_F4;
     settings_load();
     assert(g_settings.fullscreen_mode == FULLSCREEN_EXCLUSIVE && g_settings.display_index == 2);
     assert(!strcmp(g_settings.audio_device, "HDMI 5.1 AVR"));
-    assert(g_settings.mute_unfocused && g_settings.bg_fps == 15);
+    assert(g_settings.mute_unfocused && g_settings.bg_fps == 30);
     assert(g_settings.hotkey_menu == XCDE_KEY_INSERT && !g_settings.menu_pad_combo);
     assert(g_settings.hotkey_party == XCDE_KEY_F3 && g_settings.hotkey_screenshot == XCDE_KEY_PRINTSCREEN);
+    assert(g_settings.hotkey_hud_config == XCDE_KEY_F8);
+    // An older xcde.ini with F3 on another hotkey: the HUD Scaling key yields instead of stealing it.
+    assert(xcde_hotkey_hud_config_resolve(XCDE_KEY_F3, XCDE_KEY_F1, XCDE_KEY_F3, XCDE_KEY_F12, XCDE_KEY_F4) == XCDE_KEY_NONE);
+    assert(xcde_hotkey_hud_config_resolve(XCDE_KEY_F3, XCDE_KEY_F1, XCDE_KEY_F2, XCDE_KEY_F12, XCDE_KEY_F4) == XCDE_KEY_F3);
+    {
+        const int menu = XCDE_KEY_F1, party = XCDE_KEY_F2, hud_config = XCDE_KEY_F3;
+        const int *const all[] = {&menu, &party, &hud_config};
+        assert(xcde_hotkey_taken(XCDE_KEY_F2, &hud_config, all, 3));
+        assert(!xcde_hotkey_taken(XCDE_KEY_F3, &hud_config, all, 3));
+        assert(!xcde_hotkey_taken(XCDE_KEY_NONE, &hud_config, all, 3));
+    }
     assert(g_settings.hotkey_hud == XCDE_KEY_NONE);
     {
         FILE *mf = fopen(argv[1], "a"); assert(mf);

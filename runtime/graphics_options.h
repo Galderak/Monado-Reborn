@@ -21,6 +21,7 @@ typedef struct { int value[GFX_COUNT]; } GraphicsOptions;
 static inline GraphicsOptions gfx_defaults(void) {
     GraphicsOptions o = {{0}};
     o.value[GFX_SHADOW_MASK] = 1;  // full-resolution shadow mask by default (avoids half-res shadow shimmer)
+    o.value[GFX_MOTION_BLUR] = 1;  // motion blur Off by default (every quality preset builds on these defaults)
     return o;
 }
 static const char *const gfx_keys[GFX_COUNT] = {"shadows", "shadow_mask", "effects_resolution", "cloud_shadows", "ambient_occlusion",
@@ -38,6 +39,8 @@ enum { GFX_EFFECTS_HIGH = 1 };
 // [XCDE] #125: ambient occlusion has a 4th choice, Classic: the game's per-frame SSAO instead of its temporal one (TSSAO
 // keeps the darkening of thin things - ropes, railings - in its history: a faint second rope trails them while moving).
 enum { GFX_AO_CLASSIC = 3 };
+// [XCDE] T283: bloom modes retain the previous packed setting values.
+enum { GFX_BLOOM_ORIGINAL, GFX_BLOOM_OFF, GFX_BLOOM_ENHANCED };
 static inline int gfx_count(int i) { return i==GFX_EFFECTS_RES ? 2 : i==GFX_PROP_LOD || i==GFX_AO ? 4 : i==GFX_FILTERING ? 5 : i==GFX_SHADOWS || i==GFX_SHADOW_MASK || i==GFX_SHADOW_MAPS ? 2 : 3; }
 // Retired 4096 choice (index 2) exceeded the native render-pool layout.
 // Normalize persisted/in-memory legacy choices to the supported 2048 mode.
@@ -53,6 +56,7 @@ static inline const char *gfx_choice(int i,int v) {
     if(i==GFX_ENEMY_RANGE) { static const char *const x[]={"original","high","ultra"};return x[v]; }  // T284 enemy_range.h
     if(i==GFX_AO) { static const char *const x[]={"original","off","on","classic"};return x[v]; }
     if(i==GFX_EFFECTS_RES) { static const char *const x[]={"original","high"};return x[v]; }
+    if(i==GFX_BLOOM) { static const char *const x[]={"original","off","enhanced"};return x[v]; }
     return i==GFX_FILTERING ? af[v] : i==GFX_SHADOW_MASK ? full[v] : tri[v];
 }
 static inline const char *gfx_display(int i,int v) {
@@ -63,6 +67,7 @@ static inline const char *gfx_display(int i,int v) {
     if(i==GFX_ENEMY_RANGE) { static const char *const x[]={"Original","High (1.6x)","Ultra (Future Connected range)"};return x[v]; }
     if(i==GFX_AO) { static const char *const x[]={"Original","Off","On","Classic, no trails (restart)"};return x[v]; }
     if(i==GFX_EFFECTS_RES) { static const char *const x[]={"Original","High (sharper effects)"};return x[v]; }
+    if(i==GFX_BLOOM) { static const char *const x[]={"Original","Off","Enhanced"};return x[v]; }
     return i==GFX_FILTERING ? af[v] : i==GFX_SHADOW_MASK ? full[v] : tri[v];
 }
 static inline int gfx_load_key(GraphicsOptions *o,const char *key,const char *value) {
@@ -75,6 +80,10 @@ static inline int gfx_load_key(GraphicsOptions *o,const char *key,const char *va
         }
         if(i==GFX_EFFECTS_RES && !strcmp(value,"full")) {
             rt_logf("[graphics] full effects resolution is no longer offered (it broke the game's occlusion culling); using original\n");
+            return 1;
+        }
+        if(i==GFX_BLOOM && !strcmp(value,"on")) {
+            o->value[i]=GFX_BLOOM_ENHANCED;
             return 1;
         }
         for(int v=0;v<gfx_count(i);v++) if(!strcmp(value,gfx_choice(i,v)))o->value[i]=v;
@@ -110,6 +119,7 @@ static inline void gfx_overlay(uint8_t *p,uint64_t b) {
 extern "C" {
 #endif
 void xcde_graphics_publish(const GraphicsOptions *o);
+bool xcde_graphics_bloom_enhanced(void);
 void xcde_graphics_taa_off(bool off);  // the game's temporal AA off this frame (runtime/hle/graphics.c)
 void xcde_graphics_copy(uint64_t destination);
 void xcde_graphics_forget(uint64_t destination);
@@ -136,6 +146,7 @@ static inline const char *gfx_display_lang(int i, int v, int en) {
     if (i == GFX_PROP_LOD) { static const char *const x[] = {"Original (1x)", "Bajo (0,5x)", "Alto (1,5x)", "Ultra (2x)"}; return x[v]; }
     if (i == GFX_ENEMY_RANGE) { static const char *const x[] = {"Original", "Alta (1,6x)", "Ultra (alcance de Future Connected)"}; return x[v]; }
     if (i == GFX_AO) { static const char *const x[] = {"Original", "Desactivado", "Activado", "Clásica, sin estelas (al reiniciar)"}; return x[v]; }
+    if (i == GFX_BLOOM) { static const char *const x[] = {"Original", "Desactivado", "Mejorado"}; return x[v]; }
     if (i == GFX_FILTERING) return gfx_display(i, v);
     if (i == GFX_EFFECTS_RES) { static const char *const x[] = {"Original", "Alta (efectos más nítidos)"}; return x[v]; }
     return i == GFX_SHADOW_MASK ? full[v] : tri[v];

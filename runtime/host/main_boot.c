@@ -20,6 +20,7 @@
 #include "../rt.h"
 #include "../settings.h"
 #include "../services/game_files.h"  // [XCDE] T280
+#include "../hle/achievements.h"  // [XCDE] Recomp Achievements (RecompLauncher)
 #include "utf8_path.h"  // [XCDE] T278: UTF-8 paths through the wide APIs
 #include "env_file.h"  // [XCDE] xcde_env.ini read by the game itself
 
@@ -298,6 +299,7 @@ int main(int argc, char **argv) {
     if (!gamelib_load(root, no_code, sizeof no_code)) FATAL("Cannot start the game: %s\n", no_code);
     kernel_init();
     dispatch_init();
+    xcde_achievements_init();  // [XCDE] Recomp Achievements: connects only when RecompLauncher started us (RL_SESSION)
 
     uint32_t stack_size = 0x100000;
     int prio = 44;
@@ -315,6 +317,11 @@ int main(int argc, char **argv) {
     uint64_t init_fn = hle_register("<rtld_init_sdk>", rtld_init_sdk);
     uint64_t fini_fn = hle_register("<rtld_init_main>", rtld_init_main);
     KThread *t = kernel_create_main_thread(start, stack_size, prio);
+#if defined(__linux__) && defined(XCDE_GFX)
+    // Select the Vulkan adapter before guest code can write to the heap.
+    extern void ui_prepare_guest_heap(void);
+    ui_prepare_guest_heap();
+#endif
     kernel_run_main(t, t->handle, 0, init_fn, fini_fn);
 #ifdef XCDE_GFX
     extern int ui_run(void);  // window + Vulkan presenter on the main thread (runtime/nvn/vulkan/device.c)

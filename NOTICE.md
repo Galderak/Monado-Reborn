@@ -34,6 +34,7 @@ Every edit to a copied file is marked `[XCDE]` (the project's working name) and 
 | Optional native AMD FSR 3.1.4 upscaler and Vulkan backend, SDK 1.1.4 (`c6efa6bf7f2027b3ec94f28578bb5965eabb9e55`) | AMD SDK MIT terms (`third_party/fsr3_native/LICENSE-AMD.txt`); fetched at build time from GPUOpen-LibrariesAndSDKs/FidelityFX-SDK; Linux adapter/preparation described in `third_party/fsr3_native/README.md` |
 | FSR 4 Lite capture tooling (bbport, `third_party/fsr4cap`) | GPL-2.0-or-later, pinned commit `0fc2921c45f8ff3900f6bfa43a299e9a4f532af4` (`third_party/fsr4cap/LICENSE`); used only to prepare AMD's model files on the player's PC, never linked into the runtime |
 | bcdec (BC texture decoding) | MIT or public domain (Unlicense), at the user's choice |
+| Recomp Achievements SDK (elripalda/RecompAchievements, `ba51afd`), with rcheevos and cJSON | Recomp Achievements License 1.0, free for games (`third_party/rl_achievements/LICENSE`); rcheevos MIT (`third_party/rl_achievements/sdk/third_party/rcheevos/LICENSE`); cJSON MIT (`third_party/rl_achievements/sdk/third_party/cjson/LICENSE`). Compiled into the game only (`runtime/host/rl_achievements_sdk.c`); the licence does not cover launchers, so Monado's launcher does not use it |
 
 ## Linked at build time (not in this repository)
 
@@ -77,3 +78,11 @@ locally from AMD's public SDK. The full SDK licence, including the MIT exception
 covering its upscaler DLLs, is preserved at
 `third_party/fsr4_native/LICENSE-AMD-SDK.md` and in FSR-enabled packages.
 This native Linux port (ADR 0012) and its explicit Lite selection are unofficial.
+
+## HDR tone mapping
+
+Monado adapts the PsychoV35 tone mapper from [NX2navi](https://github.com/tangerineturtle1/NX2navi/blob/main/THIRD_PARTY_NOTICES.md), which credits the following upstream RenoDX work. The broader scene mapper description below refers to NX2navi's port.
+
+| Upstream adaptation | Source and copyright | License | Where |
+|---|---|---|---|
+| RenoDX scene mapper for this game and its PsychoV35 tone mapper: the finite cone response in LMS with its mean, deficit and midpoint chroma, the highlights, shadows and purity grading, the exact fit to the target gamut, the mid grey anchor and tone slope of the game's curve, and the hue clip emulation, ported from HLSL and Slang to GLSL (the paths its scene mapper takes; without eye adaptation) | [https://github.com/clshortfuse/renodx](https://github.com/clshortfuse/renodx) @ `59bd6f606a5d105bc6de52627332703c840443be` (`src/shaders/tonemap/psychov/test35.hlsl`, `src/games/zelda-oot-oz/scene_tonemap.slangi`, `shared.h`; setting names, ranges and defaults of its `addon.cpp`), Copyright (C) 2026 Carlos Lopez | MIT | `tools/hdr/72c28b6200_fs.glsl` (embedded by `runtime/nvn/vulkan/exec.c`) |

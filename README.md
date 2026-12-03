@@ -29,7 +29,25 @@ Vulkan. Windows x86-64 is the primary target; Linux builds are supported too.
 
 **With [RecompLauncher](https://recomplauncher.com/game/monado-fix-portable)** (Windows and Linux): install Monado
 there, pick the folder that holds your `exefs` and `romfs` (or your `.nup`), and press Play. It builds the game code once from your
-copy, prepares the shaders (a tick on its setup screen) and shows the video, upscaling, frame-rate and language settings on the game's page (`recomplauncher.json`).
+copy, prepares the shaders (a tick on its setup screen) and puts Monado's settings on the game's page
+(`recomplauncher.json`), grouped as in Monado's own launcher and usable from a controller in Big Picture mode:
+
+- **Display and graphics:** quality preset, window and fullscreen mode, aspect ratio, HUD size, resolution, upscaler
+  (DLSS / FSR 4 Lite / FSR 3.1 / FSR 1) and its quality, frame generation (Windows), SMAA, the game's own TAA, blur and depth of
+  field, and every detail option (grass and object distance, shadows, texture filtering, ambient occlusion,
+  reflections, bloom...).
+- **HDR:** on / off, peak brightness, paper white and menu brightness (tone mapper, gamma and saturation under
+  advanced options).
+- **Frame rate and overlay:** FPS target, V-Sync, cutscene frame rate, frame limiter, background FPS cap, and the
+  performance overlay's style, corner and size.
+- **Audio and language:** volume, 5.1 / stereo output, mute in the background, video sound, game language.
+- **Controls:** button prompts, vibration, stick dead zone, mouse camera and sensitivity, and keyboard and mouse
+  bindings (two keys per action, the same bindings as the F1 menu).
+- **Gameplay:** run speed, party leader switching, the Quick Step gem slot and 99 save slots. The cheats and the
+  troubleshooting options (occlusion culling, Vulkan version) are under advanced options.
+
+The game's own 200 achievements count as Recomp Achievements there: unlock toasts, Beaten / Mastered and the
+leaderboards ([`docs/guides/RECOMPLAUNCHER.md`](docs/guides/RECOMPLAUNCHER.md)).
 
 Extra launchers: `Play Monado (performance metrics).bat` and `Play Monado (stutter diagnostics).bat` are
 diagnostic variants; `Crear Monado Portable.bat` builds a movable folder for another PC / USB disk (for your own
@@ -74,7 +92,7 @@ Monado-Reborn builds on the original Monado project with major graphics, perform
   lifter and the runtime this project derives from.
 - **Monado II** ([brendonbusker](https://github.com/brendonbusker/Monado-II), MIT) — cheats and menu / save mods.
 - **Development of this fork:** [Ivanprestef2](https://github.com/Ivanprestef2), [Marval53](https://github.com/Marval53),
-  [Cha1N1](https://github.com/Cha1N1), [9e9xh0](https://github.com/9e9xh0), with AI assistance where noted in the
+  [Cha1N1](https://github.com/Cha1N1), [9e9xh0](https://github.com/9e9xh0), [Fiodorwellfme](https://github.com/Fiodorwellfme) , with AI assistance where noted in the
   repository history.
 
 ## Español

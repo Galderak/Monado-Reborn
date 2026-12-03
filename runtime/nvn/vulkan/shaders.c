@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <zlib.h>
 
 #include "shaders.h"
 #include "../../cache_validation.h"
@@ -45,7 +46,8 @@ static uint64_t src_hash(const char *src, int stage) {
     return src_hash_opt(src, stage, stage_opt(stage));
 }
 
-// [XCDE] SPIR-V pack: cache/spirv.pack (records: u32 'XSPV', u32 bytes, u64 hash, SPIR-V) and cache/spirv.idx (24-byte
+// [XCDE] SPIR-V pack: cache/spirv.pack (records: u32 CRC, u32 'XSP2', u32 bytes, u64 hash, SPIR-V;
+// legacy 'XSPV' has no CRC) and cache/spirv.idx (24-byte
 // entries: u64 hash, u64 data offset, u32 bytes, u32 check), both append-only. One file instead of ~100,000: each first
 // open of a loose .spv after a reboot or a Defender update cost ~3.7 ms of scanning (a boot reads ~7,000: +25 s).
 // Appends hold an exclusive lock on the index file, so test runs, the precompiler and the game can share it; a process
@@ -132,8 +134,10 @@ static void pack_refresh(void) {
         ssize_t got = pread64_(idx_fd, buf, (size_t)want, idx_read);
         if (got <= 0) break;
         got -= got % (ssize_t)sizeof(PackEntry);
+        if (!got) break;
         for (ssize_t i = 0; i < got / (ssize_t)sizeof(PackEntry); i++)
-            if (buf[i].hash && buf[i].check == pack_check(&buf[i]) && buf[i].off + buf[i].bytes <= (uint64_t)psz)
+            if (buf[i].hash && buf[i].check == pack_check(&buf[i]) &&
+                buf[i].off <= (uint64_t)psz && buf[i].bytes <= (uint64_t)psz - buf[i].off)
                 pack_insert(&buf[i]);
         idx_read += got;
     }
@@ -171,6 +175,42 @@ static void file_lock(int fd, bool on) {
 #endif
 }
 
+static uint32_t pack_payload_crc(const uint32_t *spv, size_t bytes) {
+    return (uint32_t)crc32(0, (const Bytef *)spv, (uInt)bytes);
+}
+
+static bool pack_legacy_words_valid(const uint32_t *spv, size_t words) {
+    // Legacy records have no payload checksum. At least reject malformed
+    // instruction framing before trusting them or passing them to a driver.
+    if (words <= 5) return false;
+    for (size_t i = 5; i < words;) {
+        uint32_t count = spv[i] >> 16;
+        if (!count || count > words - i) return false;
+        i += count;
+    }
+    return true;
+}
+
+static uint32_t *pack_load_entry(const PackEntry *entry) {
+    if (!entry || !entry->hash || !xcde_spirv_size_valid(entry->bytes) || entry->off < 16) return NULL;
+    PackEntry c = *entry;
+    uint32_t hdr[5] = {0};
+    size_t leading = c.off < sizeof hdr ? sizeof(uint32_t) : 0;
+    size_t header_size = sizeof hdr - leading;
+    if (pread64_(pack_fd, (uint8_t *)hdr + leading, header_size, (int64_t)c.off - (int64_t)header_size) != (ssize_t)header_size ||
+        hdr[2] != c.bytes || ((uint64_t)hdr[4] << 32 | hdr[3]) != c.hash) return NULL;
+    const bool checksummed = !leading && hdr[1] == 0x32505358u;
+    if (!checksummed && hdr[1] != 0x56505358u) return NULL;
+    uint32_t *d = malloc(c.bytes);
+    if (!d || pread64_(pack_fd, d, c.bytes, (int64_t)c.off) != (ssize_t)c.bytes ||
+        !xcde_spirv_valid(d, c.bytes, g_vk.api_version >= VK_API_VERSION_1_3 ? 0x10600 : 0x10500) ||
+        (checksummed ? pack_payload_crc(d, c.bytes) != hdr[0] : !pack_legacy_words_valid(d, c.bytes / 4))) {
+        free(d);
+        return NULL;
+    }
+    return d;
+}
+
 static uint32_t *pack_get(uint64_t h, size_t *nwords) {
     pthread_mutex_lock(&pack_lock);
     if (!pack_open()) { pthread_mutex_unlock(&pack_lock); return NULL; }
@@ -178,16 +218,8 @@ static uint32_t *pack_get(uint64_t h, size_t *nwords) {
     if (!e) { pack_refresh(); e = pack_find(h); }
     PackEntry c = e ? *e : (PackEntry){0};
     pthread_mutex_unlock(&pack_lock);
-    if (!c.hash || !xcde_spirv_size_valid(c.bytes) || c.off < 16) return NULL;
-    uint32_t hdr[4];
-    uint32_t *d = malloc(c.bytes);
-    if (!d || pread64_(pack_fd, hdr, 16, (int64_t)c.off - 16) != 16 || hdr[0] != 0x56505358u || hdr[1] != c.bytes ||
-        ((uint64_t)hdr[3] << 32 | hdr[2]) != h || pread64_(pack_fd, d, c.bytes, (int64_t)c.off) != (ssize_t)c.bytes ||
-        !xcde_spirv_valid(d, c.bytes, g_vk.api_version >= VK_API_VERSION_1_3 ? 0x10600 : 0x10500)) {
-        free(d);
-        return NULL;
-    }
-    *nwords = c.bytes / 4;
+    uint32_t *d = pack_load_entry(&c);
+    if (d) *nwords = c.bytes / 4;
     return d;
 }
 
@@ -204,19 +236,23 @@ static bool pack_put(uint64_t h, const uint32_t *spv, size_t nwords) {
     if (!pack_open()) { pthread_mutex_unlock(&pack_lock); return false; }
     file_lock(idx_fd, true);
     pack_refresh();  // (another process may have stored it meanwhile)
-    bool ok = pack_find(h) != NULL;
+    // An index entry can point to a damaged payload. Replace it by appending
+    // a valid record; the newest index entry wins during refresh.
+    uint32_t *existing = pack_load_entry(pack_find(h));
+    bool ok = existing != NULL;
+    free(existing);
     int64_t psz = fd_size(pack_fd), isz = fd_size(idx_fd);
     if (!ok && psz >= 0 && isz >= 0) {
         size_t bytes = nwords * 4;
-        uint8_t *rec = malloc(16 + bytes);
+        uint32_t hdr[5] = {pack_payload_crc(spv, bytes), 0x32505358u, (uint32_t)bytes, (uint32_t)h, (uint32_t)(h >> 32)};
+        uint8_t *rec = malloc(sizeof hdr + bytes);
         if (!rec) { file_lock(idx_fd, false); pthread_mutex_unlock(&pack_lock); return false; }
-        uint32_t hdr[4] = {0x56505358u, (uint32_t)bytes, (uint32_t)h, (uint32_t)(h >> 32)};
-        memcpy(rec, hdr, 16);
-        memcpy(rec + 16, spv, bytes);
-        PackEntry e = {h, (uint64_t)psz + 16, (uint32_t)bytes, 0};
+        memcpy(rec, hdr, sizeof hdr);
+        memcpy(rec + sizeof hdr, spv, bytes);
+        PackEntry e = {h, (uint64_t)psz + sizeof hdr, (uint32_t)bytes, 0};
         e.check = pack_check(&e);
         isz -= isz % (int64_t)sizeof e;  // (a torn entry from a crash is overwritten)
-        ok = pwrite64_(pack_fd, rec, 16 + bytes, psz) == (ssize_t)(16 + bytes) &&
+        ok = pwrite64_(pack_fd, rec, sizeof hdr + bytes, psz) == (ssize_t)(sizeof hdr + bytes) &&
              pwrite64_(idx_fd, &e, sizeof e, isz) == (ssize_t)sizeof e;
         free(rec);
         if (ok) { pack_insert(&e); if (idx_read == isz) idx_read += sizeof e; }
@@ -349,7 +385,12 @@ uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t 
     // the optimized hash) unless the user explicitly forced LARECOMP_VK_OPT or XCDE_FS_OPT.
     bool compile_opt = want_opt;
     uint64_t store_h = h;
-    if (want_opt && !getenv("XCDE_PRECOMPILING") && !getenv("LARECOMP_VK_OPT") && !getenv("XCDE_FS_OPT")) {
+    // [XCDE] Colony 9 road decals (fs 72d95acc00 etc., Commercial District): the unoptimized (O0) SPIR-V of fragment
+    // shaders that read their own G-buffer pixel through a storage image (SULD -> imageLoad) rendered garbage material
+    // above 720p internal on RADV (the lighting then laid the planar reflection - a mirror image of the walls and trees
+    // - over the road); the optimized SPIR-V of the same GLSL is correct. Those few shaders always compile optimized.
+    bool needs_opt = want_opt && stage == STAGE_FRAGMENT && (strstr(src, "imageLoad(") || strstr(src, "imageStore("));
+    if (want_opt && !needs_opt && !getenv("XCDE_PRECOMPILING") && !getenv("LARECOMP_VK_OPT") && !getenv("XCDE_FS_OPT")) {
         compile_opt = false;
         store_h = src_hash_opt(src, stage, false);
         if (!nocache) {
@@ -485,6 +526,34 @@ VkDescriptorSetLayout vk_set_layout(const VkBindingInfo *b, int n, uint32_t set,
 }
 
 // ================================================================== built-in shaders
+#define HDR_UI_GAMMA_GLSL \
+    "vec3 ui_gamma(vec3 l, float gamma) { float y=dot(l,vec3(0.2126,0.7152,0.0722)); " \
+    "return y>0.0 && y<1.0 ? l*pow(y,gamma-1.0) : l; }\n"
+
+#define HDR_PQ_DITHER_GLSL \
+    "vec3 dither_pq(vec3 code) {\n" \
+    "  const int bayer[16] = int[16](0,8,2,10,12,4,14,6,3,11,1,9,15,7,13,5);\n" \
+    "  ivec2 p = ivec2(gl_FragCoord.xy) & 3;\n" \
+    "  float d = ((float(bayer[p.y*4+p.x])+0.5)/16.0-0.5)/1023.0;\n" \
+    "  return clamp(code+vec3(d),0.0,1.0);\n" \
+    "}\n"
+// Host menu backdrop. The ordinary presentation path retains a single texture lookup.
+#define PRESENT_SAMPLE_GLSL \
+    "layout(push_constant) uniform PresentParams { layout(offset = 32) float nits; float gamma; float blur; } pc;\n" \
+    "vec3 present_sample() {\n" \
+    "  vec3 c = texture(t,uv).rgb;\n" \
+    "  if (pc.blur <= 0.0) return c;\n" \
+    "  vec2 step_uv = vec2(pc.blur * float(textureSize(t,0).y) / float(textureSize(t,0).x), pc.blur);\n" \
+    "  c *= 4.0;\n" \
+    "  for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {\n" \
+    "    if (x != 0 || y != 0) {\n" \
+    "      float weight = (x == 0 || y == 0) ? 2.0 : 1.0;\n" \
+    "      c += weight * texture(t, clamp(uv + vec2(x,y)*step_uv, vec2(0), vec2(1))).rgb;\n" \
+    "    }\n" \
+    "  }\n" \
+    "  return c * (0.78 / 16.0);\n" \
+    "}\n"
+
 static const char *builtin_src(const char *name, int *stage) {
     if (!strcmp(name, "present.vert")) {
         *stage = STAGE_VERTEX;
@@ -505,7 +574,121 @@ static const char *builtin_src(const char *name, int *stage) {
                "layout(set = 0, binding = 0) uniform sampler2D t;\n"
                "layout(location = 0) in vec2 uv;\n"
                "layout(location = 0) out vec4 o;\n"
-               "void main() { o = vec4(texture(t, uv).rgb, 1.0); }\n";
+               PRESENT_SAMPLE_GLSL
+               "void main() { o = vec4(present_sample(), 1.0); }\n";
+    }
+    if (!strcmp(name, "present_hdr.frag")) {
+        *stage = STAGE_FRAGMENT;
+        return "#version 450\n"
+               "layout(set = 0, binding = 0) uniform sampler2D t;\n"
+               "layout(location = 0) in vec2 uv;\n"
+               "layout(location = 0) out vec4 o;\n"
+               PRESENT_SAMPLE_GLSL
+               "vec3 srgb_to_linear(vec3 c) { return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, lessThanEqual(c, vec3(0.04045))); }\n"
+               "vec3 pq(vec3 nits) { const float m1=0.1593017578125, m2=78.84375, c1=0.8359375, c2=18.8515625, c3=18.6875; vec3 p=pow(clamp(nits/10000.0,0.0,1.0),vec3(m1)); return pow((c1+c2*p)/(1.0+c3*p),vec3(m2)); }\n"
+               HDR_PQ_DITHER_GLSL
+               "const mat3 to2020=mat3(0.6274040,0.0690970,0.0163916, 0.3292820,0.9195400,0.0880132, 0.0433136,0.0113612,0.8955950);\n"
+               HDR_UI_GAMMA_GLSL
+               "void main() {\n"
+               "vec3 s=clamp(present_sample(),0.0,1.0); vec3 l=srgb_to_linear(s);\n"
+               "vec3 b=to2020*ui_gamma(l,pc.gamma);\n"
+               "o=vec4(dither_pq(pq(max(b,vec3(0.0))*pc.nits)),1.0); }\n";
+    }
+    if (!strcmp(name, "present_pq.frag")) {
+        *stage = STAGE_FRAGMENT;
+        // XCDE_HDR_SCENE_TEST: pass through values already encoded as BT.2020/PQ by the experimental
+        // XC1 LUT-pass override. This intentionally skips the regular SDR-to-PQ conversion.
+        return "#version 450\n"
+               "layout(set = 0, binding = 0) uniform sampler2D t;\n"
+               "layout(location = 0) in vec2 uv;\n"
+               "layout(location = 0) out vec4 o;\n"
+               PRESENT_SAMPLE_GLSL
+               HDR_PQ_DITHER_GLSL
+               "void main() { o = vec4(dither_pq(present_sample()), 1.0); }\n";
+    }
+    if (!strcmp(name, "hdr_restore.frag")) {
+        *stage = STAGE_FRAGMENT;
+        // Recover float PQ only where later guest draws left the pixel intact.
+        return "#version 450\n"
+               "layout(set=0,binding=0) uniform sampler2D guest_tex;\n"
+               "layout(set=0,binding=1) uniform sampler2D base_tex;\n"
+               "layout(set=0,binding=2) uniform sampler2D precise_tex;\n"
+               "layout(location=0) out vec4 o;\n"
+               "void main() { ivec2 p=ivec2(gl_FragCoord.xy); vec3 g=texelFetch(guest_tex,p,0).rgb;\n"
+               "  vec3 b=texelFetch(base_tex,p,0).rgb; o=vec4(all(equal(g,b)) ? texelFetch(precise_tex,p,0).rgb : g,1.0); }\n";
+    }
+    if (!strcmp(name, "hdr_ui.frag")) {
+        *stage = STAGE_FRAGMENT;
+        // Scale the late UI contribution around the scene captured after the LUT pass.
+        // Inputs 0/1 are the scene-only and scene-plus-UI images in BT.2020/PQ code values.
+        return "#version 450\n"
+               "layout(set = 0, binding = 0) uniform sampler2D scene_tex;\n"
+               "layout(set = 0, binding = 1) uniform sampler2D ui_tex;\n"
+               "layout(set = 0, binding = 2) uniform sampler2D precise_tex;\n"
+               "layout(push_constant) uniform P { vec4 settings; vec4 unused; } pc;\n"
+               "layout(location = 0) out vec4 o;\n"
+               "float pq_nits(float v) { const float m1=0.1593017578125, m2=78.84375, c1=0.8359375, c2=18.8515625, c3=18.6875; float p=pow(clamp(v,0.0,1.0),1.0/m2); float d=c2-c3*p; return d>0.0 ? 10000.0*pow(max(p-c1,0.0)/d,1.0/m1) : 10000.0; }\n"
+               "float pq(float n) { const float m1=0.1593017578125, m2=78.84375, c1=0.8359375, c2=18.8515625, c3=18.6875; float p=pow(clamp(n/10000.0,0.0,1.0),m1); return pow((c1+c2*p)/(1.0+c3*p),m2); }\n"
+               // UI is blended into the PQ-coded scene target by the game. Treat only positive luminance additions
+               // as UI emission; keep negative deltas (dark translucent panels and shadows) at their original level.
+               // Scaling both signs around the scene can drive broad dark overlays below zero and black out menus.
+               "void main() { ivec2 pixel=ivec2(gl_FragCoord.xy); vec3 s=texelFetch(scene_tex,pixel,0).rgb, f=texelFetch(ui_tex,pixel,0).rgb; if (all(equal(s,f))) { o=texelFetch(precise_tex,pixel,0); return; } float scale=max(pc.settings.x,0.0)/203.0; vec3 sn=vec3(pq_nits(s.r),pq_nits(s.g),pq_nits(s.b)); vec3 fn=vec3(pq_nits(f.r),pq_nits(f.g),pq_nits(f.b)); vec3 d=fn-sn; vec3 ui=max(d,vec3(0.0)); float y=dot(ui,vec3(0.2627,0.6780,0.0593))/203.0; if(y>0.0 && y<1.0) ui*=pow(y,pc.settings.y-1.0); vec3 outn=fn-max(d,vec3(0.0))+ui*scale; o=vec4(pq(outn.r),pq(outn.g),pq(outn.b),1.0); }\n";
+    }
+    if (!strcmp(name, "hdr_field_fade.frag")) {
+        *stage = STAGE_FRAGMENT;
+        return "#version 450\n"
+               "layout(set=0,binding=0) uniform sampler2D field_tex;\n"
+               "layout(set=0,binding=1) uniform sampler2D blur_mask;\n"
+               "layout(push_constant) uniform P { vec4 settings; vec4 unused; } pc;\n"
+               "layout(location=0) out vec4 color;\n"
+               "void main() {\n"
+               "  vec2 uv=gl_FragCoord.xy/vec2(textureSize(field_tex,0));\n"
+               "  float sharp=1.0-clamp(texture(blur_mask,uv).a*pc.settings.x,0.0,1.0);\n"
+               "  color=texelFetch(field_tex,ivec2(gl_FragCoord.xy),0)*sharp;\n"
+               "}\n";
+    }
+    if (!strcmp(name, "hdr_tip.frag")) {
+        *stage = STAGE_FRAGMENT;
+        // Scene is BT.2020/PQ. The HUD layer holds premultiplied game UI RGB and coverage.
+        return "#version 450\n"
+               "layout(set = 0, binding = 0) uniform sampler2D scene_tex;\n"
+               "layout(set = 0, binding = 1) uniform sampler2D ui_tex;\n"
+               "layout(set = 0, binding = 2) uniform sampler2D glow_tex;\n"
+               "layout(set = 0, binding = 3) uniform sampler2D field_hud_tex;\n"
+               "layout(set = 0, binding = 4) uniform sampler2D field_fade_mask;\n"
+               "layout(push_constant) uniform P { vec4 settings; vec4 transition; } pc;\n"
+               "layout(location = 0) out vec4 o;\n"
+               "float pq_nits(float v) { const float m1=0.1593017578125, m2=78.84375, c1=0.8359375, c2=18.8515625, c3=18.6875; float p=pow(clamp(v,0.0,1.0),1.0/m2); float d=c2-c3*p; return d>0.0 ? 10000.0*pow(max(p-c1,0.0)/d,1.0/m1) : 10000.0; }\n"
+               "float pq(float n) { const float m1=0.1593017578125, m2=78.84375, c1=0.8359375, c2=18.8515625, c3=18.6875; float p=pow(clamp(n/10000.0,0.0,1.0),m1); return pow((c1+c2*p)/(1.0+c3*p),m2); }\n"
+               HDR_UI_GAMMA_GLSL
+               "vec3 display_nits(vec3 c, float white, float gamma) {\n"
+               "  vec3 a=abs(c); vec3 l=sign(c)*mix(a/12.92,pow((a+0.055)/1.055,vec3(2.4)),greaterThan(a,vec3(0.04045)));\n"
+               "  return mat3(0.6274040,0.0690970,0.0163916,0.3292820,0.9195400,0.0880132,0.0433136,0.0113612,0.8955950)*ui_gamma(l,gamma)*white;\n"
+               "}\n"
+               "vec3 ui_nits(vec3 c) { return display_nits(c,pc.settings.x,pc.settings.w); }\n"
+               "void main() { ivec2 p=ivec2(gl_FragCoord.xy); vec3 s=texelFetch(scene_tex,p,0).rgb; vec4 h=texelFetch(ui_tex,p,0);\n"
+               "  if(pc.transition.y>0.0 && h.a<1.0) {\n"
+               "    vec2 uv=gl_FragCoord.xy/vec2(textureSize(scene_tex,0));\n"
+               "    float weight=pc.transition.z>0.0 ? 1.0 : 1.0-clamp(texture(field_fade_mask,uv).a*pc.transition.x,0.0,1.0);\n"
+               "    h+=texelFetch(field_hud_tex,p,0)*(weight*pc.transition.y*(1.0-h.a));\n"
+               "  }\n"
+               "  vec3 glow=pc.settings.y>0.0 ? texelFetch(glow_tex,p,0).rgb : vec3(0.0);\n"
+               "  if (pc.settings.z <= 0.0 && h.a <= 0.0 && all(equal(glow,vec3(0.0)))) { o=vec4(s,1.0); return; }\n"
+               "  vec3 n=pc.settings.z > 0.0 ? display_nits(s,pc.settings.z,1.0) : vec3(pq_nits(s.r),pq_nits(s.g),pq_nits(s.b));\n"
+               "  if (h.a >= 1.0) n=ui_nits(h.rgb);\n"
+               "  else if (h.a > 0.0) {\n"
+               // The HUD attachment contains coverage-premultiplied sRGB. Blend
+               // the SDR-range backdrop in that space to preserve soft glows,
+               // then carry the HDR and wide-gamut residual through separately.
+               "    vec3 backdrop = mat3(1.660491,-0.124550,-0.018151,-0.587641,1.132900,-0.100579,-0.072850,-0.008349,1.118730) * n;\n"
+               "    vec3 base = clamp(backdrop/max(pc.settings.x,1.0),0.0,1.0);\n"
+               "    vec3 encoded = mix(1.055*pow(base,vec3(1.0/2.4))-0.055,12.92*base,lessThanEqual(base,vec3(0.0031308)));\n"
+               "    vec3 residual = n-display_nits(encoded,pc.settings.x,1.0);\n"
+               "    n=display_nits(h.rgb+encoded*(1.0-h.a),pc.settings.x,1.0)+residual*(1.0-h.a);\n"
+               "    vec3 straight=h.rgb/h.a; n+=(ui_nits(straight)-display_nits(straight,pc.settings.x,1.0))*h.a;\n"
+               "  }\n"
+               "  n+=ui_nits(glow);\n"
+               "  o=vec4(pq(n.r),pq(n.g),pq(n.b),1.0); }\n";
     }
     // ---- post passes before the present (Video tab "Anti-aliasing" / "Upscaler"): exec.c vk_present_draw.
     // Each draws a fullscreen triangle into an image the size of its output; push constants: two vec4.
@@ -523,9 +706,13 @@ static const char *builtin_src(const char *name, int *stage) {
                "layout(set = 0, binding = 0) uniform sampler2D t;\n"
                "layout(push_constant) uniform P { vec4 a; vec4 b; } pc;\n"
                "layout(location = 0) out vec4 o;\n"
+               "vec3 encode_pq(vec3 c) {\n"
+               "  vec3 p = pow(clamp(c * (203.0 / 10000.0), 0.0, 1.0), vec3(0.1593017578125));\n"
+               "  return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), vec3(78.84375));\n"
+               "}\n"
                "void main() { vec3 c = max(texture(t, gl_FragCoord.xy * pc.a.xy).rgb, vec3(0.0));\n"
                "vec3 s = mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, lessThanEqual(c, vec3(0.0031308)));\n"
-               "o = vec4(s, 1.0); }\n";
+               "o = vec4(pc.a.z > 0.5 ? encode_pq(c) : s, 1.0); }\n";
     }
     if (!strcmp(name, "tmp_hud.frag")) {
         *stage = STAGE_FRAGMENT;
@@ -535,6 +722,10 @@ static const char *builtin_src(const char *name, int *stage) {
                "layout(set = 0, binding = 2) uniform sampler2D sceneTex;\n"
                "layout(push_constant) uniform P { vec4 a; vec4 b; } pc;\n"
                "layout(location = 0) out vec4 o;\n"
+               "vec3 encode_pq(vec3 c) {\n"
+               "  vec3 p = pow(clamp(c * (203.0 / 10000.0), 0.0, 1.0), vec3(0.1593017578125));\n"
+               "  return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), vec3(78.84375));\n"
+               "}\n"
                "vec3 lin2srgb(vec3 c) {\n"
                "  c = max(c, vec3(0.0));\n"
                "  return mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, lessThanEqual(c, vec3(0.0031308)));\n"
@@ -542,7 +733,8 @@ static const char *builtin_src(const char *name, int *stage) {
                "void main() {\n"
                "  vec2 uv = gl_FragCoord.xy * pc.a.xy;\n"
                "  vec3 up = texture(upTex, uv).rgb;\n"
-               "  if (pc.b.y != 0.0) up = lin2srgb(up);\n"
+               "  if (pc.b.y > 1.5) up = encode_pq(up);\n"
+               "  else if (pc.b.y > 0.5) up = lin2srgb(up);\n"
                "  vec3 fin = texture(finalTex, uv).rgb;\n"
                "  vec3 s0 = texture(sceneTex, uv).rgb;\n"
                "  vec3 d = fin - s0;\n"
@@ -812,7 +1004,10 @@ static const char *builtin_src(const char *name, int *stage) {
                "  ivec2 cp = csz == rsz ? p : min(ivec2(normP * vec2(csz)), csz - 1);\n"
                "  vec3 c = texelFetch(colorTex, cp, 0).rgb;\n"
                // [XCDE] T-LINUX-FSR3 / T-FSR4-LITE: the native Linux upscalers take linear colour (pc.c.x)
-               "  if (pc.c.x > 0.5)\n"
+               "  if (pc.c.x > 1.5) {\n"
+               "    vec3 p = pow(clamp(c, 0.0, 1.0), vec3(1.0 / 78.84375));\n"
+               "    c = pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), vec3(1.0 / 0.1593017578125)) * (10000.0 / 203.0);\n"
+               "  } else if (pc.c.x > 0.5)\n"
                "    c = mix(pow((max(c, vec3(0.0)) + 0.055) / 1.055, vec3(2.4)), c / 12.92, lessThanEqual(c, vec3(0.04045)));\n"
                "  oColor = vec4(c, 1.0);\n"
                "  oHud = vec4(0.0);\n"

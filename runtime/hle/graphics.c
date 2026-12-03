@@ -10,6 +10,10 @@
 static _Atomic uint64_t request;
 static void enemy_range_live(void);  // T284, below
 void xcde_graphics_publish(const GraphicsOptions *o) { atomic_store_explicit(&request,gfx_pack(o),memory_order_release); }
+// [XCDE] T283: renderer reads the published live Bloom choice.
+bool xcde_graphics_bloom_enhanced(void) {
+    return gfx_value(atomic_load_explicit(&request, memory_order_acquire), GFX_BLOOM) == GFX_BLOOM_ENHANCED;
+}
 // Per-view configurations can be reused without another memcpy. Restore only
 // the fields our previous overlay actually changed, before native camera setup.
 // A new native copy supersedes that saved state. This makes On/Off -> Original

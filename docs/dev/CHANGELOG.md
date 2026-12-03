@@ -684,3 +684,46 @@ Review follow-ups on the two commits above (the Windows runtime is still not exe
   drawn after it). User confirmed in play. Runtime only: game library id and shader cache unchanged.
 - Lesson: the first two attempts guessed from the code; the edge log (object ids and boxes) showed which object drew
   what at once. Get it first for any HUD jump.
+
+## 2026-11-29 — T283 Enhanced bloom
+
+- F1 switches live among Off, Original and Enhanced. Existing `bloom = on` settings load as Enhanced.
+- Enhanced starts its own bloom pyramid at half the render width and height and applies normalized 13-tap
+  filtering to each reduction. The overlapping filter uses the design described in
+  [Jorge Jimenez's SIGGRAPH 2014 presentation](https://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare/).
+- Ordinary quarter-resolution targets follow the render scale by default. An explicit
+  `XCDE_QRES_SCALE_CAP` still overrides the default.
+- The Linux CMake release build and local CI passed, along with the focused native graphics-options and
+  shader-signature tests. A deterministic `load_walk.txt` replay on a Radeon RX 7900 XTX (RADV, Vulkan 1.4)
+  compared frames 2079–2081 against base `4e1a943`, with 3840×2160 internal rendering and a 2560×1440
+  capture. The local frame-2080 draw logs showed a first bloom target of 320×180 on the base with its
+  default cap and 1920×1080 with Enhanced and the new default. Both reconstructed bloom at 1920×1080.
+  Local logs and game-derived captures are excluded. Visual jitter reduction and GPU cost remain unmeasured.
+
+## 2026-11-30 — T284 Enhanced bloom falloff
+
+- Enhanced Bloom uses the Original target extent as a reference for its overlapping reductions.
+  Normalized tent sampling at combine and reconstruction retains the guest's level weights and
+  colour processing.
+- Fixed Enhanced tuning uses 300% blur radius, 50% horizontal spread, 50% vertical spread, and
+  200% combine spread. F1 and the launcher expose the existing bloom mode selector.
+- Replayed `tests/routes/load_walk.txt` from the same save in the Clang Release PR build and the
+  prior adjustable build at the fixed values. At frame 2083 (2560×1440, RX 7900 XTX, Mesa RADV
+  26.2.7), mean absolute RGB differences were below 0.005 per channel in 8-bit units. This
+  checks the fixed preset at one field frame. Camera-motion stability was not measured.
+
+## 2026-12-02 — release preparation for Monado Reborn 1.0 (build 21.0.0)
+
+- **Change of rules (Article I):** accepted [ADR 0013](../adr/0013-variant-seed-publication.md). `CONTRIBUTING.md`
+  Article I.5 now names `data/variants_seed.bin` as the one allowed exception: numeric pipeline-state keys recorded by
+  our own runtime, no shader code, assets or text. Reason: the seed has shipped in every release on purpose and makes
+  the first-start shader precompile useful; leaving the exception unwritten made the constitution inaccurate.
+- **Versions:** from v21.0.0 the project follows semantic versioning and v21 is published as "1.0" (new "Versions"
+  section in `CONTRIBUTING.md`; `upd_display` in `tools/launcher/update_check.h`). Tags keep rising, so update checks
+  are unaffected.
+- **Packages:** both packagers now ship `LICENSE` and `NOTICE.md` (`copy_legal` in `tools/package/make_portable.py`,
+  `make_appimage.py`), with tests in `tests/unit/test_make_portable.py`.
+- **Task ledger:** reviewed every open item in [`tasks.md`](tasks.md). 28 items done by later work are closed with
+  their evidence, and the rest are grouped in the new "Release review" section: what must close before 1.0, what is
+  fixed and waiting for confirmation, known bugs, and the backlog after 1.0.
+- Draft release notes: [`RELEASE_NOTES_v21.0.0.md`](../../RELEASE_NOTES_v21.0.0.md).

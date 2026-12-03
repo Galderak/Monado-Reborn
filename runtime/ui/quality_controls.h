@@ -5,7 +5,7 @@
 #include "../quality_policy.h"
 #include "../graphics_options.h"
 #include "../fps_limiter.h"
-static inline bool monado_quality_controls(Settings *s, bool en) {
+static inline bool monado_quality_controls(Settings *s, bool en, void (*after_limiter)(Settings *, bool) = nullptr) {
     XcdeQuality before=xcde_quality_current(s); int old_fps=s->fps, old_lim=s->fps_limiter, old_preset=s->quality_preset;
     static const int k_preset_order[] = {QUALITY_QUALITY, QUALITY_BALANCED, QUALITY_HANDHELD, QUALITY_PERFORMANCE, QUALITY_POTATO, QUALITY_CUSTOM};
     int ui_p = 1; // Balanced
@@ -69,6 +69,7 @@ static inline bool monado_quality_controls(Settings *s, bool en) {
           "Early: RTSS / MangoHud style host limiter before each frame (fixed-cadence sleep + spin) for flatter frame times and lower latency. Applies live."
         : "Predeterminado: usa el limitador del juego.\n"
           "Temprano: limitador del host estilo RTSS / MangoHud antes de cada frame (espera fija + spin) para tiempos más estables y menor latencia. Se aplica al instante.");
+    if (after_limiter) after_limiter(s, en);
     ImGui::TextWrapped("%s",en ? "Targets depend on hardware. Frame rate changes apply live (F1); some preset options (blur, shadow maps/mask, prop LOD) apply on restart." :
                        "El objetivo depende del equipo. Los FPS se aplican en vivo (F1); algunos ajustes de perfil (desenfoque, mapas/máscara de sombras, LOD) se aplican al reiniciar.");
     if (s->res_mode==RES_DYNAMIC && s->dynamic_max_height)
@@ -102,6 +103,8 @@ static inline const char *monado_gfx_tooltip(int i, bool en) {
                                       "game uses in Future Connected. Applies at once; more enemies on screen costs CPU time."
                                     : "A qué distancia aparecen los enemigos en el campo. Alta: 1,6x el radio del mapa. Ultra: 255 unidades, el\n"
                                       "alcance que usa el juego en Future Connected. Se aplica al instante; más enemigos cuesta tiempo de CPU.";
+    case GFX_BLOOM: return en ? "Enhanced uses a wider bloom filter to reduce shimmer in motion."
+                               : "Mejorado usa un filtro de bloom más amplio para reducir el parpadeo en movimiento.";
     case GFX_AO: return en ? "Original / Off / On: the game's temporal SSAO. Classic: its per-frame SSAO, without the faint trail\n"
                              "behind thin objects (ropes, railings) while the camera moves."
                            : "Original / Desactivado / Activado: el SSAO temporal del juego. Clásica: su SSAO por frame, sin la estela\n"
@@ -120,9 +123,20 @@ static inline bool monado_gfx_group(GraphicsOptions *o, const int *ids, int n, b
     for (int k = 0; k < n; k++) {
         int i = ids[k];
         const char *items[5];
-        for (int v = 0; v < gfx_count(i); v++) items[v] = gfx_display_lang(i, v, en);
+        // [XCDE] T283: display Off first without changing persisted values.
+        const int bloom_order[] = {GFX_BLOOM_OFF, GFX_BLOOM_ORIGINAL, GFX_BLOOM_ENHANCED};
+        int current = gfx_normalize(i, o->value[i]);
+        int selected = current;
+        for (int v = 0; v < gfx_count(i); v++) {
+            int value = i == GFX_BLOOM ? bloom_order[v] : v;
+            items[v] = gfx_display_lang(i, value, en);
+            if (value == current) selected = v;
+        }
         if (width > 0) ImGui::SetNextItemWidth(width);
-        changed |= monado_combo(gfx_label(i, en), &o->value[i], items, gfx_count(i));
+        if (monado_combo(gfx_label(i, en), &selected, items, gfx_count(i))) {
+            o->value[i] = i == GFX_BLOOM ? bloom_order[selected] : selected;
+            changed = true;
+        }
         if (const char *tip = monado_gfx_tooltip(i, en)) ImGui::SetItemTooltip("%s", tip);
     }
     return changed;

@@ -324,3 +324,35 @@ and `audren:u` always downmixed to a 2-channel SDL stream.
   Stereo 2.0 / Surround 5.1).
 - `tests/native/test_audio_options.c` (new), `tests/native/test_settings_roundtrip.c`, `scripts/native_tests.sh`,
   `scripts/native_tests_linux.sh`, `tests/unit/test_audio_surround.py` (new): native C11 and source-contract coverage.
+
+
+## T283 — Enhanced bloom
+
+- `runtime/nvn/vulkan/exec.c`, `textures.c`, `vk.h`: identify bloom draws and scale their Vulkan targets with
+  the live Enhanced mode. `bloom.h` and `bloom_prefilter.h` provide the filtering, and `precompile_sig.c`
+  includes the shader override in the precompile signature.
+- `runtime/graphics_options.h`, `runtime/hle/graphics.c`, `runtime/ui/quality_controls.h`: preserve packed
+  setting values and publish the live selection to the renderer.
+
+## T284 — Enhanced bloom falloff
+
+- `runtime/nvn/vulkan/bloom.h`, `exec.c`, `textures.c`, and `vk.h` implement the Original reference grid
+  and fixed tuning for Enhanced filtering. Original keeps the guest shader path.
+
+## T285 — HDR10 rendering
+
+- The Vulkan executor, image allocation, presentation, and temporal upscaling paths carry the HDR scene and composite the game HUD at a separate luminance. Frame interpolation remains SDR-only.
+- The settings loader, in-game graphics menu, and launcher expose and persist HDR settings.
+
+## RL-ACH — Recomp Achievements and RecompLauncher integration
+
+- `runtime/hle/achievements.c`/`.h` (new) and `runtime/host/rl_achievements_sdk.c` (new, the vendored
+  `third_party/rl_achievements` SDK as one unit): the game's own achievements reach RecompLauncher as `award_<id>`
+  events; `games/xcde/patches.py` `RL-ACH` hooks the native award setter `f_70000b5c50`.
+- `runtime/host/main_boot.c`: `xcde_achievements_init()` after `dispatch_init()`. `runtime/hle/framepace.c`:
+  `xcde_achievements_frame()` at the limiter's exit. `runtime/hle/quickstep_save.c` (Monado II):
+  `xcde_achievements_save_loaded()` in `quickstep_save_adopt`. `runtime/hle/cheats_options.c` (Monado II) and
+  `runtime/cheats_options.h`: `xcde_cheats_any_active()` marks the session Casual.
+- `runtime/host/settings_ini.c`: `RECOMPLAUNCHER_PAD` picks the prompt pack while `button_icons = auto` (not saved).
+- Build lists: `CMakeLists.txt`, `scripts/build_linux.sh`, `build_rt_gfx.sh`, `link_gfx.sh`, `build_boot.sh`,
+  `link_boot.sh`. Docs: `docs/guides/RECOMPLAUNCHER.md`.

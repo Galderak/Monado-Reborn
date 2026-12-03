@@ -25,7 +25,13 @@ run_test() {
   fi
 }
 
+RL_ACH="third_party/rl_achievements/sdk"  # [XCDE] the vendored Recomp Achievements SDK (third_party/rl_achievements/README.md)
+run_test test_achievements -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror -I$RL_ACH/include \
+  -I$RL_ACH/third_party/rcheevos/include -I$RL_ACH/third_party/rcheevos/src -I$RL_ACH/third_party/cjson \
+  tests/native/test_achievements.c runtime/hle/achievements.c runtime/host/rl_achievements_sdk.c -lpthread -lm
+run_test test_char_light -std=c11 -Wall -Wextra -Werror tests/native/test_char_light.c
 run_test test_cliff_batch -std=c11 -Wall -Wextra -Werror tests/native/test_cliff_batch.c
+run_test test_shader_analysis -std=c11 -Wall -Wextra -Werror tests/native/test_shader_analysis.c -lm
 run_test test_display_options -std=c11 -Wall -Wextra -Werror tests/native/test_display_options.c
 run_test test_foliage_distance -std=c11 -Wall -Wextra -Werror tests/native/test_foliage_distance.c runtime/hle/foliage_distance.c -lm
 run_test test_footstep_repeat -std=gnu11 -D_GNU_SOURCE -w -ffunction-sections -fdata-sections -Wl,--gc-sections tests/native/test_footstep_repeat.c -lpthread -lm
@@ -39,6 +45,7 @@ run_test test_code_copy -std=c11 -Wall -Wextra -Werror tests/native/test_code_co
 run_test test_port_core -std=c11 -Wall -Wextra -Werror tests/native/test_port_core.c -lm
 run_test test_prop_lod -std=c11 -Wall -Wextra -Werror tests/native/test_prop_lod.c runtime/hle/graphics.c -lm
 run_test test_render_policy -std=c11 -Wall -Wextra -Werror tests/native/test_render_policy.c
+run_test test_upscaler_policy -std=c11 -Wall -Wextra -Werror tests/native/test_upscaler_policy.c
 run_test test_settings_roundtrip -std=gnu11 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200112L tests/native/test_settings_roundtrip.c runtime/host/settings_ini.c runtime/hle/cheats_options.c runtime/hle/graphics.c runtime/hle/foliage_distance.c -lpthread -lm
 run_test test_stick_click -std=c11 -Wall -Wextra -Werror tests/native/test_stick_click.c
 run_test test_tegra_block_height -std=gnu11 -w tests/native/test_tegra_block_height.c runtime/nvn/tegra.c runtime/nvn/formats.c -lpthread
@@ -46,12 +53,17 @@ run_test test_tegra_copy -std=gnu11 -w tests/native/test_tegra_copy.c runtime/nv
 run_test test_tex_resize -std=c11 -Wall -Wextra -Werror tests/native/test_tex_resize.c
 run_test test_time_math -std=gnu11 -Wall -Wextra -Werror tests/native/test_time_math.c
 run_test test_translate_ldc -std=gnu11 -w tests/native/test_translate_ldc.c runtime/nvn/maxwell/translate.c -lm
+# Shader provenance/semantics and copy command recording regressions from the backend audit.
+run_test test_maxwell_translate -std=gnu11 -w tests/native/test_maxwell_translate.c runtime/nvn/maxwell/translate.c runtime/nvn/formats.c -lm
+XCDE_STRUCTURED_CFG=0 "$OUT/test_maxwell_translate"
+run_test test_nvn_cmdbuf_copy -std=gnu11 -w tests/native/test_nvn_cmdbuf_copy.c -lpthread
 run_test test_translate_tex -std=gnu11 -w tests/native/test_translate_tex.c runtime/nvn/maxwell/translate.c -lm
 # [XCDE] T282 review: the translator is re-entrant (precompile workers translate concurrently): parallel GLSL == serial.
 run_test test_translate_threads -std=gnu11 -w tests/native/test_translate_threads.c runtime/nvn/maxwell/translate.c -lpthread -lm
 run_test test_translate_xfb -std=gnu11 -w tests/native/test_translate_xfb.c runtime/nvn/maxwell/translate.c -lm
 run_test test_translate_vstore -std=gnu11 -w tests/native/test_translate_vstore.c runtime/nvn/maxwell/translate.c -lm
 run_test test_ui_scale -std=c11 -Wall -Wextra -Werror tests/native/test_ui_scale.c -lm
+run_test test_title_exit_model -std=c11 -Wall -Wextra -Werror tests/native/test_title_exit_model.c
 run_test test_window_size -std=c11 -Wall -Wextra -Werror tests/native/test_window_size.c
 run_test test_audio_options -std=c11 -Wall -Wextra -Werror tests/native/test_audio_options.c -lm
 run_test test_fps_limiter -std=c11 -Wall -Wextra -Werror tests/native/test_fps_limiter.c

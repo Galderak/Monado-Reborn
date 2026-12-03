@@ -22,10 +22,12 @@
 #include <string.h>
 
 #include "shader.h"
+#include "shader_analysis.h"
 #include "../../platform.h"  // [XCDE] T275: rt_logf, the timestamped diagnostics log
 
 // [XCDE] T281: per-thread, so precompile workers can translate concurrently (exec.c sets them right before the call).
 _Thread_local uint64_t maxwell_gmem_base, maxwell_gmem_size;
+_Thread_local bool maxwell_vertex_address32;
 bool maxwell_native_fp16 = false;
 const uint8_t *maxwell_dbg_code;
 uint32_t maxwell_dbg_pc;
@@ -94,9 +96,12 @@ typedef struct {
     // CONT jumps to, so the GLSL has no run-time stack arrays. NULL: not resolvable, the arrays as before.
     uint32_t *stk_tgt;
     bool uses_stk_arr;
+    bool tex_query_depth[64];     // TXQ.dimension reads the depth component of this slot
 } Ctx;
 
 static uint64_t bits(uint64_t w, int lo, int n) { return (w >> lo) & ((n == 64) ? ~0ull : ((1ull << n) - 1)); }
+enum { EXIT_CC_FALSE = 0, EXIT_CC_TRUE = 15 };
+static unsigned exit_cc(uint64_t w) { return (unsigned)bits(w, 0, 5); }
 static int64_t sbits(uint64_t w, int lo, int n) {
     int64_t v = (int64_t)bits(w, lo, n);
     return (v & (1ll << (n - 1))) ? v - (1ll << n) : v;
@@ -184,7 +189,8 @@ static uint32_t *resolve_stacks(const uint8_t *code8, size_t end) {
             STK_REACH(t / 8, &T);
             if (guarded) STK_REACH(next, &S);
         } else if (top12 == 0xe300000000000000ull) {  // EXIT
-            if (guarded) STK_REACH(next, &S);
+            if (exit_cc(w) != EXIT_CC_FALSE && exit_cc(w) != EXIT_CC_TRUE) ok = false;
+            else if (guarded || exit_cc(w) == EXIT_CC_FALSE) STK_REACH(next, &S);
         } else if (top12 >= 0xe200000000000000ull && top12 <= 0xe3f0000000000000ull && top12 != 0xe330000000000000ull) {
             ok = false;  // BRX, JMX, CAL, RET, PRET, ...: not followed here
             break;
@@ -577,6 +583,7 @@ static int tex_slot(Ctx *c, uint32_t index, int type, bool shadow, bool array) {
     if (index >= 8192) return 0;
     if (c->tex_slot[index]) {
         int s = c->tex_slot[index] - 1;
+        if (type >= 0 && s < 64) c->info->sampled_tex_mask |= 1ull << s;
         if (type >= 0 && c->tex_weak[s]) {
             ShaderTexture *t = &c->info->tex[s];
             t->type = (uint8_t)type;
@@ -603,6 +610,7 @@ static int tex_slot(Ctx *c, uint32_t index, int type, bool shadow, bool array) {
     t->type = (uint8_t)type;
     t->shadow = shadow;
     t->is_array = array;
+    if (!weak && s < 64) c->info->sampled_tex_mask |= 1ull << s;
     return s;
 }
 
@@ -1199,6 +1207,17 @@ static void emit_tex(Ctx *c, uint64_t w, bool bindless) {
     write_tex_result(c, slot, call, mask, d, RZ, false, false);
 }
 
+// FMZ uses the legacy multiply rule (both signs of zero times Inf/NaN
+// give +0). Use integer magnitude tests, not the host's float/denorm mode.
+static void emit_fmul_fma(char *out, const char *x, const char *y, const char *z,
+                          const char *scale, bool fmz) {
+    if (fmz) out += sprintf(out, "(((as_type<uint>(%s) & 0x7fffffffu) == 0u || "
+                                 "(as_type<uint>(%s) & 0x7fffffffu) == 0u) ? %s : ", x, y, z ? z : "0.0f");
+    if (z) out += sprintf(out, "fma(%s, %s, %s)", x, y, z);
+    else out += sprintf(out, "(%s * %s%s)", x, y, scale);
+    if (fmz) strcpy(out, ")");
+}
+
 // ------------------------------------------------------------------ instruction translation
 static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
     char t[2048], u[2048];
@@ -1216,7 +1235,12 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
     }
     bool guarded = !(pr == PT && !prn);
     if (pr == PT && prn) return;  // @!pt: never executes
+    if (top12 == 0xe300000000000000ull) {
+        if (exit_cc(w) == EXIT_CC_FALSE) return;
+        if (exit_cc(w) != EXIT_CC_TRUE) { fail(c, "EXIT condition %#x at %#x", exit_cc(w), pc); return; }
+    }
     if (guarded) sp(&c->body, "  if (%s) {\n", P(pr, prn));
+    size_t insn_start = c->body.len;
 
 #define OPM(val, mask) ((w & (uint64_t)(mask)) == (uint64_t)(val))
     if (OPM(0xe300000000000000ull, 0xfff0000000000000ull)) {  // EXIT
@@ -1355,14 +1379,19 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         uint32_t mask = (uint32_t)bits(w, 31, 4);
         int slot = tex_slot(c, index, -1, false, false);  // the type comes from a sample, if any
         if (qt == 1 && c->glsl) {  // tsize<slot>() is emitted with the slot's final type
+            char depth[48] = "1u";
+            if (mask & 4u) {
+                c->tex_query_depth[slot] = true;
+                snprintf(depth, sizeof depth, "uint(tdepth%d(int(lv)))", slot);
+            }
             if (c->stage != STAGE_VERTEX) {
                 c->uses_rscale = true;
                 sp(&c->body, "    { uint lv = %s; uvec4 q = uvec4(uint(floor(float(tsize%d(int(lv)).x) / rscale[%d].x + 0.5f)), "
-                   "uint(floor(float(tsize%d(int(lv)).y) / rscale[%d].y + 0.5f)), 1u, uint(textureQueryLevels(t%d)));\n",
-                   R(a), slot, slot + 1, slot, slot + 1, slot);
+                   "uint(floor(float(tsize%d(int(lv)).y) / rscale[%d].y + 0.5f)), %s, uint(textureQueryLevels(t%d)));\n",
+                   R(a), slot, slot + 1, slot, slot + 1, depth, slot);
             } else {
-                sp(&c->body, "    { uint lv = %s; uvec4 q = uvec4(uint(tsize%d(int(lv)).x), uint(tsize%d(int(lv)).y), 1u, uint(textureQueryLevels(t%d)));\n",
-                   R(a), slot, slot, slot);
+                sp(&c->body, "    { uint lv = %s; uvec4 q = uvec4(uint(tsize%d(int(lv)).x), uint(tsize%d(int(lv)).y), %s, uint(textureQueryLevels(t%d)));\n",
+                   R(a), slot, slot, depth, slot);
             }
             int n = 0;
             for (int i = 0; i < 4; i++)
@@ -1414,21 +1443,22 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
     } else if (OPM(0x5c68000000000000ull, 0xfff8000000000000ull) || OPM(0x4c68000000000000ull, 0xfff8000000000000ull) ||
                OPM(0x3868000000000000ull, 0xfef8000000000000ull)) {  // FMUL
         static const char *const scale[] = {"", " * 0.5f", " * 0.25f", " * 0.125f", " * 8.0f", " * 4.0f", " * 2.0f", ""};
-        sprintf(t, "(%s * %s%s)", F(R(a)), NA(F(B(true)), bits(w, 48, 1), false), scale[bits(w, 41, 3)]);
+        emit_fmul_fma(t, F(R(a)), NA(F(B(true)), bits(w, 48, 1), false), NULL, scale[bits(w, 41, 3)], bits(w, 44, 2) == 2);
         set_reg(c, d, FRES(t, bits(w, 50, 1)));
     } else if (OPM(0x1e00000000000000ull, 0xff00000000000000ull)) {  // FMUL32I
-        sprintf(t, "(%s * as_type<float>(0x%08xu))", F(R(a)), (uint32_t)bits(w, 20, 32));
+        sprintf(u, "as_type<float>(0x%08xu)", (uint32_t)bits(w, 20, 32));
+        emit_fmul_fma(t, F(R(a)), u, NULL, "", bits(w, 53, 2) == 2);
         set_reg(c, d, FRES(t, bits(w, 55, 1)));
     } else if (OPM(0x5980000000000000ull, 0xff80000000000000ull) || OPM(0x4980000000000000ull, 0xff80000000000000ull) ||
                OPM(0x5180000000000000ull, 0xff80000000000000ull) || OPM(0x3280000000000000ull, 0xfe80000000000000ull)) {  // FFMA
         const char *bv;
         char cbuf_c[256], bbuf[256];
         const char *cv = operand_c_for_ffma(c, w, cbuf_c, &bv, bbuf);
-        sprintf(t, "fma(%s, %s, %s)", F(R(a)), NA(F(bv), bits(w, 48, 1), false), NA(F(cv), bits(w, 49, 1), false));
+        emit_fmul_fma(t, F(R(a)), NA(F(bv), bits(w, 48, 1), false), NA(F(cv), bits(w, 49, 1), false), NULL, bits(w, 53, 2) == 2);
         set_reg(c, d, FRES(t, bits(w, 50, 1)));
     } else if (OPM(0x0c00000000000000ull, 0xfc00000000000000ull)) {  // FFMA32I
         sprintf(u, "as_type<float>(0x%08xu)", (uint32_t)bits(w, 20, 32));
-        sprintf(t, "fma(%s, %s, %s)", NA(F(R(a)), bits(w, 56, 1), false), u, NA(F(R(d)), bits(w, 57, 1), false));
+        emit_fmul_fma(t, NA(F(R(a)), bits(w, 56, 1), false), u, NA(F(R(d)), bits(w, 57, 1), false), NULL, bits(w, 53, 2) == 2);
         set_reg(c, d, FRES(t, bits(w, 55, 1)));
     } else if (OPM(0x5c60000000000000ull, 0xfff8000000000000ull) || OPM(0x4c60000000000000ull, 0xfff8000000000000ull) ||
                OPM(0x3860000000000000ull, 0xfef8000000000000ull)) {  // FMNMX
@@ -1488,10 +1518,14 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         int rnd = (int)bits(w, 39, 2);
         bool sgn = bits(w, 12, 1), i16 = bits(w, 8, 2) == 1;
         static const char *const rf[] = {"rint", "floor", "ceil", "trunc"};
-        if (i16)
-            sprintf(t, sgn ? "uint(int(clamp(%s(%s), -32768.0f, 32767.0f)))" : "uint(clamp(%s(%s), 0.0f, 65535.0f))", rf[rnd], x);
-        else
-            sprintf(t, sgn ? "uint(int(clamp(%s(%s), -2147483648.0f, 2147483520.0f)))" : "uint(clamp(%s(%s), 0.0f, 4294967040.0f))", rf[rnd], x);
+        const char *cl = c->glsl ? "nclamp" : "clamp";  // [XCDE] IEEE-754 NClamp: NaN -> lower bound instead of SPIR-V UB
+        if (i16) {
+            if (sgn) sprintf(t, "(isnan(%s) ? 0u : uint(int(%s(%s(%s), -32768.0f, 32767.0f))))", x, cl, rf[rnd], x);
+            else sprintf(t, "uint(%s(%s(%s), 0.0f, 65535.0f))", cl, rf[rnd], x);
+        } else {
+            if (sgn) sprintf(t, "(isnan(%s) ? 0u : uint(int(%s(%s(%s), -2147483648.0f, 2147483520.0f))))", x, cl, rf[rnd], x);
+            else sprintf(t, "uint(%s(%s(%s), 0.0f, 4294967040.0f))", cl, rf[rnd], x);
+        }
         set_reg(c, d, t);
     } else if (OPM(0x5cb8000000000000ull, 0xfff8000000000000ull) || OPM(0x4cb8000000000000ull, 0xfff8000000000000ull) ||
                OPM(0x38b8000000000000ull, 0xfef8000000000000ull)) {  // I2F
@@ -1909,15 +1943,36 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         int64_t off = sbits(w, 20, 24);
         c->info->uses_gmem = true;
         if (!store) c->info->uses_gmem_load = true;
-        char addr[256];
-        if (a == RZ) sprintf(addr, "ulong(%lld)", (long long)off);
-        else if (wide) sprintf(addr, "((ulong(%s) << 32 | ulong(%s)) + ulong(%lld))", R(a + 1), R(a), (long long)off);
-        else sprintf(addr, "(ulong(%s) + ulong(%lld))", R(a), (long long)off);
-        sp(&c->body, "    { ulong ga = %s - 0x%llxul; bool ok = ga < 0x%llxul;\n", addr,
-           (unsigned long long)maxwell_gmem_base, (unsigned long long)maxwell_gmem_size);
+        static _Thread_local int narrow = -1, narrow_vertex = -2;
+        if (narrow < 0) {
+            const char *e = getenv("XCDE_GMEM_ADDRESS32");
+            narrow = e && atoi(e) != 0;
+        }
+        if (narrow_vertex == -2) {
+            const char *e = getenv("XCDE_VS_ADDRESS32");
+            narrow_vertex = e ? atoi(e) != 0 : -1;
+        }
+        bool vertex_address32 = narrow_vertex < 0 ? maxwell_vertex_address32 : narrow_vertex != 0;
+        bool address32 = c->glsl && wide && a != RZ && maxwell_gmem_size <= UINT32_MAX &&
+            ((narrow && c->stage == STAGE_FRAGMENT && !store) ||
+             (vertex_address32 && c->stage == STAGE_VERTEX));
+        int nw = size == 5 ? 2 : size >= 6 ? 4 : 1;
+        uint64_t gmem_lim = maxwell_gmem_size > (uint64_t)(nw - 1) * 4ull ? maxwell_gmem_size - (uint64_t)(nw - 1) * 4ull : 0ull;
+        if (address32) {
+            uint64_t bias = (uint64_t)off - maxwell_gmem_base;
+            sp(&c->body, "    { uint ga = %s + 0x%08xu; bool ok = ga < 0x%08xu && "
+               "%s == 0x%08xu - uint(ga < %s);\n", R(a), (uint32_t)bias,
+               (uint32_t)gmem_lim, R(a + 1), 0u - (uint32_t)(bias >> 32), R(a));
+        } else {
+            char addr[256];
+            if (a == RZ) sprintf(addr, "ulong(%lld)", (long long)off);
+            else if (wide) sprintf(addr, "((ulong(%s) << 32 | ulong(%s)) + ulong(%lld))", R(a + 1), R(a), (long long)off);
+            else sprintf(addr, "(ulong(%s) + ulong(%lld))", R(a), (long long)off);
+            sp(&c->body, "    { ulong ga = %s - 0x%llxul; bool ok = ga < 0x%llxul;\n", addr,
+               (unsigned long long)maxwell_gmem_base, (unsigned long long)gmem_lim);
+        }
         static const char *const ld_small[] = {"uint(gmem[ga])", "uint(int(char(gmem[ga])))",
                                                "uint(*(device ushort *)(gmem + ga))", "uint(int(*(device short *)(gmem + ga)))"};
-        int nw = size == 5 ? 2 : size >= 6 ? 4 : 1;
         if (c->glsl && c->stage == STAGE_COMPUTE) {
             // Compute (Vulkan): the guest heap is host memory across PCIe on a discrete GPU, and a shader storing to
             // it in a loop crawls (the little chain chomps in Madam MeowMeow's house: ~4 ms a dispatch, ~0.07 ms without
@@ -1967,9 +2022,14 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
                 "uint(sx8(gmem_.w[uint(ga >> 2)] >> (uint(ga & 3ul) * 8u)))",
                 "(gmem_.w[uint(ga >> 2)] >> (uint(ga & 2ul) * 8u)) & 0xFFFFu",
                 "uint(sx16(gmem_.w[uint(ga >> 2)] >> (uint(ga & 2ul) * 8u)))"};
+            static const char *const gl_small32[] = {
+                "(gmem_.w[ga >> 2] >> ((ga & 3u) * 8u)) & 0xFFu",
+                "uint(sx8(gmem_.w[ga >> 2] >> ((ga & 3u) * 8u)))",
+                "(gmem_.w[ga >> 2] >> ((ga & 2u) * 8u)) & 0xFFFFu",
+                "uint(sx16(gmem_.w[ga >> 2] >> ((ga & 2u) * 8u)))"};
             if (!store) {
                 if (size < 4) {
-                    if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      if (ok) r%d = %s; else r%d = 0u;\n", d, gl_small[size], d); }
+                    if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      if (ok) r%d = %s; else r%d = 0u;\n", d, (address32 ? gl_small32 : gl_small)[size], d); }
                 } else {
                     // [XCDE] Perf: hoist ok check & word index once across multi-word LDG (LDG.64 / LDG.128)
                     sp(&c->body, "      if (ok) { uint gw_ = uint(ga >> 2);");
@@ -1988,7 +2048,8 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
                 c->info->uses_gmem_store = true;  // [XCDE] T134: the executor orders later draws after this one
                 if (size < 4)
                     sp(&c->body, "      if (ok) { uint wi = uint(ga >> 2); uint sh = uint(ga & %s) * 8u; atomicAnd(gmem_.w[wi], ~(0x%xu << sh)); "
-                       "atomicOr(gmem_.w[wi], (%s & 0x%xu) << sh); }\n", size < 2 ? "3ul" : "2ul", size < 2 ? 0xFFu : 0xFFFFu, R(d),
+                       "atomicOr(gmem_.w[wi], (%s & 0x%xu) << sh); }\n",
+                       size < 2 ? (address32 ? "3u" : "3ul") : (address32 ? "2u" : "2ul"), size < 2 ? 0xFFu : 0xFFFFu, R(d),
                        size < 2 ? 0xFFu : 0xFFFFu);
                 else {
                     sp(&c->body, "      if (ok) { uint gw_ = uint(ga >> 2);");
@@ -2152,7 +2213,26 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         fail(c, "unknown instruction %016llx at %#x", (unsigned long long)w, pc);
     }
     (void)op13;
-    if (guarded) sp(&c->body, "  }\n");
+    if (guarded) {
+        // Keep simple predicated assignments distinguishable from structured
+        // branches for the straight-line GLSL provenance analysis.
+        if (c->glsl && c->body.len > insn_start) {
+            char *brace = c->body.buf + insn_start - 2;
+            const char *stmt = sa_skip_ws(brace + 2), *lhs = stmt;
+            unsigned reg;
+            if (sa_parse_reg(&lhs, &reg) || (*lhs == 'p' && lhs[1] >= '0' && lhs[1] <= '6' && (lhs += 2))) {
+                lhs = sa_skip_ws(lhs);
+                const char *end = sa_stmt_end(lhs);
+                if (*lhs == '=' && lhs[1] != '=' && *end == ';' && end[1] == '\n' && !end[2]) {
+                    size_t n = (size_t)(end + 2 - stmt);
+                    memmove(brace, stmt, n + 1);
+                    c->body.len = (size_t)(brace - c->body.buf) + n;
+                    return;
+                }
+            }
+        }
+        sp(&c->body, "  }\n");
+    }
 }
 
 // ------------------------------------------------------------------ program assembly
@@ -2251,6 +2331,7 @@ static void glsl_rewrite(Ctx *c, Str *o, const char *src) {
 
 static const char glsl_prelude[] =
     "#version 460\n"
+    "#extension GL_EXT_spirv_intrinsics : require\n"
     "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n"
     "#extension GL_KHR_shader_subgroup_basic : require\n"
     "#extension GL_KHR_shader_subgroup_shuffle : require\n"
@@ -2269,12 +2350,12 @@ static const char glsl_prelude[] =
     "int sx8(int v) { return bitfieldExtract(v, 0, 8); }\n"
     "int sx16(uint v) { return bitfieldExtract(int(v), 0, 16); }\n"
     "int sx16(int v) { return bitfieldExtract(v, 0, 16); }\n"
-    // [XCDE] Perf: hardware clamp/min/max avoid explicit isnan() branches and enable FMA+clamp folding on RDNA/NVIDIA.
-    // XCDE_SHADER_FAST_MATH=0 restores explicit isnan() wrappers if needed for debugging.
-    "float saturate(float x) { return clamp(x, 0.0f, 1.0f); }\n"
-    "vec2 saturate(vec2 x) { return clamp(x, vec2(0.0f), vec2(1.0f)); }\n"
-    "float fmin(float a, float b) { return min(a, b); }\n"
-    "float fmax(float a, float b) { return max(a, b); }\n"
+    "spirv_instruction(set = \"GLSL.std.450\", id = 79) float fmin(float a, float b);\n"
+    "spirv_instruction(set = \"GLSL.std.450\", id = 80) float fmax(float a, float b);\n"
+    "spirv_instruction(set = \"GLSL.std.450\", id = 81) float nclamp(float x, float lo, float hi);\n"
+    "spirv_instruction(set = \"GLSL.std.450\", id = 81) vec2 nclamp(vec2 x, vec2 lo, vec2 hi);\n"
+    "float saturate(float x) { return nclamp(x, 0.0f, 1.0f); }\n"
+    "vec2 saturate(vec2 x) { return nclamp(x, vec2(0.0f), vec2(1.0f)); }\n"
     "uint clz(uint v) { return v == 0u ? 32u : uint(31 - findMSB(v)); }\n"
     "uint popcount(uint v) { return uint(bitCount(v)); }\n"
     "uint mulhi(uint a, uint b) { uint hi, lo; umulExtended(a, b, hi, lo); return hi; }\n"
@@ -2332,7 +2413,8 @@ static const char glsl_fp16_hw[] =
 static const char glsl_fp16_native[] =
     "float h2f(uint h) { return unpackHalf2x16(h).x; }\n"
     "vec2 unpack_h2(uint v) { return unpackHalf2x16(v); }\n"
-    "f16vec2 saturate(f16vec2 x) { return clamp(x, f16vec2(0.0), f16vec2(1.0)); }\n"
+    "spirv_instruction(set = \"GLSL.std.450\", id = 81) f16vec2 nclamp(f16vec2 x, f16vec2 lo, f16vec2 hi);\n"
+    "f16vec2 saturate(f16vec2 x) { return nclamp(x, f16vec2(0.0), f16vec2(1.0)); }\n"
     "f16vec2 hx0(uint v) { return f16vec2(unpackHalf2x16(v)); }\n"
     "f16vec2 hx1(uint v) { return f16vec2(uintBitsToFloat(v)); }\n"
     "f16vec2 hx2(uint v) { return f16vec2(unpackHalf2x16(v)).xx; }\n"
@@ -2371,7 +2453,12 @@ static ShaderInfo *glsl_finish(Ctx *c, int flow_mode, bool dbg) {
     if (c->fail) { free(body.buf); free(c->body.buf); free(c); return info; }
     int set = stage == STAGE_FRAGMENT ? 1 : stage == STAGE_GEOMETRY ? 2 : 0;  // [XCDE] geometry: set 2
     bool xfb = stage == STAGE_VERTEX && key && key->xfb_n;  // [XCDE] T134: transform feedback: stores to the heap
-    if (xfb) { info->uses_gmem = true; c->uses_gmem_store = true; info->uses_gmem_store = true; }
+    if (xfb) {
+        info->xfb_only_store = !info->uses_gmem_store && !c->uses_gmem_store;
+        info->uses_gmem = true;
+        c->uses_gmem_store = true;
+        info->uses_gmem_store = true;
+    }
     Str s = {0};
     {   // [XCDE] optional extensions emitted right after #version, before the rest of glsl_prelude
         bool any_image = false;
@@ -2437,6 +2524,10 @@ static ShaderInfo *glsl_finish(Ctx *c, int flow_mode, bool dbg) {
         case TEXTYPE_3D: case TEXTYPE_2D_ARRAY: case TEXTYPE_CUBE_ARRAY:
             sp(&s, "ivec3 tsize%d(int l) { return textureSize(t%d, l); }\n", i, i); break;
         default: sp(&s, "ivec3 tsize%d(int l) { return ivec3(textureSize(t%d, l), 1); }\n", i, i);
+        }
+        if (c->tex_query_depth[i]) {
+            if (t->type == TEXTYPE_3D) sp(&s, "int tdepth%d(int l) { return textureSize(t%d, l).z; }\n", i, i);
+            else sp(&s, "int tdepth%d(int l) { return 1; }\n", i);
         }
     }
     if (c->uses_scaled_gather) sp(&s, "%s", scaled_gather_glsl);  // [XCDE] rgather
@@ -2580,6 +2671,12 @@ static ShaderInfo *glsl_finish(Ctx *c, int flow_mode, bool dbg) {
     info->attr_mask = c->in_attr_mask;
     info->out_mask = stage == STAGE_FRAGMENT ? c->omap_target : c->out_attr_mask;
     info->uses_iid = c->uses_iid;
+    if (stage == STAGE_VERTEX && info->msl) {
+        info->clip_v_mask = shader_clip_varying_mask(info->msl);
+        info->rigid_cull_attr = shader_rigid_cull_attr(info->msl, &info->rigid_cull_cb3_row);
+    } else if (stage == STAGE_FRAGMENT && info->msl) {
+        shader_fs_tex_uv_sources(info->msl, info->tex_uv_source);
+    }
     free(c->body.buf);
     free(c);
     return info;
@@ -2844,7 +2941,9 @@ static bool try_emit_structured(Ctx *c, const uint8_t *code8, size_t end, bool d
         f[i].prn = prn;
         f[i].guarded = !(pr == PT && !prn);
         if ((w & 0xfff0000000000000ull) == 0xe300000000000000ull) {
-            f[i].kind = FLOW_EXIT;
+            if (exit_cc(w) == EXIT_CC_FALSE) f[i].kind = FLOW_NOP;
+            else if (exit_cc(w) == EXIT_CC_TRUE) f[i].kind = FLOW_EXIT;
+            else { ok = false; break; }  // the fallback emitter reports the unsupported condition
         } else if ((w & 0xfff0000000000020ull) == 0xe240000000000000ull) {
             uint32_t target = norm_target((int64_t)pc + 8 + sbits(w, 20, 24));
             if ((size_t)(target / 8) >= end) { ok = false; break; }
@@ -3146,7 +3245,9 @@ ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, c
                         (w & 0xfef8000000000000ull) == 0x3868000000000000ull;
             bool ffma = (w & 0xff80000000000000ull) == 0x5980000000000000ull || (w & 0xff80000000000000ull) == 0x4980000000000000ull ||
                         (w & 0xff80000000000000ull) == 0x5180000000000000ull || (w & 0xfe80000000000000ull) == 0x3280000000000000ull;
-            if ((fmul && ((w >> 44) & 3) >= 2) || (ffma && ((w >> 53) & 3) >= 2)) fmz++;
+            bool mul32i = (w & 0xff00000000000000ull) == 0x1e00000000000000ull ||
+                          (w & 0xfc00000000000000ull) == 0x0c00000000000000ull;
+            if ((fmul && bits(w, 44, 2) == 2) || ((ffma || mul32i) && bits(w, 53, 2) == 2)) fmz++;
         }
         uint32_t *rs = any_branch ? resolve_stacks(code, end) : NULL;
         rt_logf("[xlat-stats] %016llx stage %d insts %zu branchy %d ssy %d pbk %d brx %d bar %d fmz %d shfl %d resolved %d\n",

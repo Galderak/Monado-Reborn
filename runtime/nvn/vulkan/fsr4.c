@@ -51,7 +51,11 @@ static bool fsr4_beside_exe(char *path, size_t n, const char *leaf) {
 }
 #endif
 
-#define FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK 0x0000003u
+// [XCDE] FidelityFX SDK 2.4 moved the Vulkan backend descriptor to FFX_API_MAKE_BACKEND_SUB_ID(FFX_API_BACKEND_ID_VK, 3).
+// The old 0x3 value is kept only for FSR 3.1.x ("_DEPRECATED" in ffx_api_vk.h); the FSR 4 provider refuses it with
+// FFX_API_RETURN_NO_PROVIDER. Try the new type first and fall back to the old one for older libraries.
+#define FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK 0x01000003u
+#define FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK_DEPRECATED 0x0000003u
 #ifndef FFX_UPSCALE_ENABLE_DEBUG_VISUALIZATION
 #define FFX_UPSCALE_ENABLE_DEBUG_VISUALIZATION (1u << 11)
 #endif
@@ -113,14 +117,6 @@ static int load_state;
 
 bool fsr4_available(void) {
     if (!fsr4_device_ok) return false;
-    if (g_vk.sc_extent.width > 5120 || g_vk.sc_extent.height > 2880) {
-        static uint32_t warned_w, warned_h;
-        if (warned_w != g_vk.sc_extent.width || warned_h != g_vk.sc_extent.height) {
-            warned_w = g_vk.sc_extent.width; warned_h = g_vk.sc_extent.height;
-            LOG("[fsr4] %ux%u output exceeds FSR 4 limits (5120x2880); using spatial FSR\n", warned_w, warned_h);
-        }
-        return false;
-    }
     if (load_state) return load_state > 0;
     load_state = -1;
 
@@ -202,7 +198,7 @@ static uint32_t width, height, ultra, max_rw, slot;
 static uint64_t ring[8], last_use;
 
 bool fsr4_record(const MonadoFsr4Frame *f) {
-    if (!fsr4_available() || !f->output.width || !f->output.height || f->output.width > 5120 || f->output.height > 2880)
+    if (!fsr4_available() || !fsr4_supports_output(f->output.width, f->output.height))
         return false;
     uint64_t complete = vk_completed_seq();
     Retired **at = &retired;
@@ -236,8 +232,8 @@ bool fsr4_record(const MonadoFsr4Frame *f) {
             .header = {.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION, .pNext = &be.header},
             .versionId = fsr4_ver_id,
         };
-        uint32_t cflags = FFX_UPSCALE_ENABLE_AUTO_EXPOSURE | FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION |
-                          FFX_UPSCALE_ENABLE_DEPTH_INFINITE;
+        uint32_t cflags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE |
+                          FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION | FFX_UPSCALE_ENABLE_DEPTH_INFINITE;
         if (fsr4_inv) cflags |= FFX_UPSCALE_ENABLE_DEPTH_INVERTED;
         if (fsr4_dbg) cflags |= FFX_UPSCALE_ENABLE_DEBUG_VISUALIZATION;
         struct ffxCreateContextDescUpscale cd = {
@@ -249,6 +245,12 @@ bool fsr4_record(const MonadoFsr4Frame *f) {
         };
         ffxContext fresh = NULL;
         ffxReturnCode_t rc = ffx4_create(&fresh, &cd.header, NULL);
+        if (rc != FFX_API_RETURN_OK || !fresh) {
+            LOG("[fsr4] ffxCreateContext rc=%u with the SDK 2.4 VK backend type; retrying with the deprecated type\n", rc);
+            be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK_DEPRECATED;
+            fresh = NULL;
+            rc = ffx4_create(&fresh, &cd.header, NULL);
+        }
         if (rc != FFX_API_RETURN_OK || !fresh) {
             LOG("[fsr4] ffxCreateContext failed: %u\n", rc);
             load_state = -1;

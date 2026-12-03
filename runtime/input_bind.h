@@ -13,6 +13,10 @@ extern "C" {
 
 typedef union SDL_Event SDL_Event;
 
+// Last deliberate input device for menu prompts and cursor switching.
+bool input_using_gamepad(void);
+void input_consume_menu_back(uint32_t device);
+
 // Switch inputs, in nn::hid button-bit order (runtime/hle/input.c BTN_*), then the keyboard's stick directions.
 enum {
     BIND_A, BIND_B, BIND_X, BIND_Y, BIND_LSTICK, BIND_RSTICK, BIND_L, BIND_R, BIND_ZL, BIND_ZR, BIND_PLUS, BIND_MINUS,
@@ -82,7 +86,8 @@ bool bind_capture_event(const SDL_Event *e);
 // Last change for the UI: 0 none, 1 set, 2 swapped (with *other), 3 cancelled, 4 timed out, 5 reset; *serial bumps
 int bind_last_result(int *dev, int *slot, int *other, int *serial);
 
-// larecomp.ini: bind_pad_<input> / bind_key_<input> (only the ones that differ from the defaults are written)
+// larecomp.ini: bind_pad_<input> / bind_key_<input> / bind_key2_<input>, and bind_keys_<input> (both keys on one line,
+// for RecompLauncher; it wins over the two-line form: bindings.c)
 bool bind_settings_load(const char *key, const char *val);
 void bind_settings_save(FILE *f);
 

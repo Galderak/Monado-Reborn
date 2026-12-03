@@ -21,10 +21,13 @@ const char *const g_language_codes[N_LANGUAGES] = {"", "ja", "en-US", "fr", "de"
 const char *const g_language_names[N_LANGUAGES] = {"Auto", "Japanese", "English", "French", "German", "Italian", "Spanish",
                                                    "Chinese", "Korean", "Dutch", "Portuguese", "Russian",
                                                    "Chinese (Simplified)", "Chinese (Traditional)"};
-Settings g_settings = {.fps = 30, .fps_overlay = true, .upscaler_auto = true, .volume = 1.0f, .display_index = -1, .hotkey_menu = XCDE_KEY_F1, .menu_pad_combo = true, .hotkey_party = XCDE_KEY_F2, .hotkey_screenshot = XCDE_KEY_F12, .hotkey_hud = XCDE_KEY_F4, .movie_audio = true, .res_mode = RES_MATCH, .upscaler = UPSCALE_FSR1, .upscale_quality = UQ_QUALITY, .upscale_sharpness = -1.0f, .game_blur = true, .vsync = true, .ui_lang = 1, .gpu_index = -1, .gpu_profile = GPU_PROFILE_AUTO, .gpu_gpl = GPU_GPL_AUTO, .occlusion = OCCL_AUTO, .amd_fix = AMD_FIX_AUTO, .session_fix = SESSION_FIX_AUTO, .gpu_memory_budget = true, .input_rumble = true, .grass_lod = GRASS_DEFAULT, .run_speed = 1.0f, .ui_scale = 100,
+int g_upscaler_auto_choice = UPSCALE_FSR1;
+Settings g_settings = {.fps = 30, .fps_overlay = true, .upscaler_auto = true, .volume = 1.0f, .bg_fps = 15, .display_index = -1, .hotkey_menu = XCDE_KEY_F1, .menu_pad_combo = true, .hotkey_party = XCDE_KEY_F2, .hotkey_screenshot = XCDE_KEY_F12, .hotkey_hud_config = XCDE_KEY_F3, .hotkey_hud = XCDE_KEY_F4, .movie_audio = true, .res_mode = RES_MATCH, .upscaler = UPSCALE_FSR1, .upscale_quality = UQ_QUALITY, .upscale_sharpness = -1.0f, .game_blur = false, .taa_off = true, .vsync = true, .ui_lang = 1, .gpu_index = -1, .gpu_profile = GPU_PROFILE_AUTO, .gpu_gpl = GPU_GPL_AUTO, .occlusion = OCCL_AUTO, .gpu_memory_budget = true, .input_rumble = true, .grass_lod = GRASS_DEFAULT, .run_speed = 1.0f, .ui_scale = 100,
+    .hdr_tonemapper = 1, .hdr_saturation_percent = 100, .hdr_gamma_percent = 120,
+    .hdr_peak_nits = 1000, .hdr_ui_nits = 250, .hdr_paper_white_nits = 350,
     .cheat_damage_dealt_percent = 100, .cheat_damage_received_percent = 100, .cheat_exp_percent = 100, .cheat_ap_percent = 100,
     .cheat_sp_percent = 100, .cheat_gold_percent = 100, .cheat_enemy_health_percent = 100, .save_slots_99 = true,
-    .graphics = {.value = {[GFX_SHADOW_MASK] = 1}}};
+    .graphics = {.value = {[GFX_SHADOW_MASK] = 1, [GFX_MOTION_BLUR] = 1}}};
 int g_window_w = 1280, g_window_h = 720;  // windowed size (settings.h)
 
 // [XCDE] Mods (runtime/services/romfs_virtual.c): xcde.ini `mod_<folder> = 0/1`; a folder not listed is on.
@@ -63,11 +66,28 @@ static void mod_set(const char *name, bool on) {
     snprintf(g_mods[g_nmods].name, sizeof g_mods[g_nmods].name, "%s", name);
     g_mods[g_nmods++].on = on;
 }
+static char g_button_icons[16] = "auto";  // [XCDE] the launcher's choice (button_icons), kept when the game saves
+// [XCDE] RecompLauncher: with button_icons = auto, Monado's launcher (which resolves auto to the connected controller's
+// prompt pack) never ran; RecompLauncher names that controller in RECOMPLAUNCHER_PAD (xbox | playstation) instead.
+// Read at each query and never written back: the next start without RecompLauncher keeps the saved choice.
+static int recomplauncher_icon_pack(const char *name) {
+    if (strcmp(g_button_icons, "auto") != 0) return -1;
+    const char *pad = getenv("RECOMPLAUNCHER_PAD");
+    if (!pad || (strcmp(pad, "xbox") != 0 && strcmp(pad, "playstation") != 0)) return -1;
+    if (!strcmp(name, "icons_xbox")) return !strcmp(pad, "xbox");
+    if (!strcmp(name, "icons_playstation")) return !strcmp(pad, "playstation");
+    if (!strcmp(name, "icons_keyboard")) return 0;
+    return -1;
+}
 bool settings_mod_enabled(const char *name) {
+    if (!name) return false;
+    if (!strncmp(name, "icons_", 6)) {
+        int pack = recomplauncher_icon_pack(name);
+        if (pack >= 0) return pack != 0;
+    }
     for (int i = 0; i < g_nmods; i++) if (!strcmp(g_mods[i].name, name)) return g_mods[i].on;
     return strncmp(name, "icons_", 6) != 0;  // [XCDE] button prompt packs (mods/icons_xbox...): only the one the launcher turns on
 }
-static char g_button_icons[16] = "auto";  // [XCDE] the launcher's choice (button_icons), kept when the game saves
 static char g_game_dump[1024];            // [XCDE] GitHub #259: remembered dump folder/package (xcde.ini game_dump)
 static bool g_gamebuild_in_dump;          // [XCDE] GitHub #259: store generated gamebuild inside dump folder / next to package
 
@@ -81,6 +101,67 @@ static char *trim(char *s) {
     char *e = s + strlen(s);
     while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) *--e = 0;
     return s;
+}
+
+// Keep named presets separate from launcher settings and un-applied edits.
+static bool hud_presets_path(char path[1200]) {
+    int length = snprintf(path, 1200, "%s.hud-presets", ini_path());
+    return length > 0 && length < 1200;
+}
+
+unsigned settings_load_hud_presets(HudPreset presets[HUD_PRESET_LIMIT]) {
+    char path[1200], line[160];
+    FILE *f = hud_presets_path(path) ? xcde_utf8_fopen(path, "r") : NULL;
+    if (!f) return 0;
+    unsigned count = 0;
+    while (count < HUD_PRESET_LIMIT && fgets(line, sizeof line, f)) {
+        if (!strchr(line, '\n') && !feof(f)) {
+            int ch;
+            while ((ch = fgetc(f)) != EOF && ch != '\n') {}
+            continue;
+        }
+        HudPreset preset = {0};
+        unsigned overrides;
+        char *name = strchr(line, '\t');
+        if (!name) continue;
+        *name++ = 0;
+        // Older presets stored scale, overrides, and name. Ignore the old
+        // scale field so existing presets only change group choices.
+        char *mask = line;
+        char *separator = strchr(name, '\t');
+        if (separator) {
+            *separator++ = 0;
+            mask = name;
+            name = separator;
+        }
+        if (sscanf(mask, "%u", &overrides) != 1) continue;
+        name = trim(name);
+        if (!*name || strlen(name) >= sizeof preset.name || strchr(name, '\t') || !strcmp(name, "Default"))
+            continue;
+        snprintf(preset.name, sizeof preset.name, "%s", name);
+        preset.overrides = overrides & HUD_SCALE_DISABLED_MASK;
+        unsigned index = 0;
+        while (index < count && strcmp(presets[index].name, preset.name)) ++index;
+        presets[index] = preset;
+        if (index == count) ++count;
+    }
+    fclose(f);
+    return count;
+}
+
+bool settings_save_hud_presets(const HudPreset presets[HUD_PRESET_LIMIT], unsigned count) {
+    char path[1200], tmp[1280];
+    if (count > HUD_PRESET_LIMIT || !hud_presets_path(path)) return false;
+    FILE *f = xcde_ini_begin(path, tmp, sizeof tmp);
+    if (!f) return false;
+    for (unsigned i = 0; i < count; ++i)
+        fprintf(f, "%u\t%s\n", (unsigned)(presets[i].overrides & HUD_SCALE_DISABLED_MASK),
+                presets[i].name);
+    bool ok = !ferror(f);
+    if (fclose(f) != 0) ok = false;
+    if (ok) ok = xcde_atomic_replace(tmp, path);
+    if (!ok) xcde_utf8_remove(tmp);
+    return ok;
 }
 
 bool settings_read_game_dump(char *out, size_t cap) {
@@ -150,7 +231,7 @@ void settings_load(void) {
         } else if (!strcmp(k, "upscaler")) {
             g_settings.upscaler_auto = !strcmp(v, "auto");
             g_settings.upscaler = !strcmp(v, "fsr") ? UPSCALE_FSR1 : !strcmp(v, "fsr3") ? UPSCALE_FSR3
-                                : !strcmp(v, "fsr4lite") ? UPSCALE_FSR4_LITE : !strcmp(v, "dlss") ? UPSCALE_DLSS : g_settings.upscaler_auto ? UPSCALE_FSR1 : UPSCALE_BILINEAR;
+                                : !strcmp(v, "fsr4lite") ? UPSCALE_FSR4_LITE : !strcmp(v, "dlss") ? UPSCALE_DLSS : g_settings.upscaler_auto ? g_upscaler_auto_choice : UPSCALE_BILINEAR;
         } else if (!strcmp(k, "upscale_quality")) {
             static const char *q[] = {"native", "quality", "balanced", "performance", "ultra"};
             for (int i = 0; i < 5; i++) if (!strcmp(v, q[i])) g_settings.upscale_quality = i;
@@ -171,12 +252,9 @@ void settings_load(void) {
         else if (!strcmp(k, "dynamic_min_height")) g_settings.dynamic_min_height = atoi(v);
         else if (!strcmp(k, "dynamic_max_height")) g_settings.dynamic_max_height = atoi(v);
         else if (!strcmp(k, "effects_off")) g_settings.effects_off = (unsigned)strtoul(v, NULL, 10) & 31u;
-        else if (!strcmp(k, "gpu_keep_heavy")) g_settings.gpu_keep_heavy = atoi(v) != 0;
         else if (!strcmp(k, "gpu_profile")) g_settings.gpu_profile = !strcmp(v, "compatibility") ? GPU_PROFILE_COMPATIBILITY : GPU_PROFILE_AUTO;
         else if (!strcmp(k, "gpu_gpl")) g_settings.gpu_gpl = !strcmp(v, "on") ? GPU_GPL_ON : !strcmp(v, "off") ? GPU_GPL_OFF : GPU_GPL_AUTO;
         else if (!strcmp(k, "occlusion")) g_settings.occlusion = !strcmp(v, "on") ? OCCL_ON : !strcmp(v, "off") ? OCCL_OFF : OCCL_AUTO;
-        else if (!strcmp(k, "amd_fix")) g_settings.amd_fix = !strcmp(v, "on") ? AMD_FIX_ON : !strcmp(v, "off") ? AMD_FIX_OFF : AMD_FIX_AUTO;
-        else if (!strcmp(k, "session_fix")) g_settings.session_fix = !strcmp(v, "on") ? SESSION_FIX_ON : !strcmp(v, "off") ? SESSION_FIX_OFF : SESSION_FIX_AUTO;
         else if (!strcmp(k, "gpu_memory_budget")) g_settings.gpu_memory_budget = atoi(v) != 0;
         else if (!strcmp(k, "rumble")) g_settings.input_rumble = atoi(v) != 0;
         else if (!strcmp(k, "grass_lod")) g_settings.grass_lod = grass_lod_parse(v);  // [XCDE]
@@ -185,6 +263,14 @@ void settings_load(void) {
         else if (!strcmp(k, "game_blur")) g_settings.game_blur = atoi(v) != 0;
         else if (!strcmp(k, "taa")) g_settings.taa_off = atoi(v) == 0;  // [XCDE] taa = 0 removes the game's temporal AA only
         else if (!strcmp(k, "vsync")) g_settings.vsync = atoi(v) != 0;
+        else if (!strcmp(k, "hdr_enabled")) g_settings.hdr_enabled = atoi(v) != 0;
+        else if (!strcmp(k, "hdr_tonemapper")) g_settings.hdr_tonemapper = atoi(v) == 1;
+        else if (!strcmp(k, "hdr_gamma_percent")) { int n = atoi(v); g_settings.hdr_gamma_percent = n < 50 ? 50 : n > 200 ? 200 : n; }
+        else if (!strcmp(k, "hdr_saturation_percent")) { int n = atoi(v); g_settings.hdr_saturation_percent = n < 0 ? 0 : n > 200 ? 200 : n; }
+        else if (!strcmp(k, "hdr_peak_nits")) { int n = atoi(v); g_settings.hdr_peak_nits = n < 400 ? 400 : n > 4000 ? 4000 : n; }
+        else if (!strcmp(k, "hdr_ui_nits")) { int n = atoi(v); g_settings.hdr_ui_nits = n < 80 ? 80 : n > 500 ? 500 : n; }
+        else if (!strcmp(k, "hdr_visions_paper_white")) g_settings.hdr_visions_paper_white = atoi(v) != 0;
+        else if (!strcmp(k, "hdr_paper_white_nits")) { int n = atoi(v); g_settings.hdr_paper_white_nits = n < 80 ? 80 : n > 500 ? 500 : n; }
         else if (!strcmp(k, "launcher_lang")) g_settings.ui_lang = !strcmp(v, "es") ? 0 : 1;
         else if (!strcmp(k, "skip_launcher")) g_settings.skip_launcher = atoi(v) != 0 || !strcmp(v, "true");
         else if (!strcmp(k, "stick_deadzone")) { int d = atoi(v); g_settings.stick_deadzone = d < 0 ? 0 : d > 30 ? 30 : d; }
@@ -203,6 +289,12 @@ void settings_load(void) {
         else if (!strcmp(k, "camera_follow_jump")) g_settings.camera_follow_jump = xcde_cheat_enabled(v);  // [XCDE] T276: camera follows jumps
         else if (!strcmp(k, "quickstep_slot")) g_settings.quickstep_slot = xcde_cheat_enabled(v);  // [XCDE] Quick Step slot mod
         else if (!strcmp(k, "save_slots_99")) g_settings.save_slots_99 = xcde_cheat_enabled(v);  // [XCDE] 99 manual save slots, applied at the next start
+        else if (!strcmp(k, "hud_scale_disabled"))
+            // The old marker and reticle bits opted into scaling. Both now scale by default.
+            g_settings.hud_scale_disabled = (uint32_t)strtoul(v, NULL, 10) &
+                (HUD_SCALE_DISABLED_MASK & ~((1u << HUD_SCALE_ENEMY_MARKER) | (1u << HUD_SCALE_TARGET)));
+        else if (!strcmp(k, "hud_scale_overrides"))
+            g_settings.hud_scale_disabled = (uint32_t)strtoul(v, NULL, 10) & HUD_SCALE_DISABLED_MASK;
         else if (!strcmp(k, "ui_scale")) g_settings.ui_scale = ui_scale_percent(atoi(v));  // [XCDE] GitHub #121
         else if (!strcmp(k, "volume")) g_settings.volume = (float)atof(v) / 100.0f;
         else if (!strcmp(k, "audio_channels")) g_settings.audio_channels = audio_out_parse(v);  // [XCDE]
@@ -213,6 +305,7 @@ void settings_load(void) {
         else if (!strcmp(k, "menu_pad_combo")) g_settings.menu_pad_combo = atoi(v) != 0;
         else if (!strcmp(k, "hotkey_party")) g_settings.hotkey_party = xcde_hotkey_parse(v, XCDE_KEY_F2, true);
         else if (!strcmp(k, "hotkey_screenshot")) g_settings.hotkey_screenshot = xcde_hotkey_parse(v, XCDE_KEY_F12, true);
+        else if (!strcmp(k, "hotkey_hud_config")) g_settings.hotkey_hud_config = xcde_hotkey_parse(v, XCDE_KEY_F3, true);
         else if (!strcmp(k, "hotkey_hud")) g_settings.hotkey_hud = xcde_hotkey_parse(v, XCDE_KEY_F4, true);
         else if (!strcmp(k, "movie_audio")) g_settings.movie_audio = atoi(v) != 0;
         else if (!strcmp(k, "show_fps")) g_settings.show_fps = atoi(v) != 0;
@@ -227,6 +320,8 @@ void settings_load(void) {
         else if (!gfx_load_key(&g_settings.graphics, k, v)) bind_settings_load(k, v);  // [XCDE] graphics options
     }
     fclose(f);
+    g_settings.hotkey_hud_config = xcde_hotkey_hud_config_resolve(g_settings.hotkey_hud_config, g_settings.hotkey_menu,
+        g_settings.hotkey_party, g_settings.hotkey_screenshot, g_settings.hotkey_hud);
     gfx_fold_effects_off(&g_settings.graphics, &g_settings.effects_off);  // [XCDE] old checkboxes -> the Off choices
     xcde_foliage_configure(g_settings.grass_lod);  // [XCDE] the saved grass preset
     xcde_graphics_publish(&g_settings.graphics);
@@ -235,6 +330,14 @@ void settings_load(void) {
     if (g_window_h < 180) g_window_h = 180;
     if (g_settings.volume < 0) g_settings.volume = 0;
     if (g_settings.volume > 2) g_settings.volume = 2;
+    if (g_settings.hdr_peak_nits < 400) g_settings.hdr_peak_nits = 400;
+    if (g_settings.hdr_peak_nits > 4000) g_settings.hdr_peak_nits = 4000;
+    if (g_settings.hdr_ui_nits < 80) g_settings.hdr_ui_nits = 80;
+    if (g_settings.hdr_ui_nits > 500) g_settings.hdr_ui_nits = 500;
+    if (g_settings.hdr_paper_white_nits < 80) g_settings.hdr_paper_white_nits = 80;
+    if (g_settings.hdr_paper_white_nits > 500) g_settings.hdr_paper_white_nits = 500;
+    if (g_settings.hdr_peak_nits < g_settings.hdr_paper_white_nits)
+        g_settings.hdr_peak_nits = g_settings.hdr_paper_white_nits;
     if (g_settings.dynamic_min_height < 0) g_settings.dynamic_min_height = 0;
     if (g_settings.dynamic_max_height < 0) g_settings.dynamic_max_height = 0;
     if (g_settings.dynamic_min_height > 4320) g_settings.dynamic_min_height = 4320;
@@ -266,16 +369,21 @@ void settings_save(void) {
     fprintf(f, "game_blur = %d\n", g_settings.game_blur);
     fprintf(f, "taa = %d\n", !g_settings.taa_off);
     fprintf(f, "vsync = %d\n", g_settings.vsync);
+    fprintf(f, "hdr_enabled = %d\nhdr_tonemapper = %d\n",
+            g_settings.hdr_enabled, g_settings.hdr_tonemapper);
+    fprintf(f, "hdr_saturation_percent = %d\nhdr_gamma_percent = %d\n",
+            g_settings.hdr_saturation_percent, g_settings.hdr_gamma_percent);
+    fprintf(f, "hdr_peak_nits = %d\nhdr_ui_nits = %d\nhdr_paper_white_nits = %d\n",
+            g_settings.hdr_peak_nits, g_settings.hdr_ui_nits, g_settings.hdr_paper_white_nits);
+    fprintf(f, "hdr_visions_paper_white = %d\n", g_settings.hdr_visions_paper_white);
     fprintf(f, "stick_deadzone = %d\n", g_settings.stick_deadzone);
     fprintf(f, "launcher_lang = %s\n", g_settings.ui_lang ? "en" : "es");  // (the launcher's key: kept when the game saves)
     fprintf(f, "skip_launcher = %d\n", g_settings.skip_launcher);
     fprintf(f, "cutscenes = %s\n", g_settings.cutscene_mode == 1 ? "30" : g_settings.cutscene_mode == 2 ? "30fg" : "same");
-    fprintf(f, "gpu_index = %d\ngpu_profile = %s\ngpu_gpl = %s\nocclusion = %s\namd_fix = %s\nsession_fix = %s\ngpu_memory_budget = %d\n",
+    fprintf(f, "gpu_index = %d\ngpu_profile = %s\ngpu_gpl = %s\nocclusion = %s\ngpu_memory_budget = %d\n",
             g_settings.gpu_index, g_settings.gpu_profile == GPU_PROFILE_COMPATIBILITY ? "compatibility" : "auto",
             g_settings.gpu_gpl == GPU_GPL_ON ? "on" : g_settings.gpu_gpl == GPU_GPL_OFF ? "off" : "auto",
             g_settings.occlusion == OCCL_ON ? "on" : g_settings.occlusion == OCCL_OFF ? "off" : "auto",
-            g_settings.amd_fix == AMD_FIX_ON ? "on" : g_settings.amd_fix == AMD_FIX_OFF ? "off" : "auto",
-            g_settings.session_fix == SESSION_FIX_ON ? "on" : g_settings.session_fix == SESSION_FIX_OFF ? "off" : "auto",
             g_settings.gpu_memory_budget);
     fprintf(f, "rumble = %d\n", g_settings.input_rumble);
     fprintf(f, "grass_lod = %s\n", grass_lod_ini[grass_lod_valid(g_settings.grass_lod)]);  // [XCDE]
@@ -291,13 +399,14 @@ void settings_save(void) {
     fprintf(f, "camera_follow_jump = %d\n", g_settings.camera_follow_jump);  // [XCDE] T276: camera follows jumps
     fprintf(f, "quickstep_slot = %d\n", g_settings.quickstep_slot);
     fprintf(f, "save_slots_99 = %d\n", g_settings.save_slots_99);
+    fprintf(f, "hud_scale_overrides = %u\n", (unsigned)g_settings.hud_scale_disabled);
     fprintf(f, "ui_scale = %d\n", ui_scale_percent(g_settings.ui_scale));  // [XCDE] GitHub #121
     fprintf(f, "vulkan_api = %s\nfps_overlay = %d\n", g_settings.vulkan_api == 12 ? "1.2" : g_settings.vulkan_api == 13 ? "1.3" : g_settings.vulkan_api == 14 ? "1.4" : "auto", g_settings.fps_overlay);
     fprintf(f, "fps_overlay_style = %s\n", g_settings.fps_overlay_style == FPS_OVERLAY_SIMPLE ? "simple" : "detailed");
     fprintf(f, "fps_overlay_scale = %d\nfps_overlay_position = %s\n", perf_overlay_scale_percent(g_settings.fps_overlay_scale),  // GitHub #147
             perf_overlay_pos_ini[perf_overlay_pos_valid(g_settings.fps_overlay_pos)]);
-    fprintf(f, "gpu_uuid = %s\ngpu_preset = %s\ngpu_keep_heavy = %d\n", g_settings.gpu_uuid,
-            xcde_quality_name(g_settings.quality_preset), g_settings.gpu_keep_heavy);
+    fprintf(f, "gpu_uuid = %s\ngpu_preset = %s\n", g_settings.gpu_uuid,
+            xcde_quality_name(g_settings.quality_preset));
     fprintf(f, "low_memory = %d\ndynamic_min_height = %d\ndynamic_max_height = %d\neffects_off = %u\n",
             g_settings.gpu_performance, g_settings.dynamic_min_height, g_settings.dynamic_max_height, g_settings.effects_off);
     fprintf(f, "volume = %d\naudio_channels = %s\naudio_device = %s\nmute_unfocused = %d\nbg_fps = %d\nmovie_audio = %d\nshow_fps = %d\n",
@@ -305,10 +414,11 @@ void settings_save(void) {
             audio_out_ini[audio_out_valid(g_settings.audio_channels)], g_settings.audio_device,
             g_settings.mute_unfocused, g_settings.bg_fps, g_settings.movie_audio,
             g_settings.show_fps);
-    fprintf(f, "hotkey_menu = %s\nmenu_pad_combo = %d\nhotkey_party = %s\nhotkey_screenshot = %s\nhotkey_hud = %s\n",
+    fprintf(f, "hotkey_menu = %s\nmenu_pad_combo = %d\nhotkey_party = %s\nhotkey_screenshot = %s\nhotkey_hud_config = %s\nhotkey_hud = %s\n",
             xcde_hotkey_ini(g_settings.hotkey_menu, XCDE_KEY_F1), g_settings.menu_pad_combo,
             xcde_hotkey_ini(g_settings.hotkey_party, XCDE_KEY_F2),
             xcde_hotkey_ini(g_settings.hotkey_screenshot, XCDE_KEY_F12),
+            xcde_hotkey_ini(g_settings.hotkey_hud_config, XCDE_KEY_F3),
             xcde_hotkey_ini(g_settings.hotkey_hud, XCDE_KEY_F4));
     if (g_settings.fps) fprintf(f, "fps = %d\n", g_settings.fps); else fprintf(f, "fps = unlimited\n");
     fprintf(f, "fps_limiter = %s\n", xcde_fps_limiter_ini[xcde_fps_limiter_valid(g_settings.fps_limiter)]);
