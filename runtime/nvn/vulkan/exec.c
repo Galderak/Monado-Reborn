@@ -36,6 +36,13 @@
 #include "tex_resize.h"
 void vk_watch(VkImage dst, const char *site);  // [XCDE] debugging: log writes to a watched image
 static VkImage g_watch_img;
+// [XCDE] T-FBX (XCDE_FB_REDRAW): advances on every recorded image write (draws with colour targets, clears, copies,
+// blits, dispatches, uploads, passes that clear or discard on load). A feedback snapshot stamped with the current value
+// still equals its source image, so it is reused across visibility boundaries instead of copied again.
+static uint64_t g_wgen = 1;
+static const char *g_wgen_site = "";  // (the last write, for the XCDE_TILED_TRACE lines)
+#define WGEN_BUMP(site) do { g_wgen++; g_wgen_site = (site); } while (0)
+static uint64_t fbx_stat_reuse, fbx_stat_redraw, fbx_stat_redraw_fail;  // (per stats interval: "fbx" in the [vk] line)
 #include "../renderer.h"
 #include "../../settings.h"
 #include "../../ui_scale.h"  // [XCDE] GitHub #121
@@ -1489,6 +1496,12 @@ const char *renderer_stats(void) {
              (unsigned long long)atomic_exchange(&stat_gpl_cached, 0), (unsigned long long)atomic_exchange(&stat_gpl_linked, 0),
              (unsigned long long)atomic_exchange(&stat_gpl_libs, 0), (unsigned long long)atomic_exchange(&stat_gpl_opt, 0),
              g_tex_bytes / 1048576.0, g_tex_astc_bytes / 1048576.0, pipe_count());
+    if (fbx_stat_reuse || fbx_stat_redraw || fbx_stat_redraw_fail) {  // [XCDE] T-FBX
+        size_t fn = strlen(stats_text);
+        snprintf(stats_text + fn, sizeof stats_text - fn, ", fbx reuse %llu redraw %llu (failed %llu)", (unsigned long long)fbx_stat_reuse,
+                 (unsigned long long)fbx_stat_redraw, (unsigned long long)fbx_stat_redraw_fail);
+        fbx_stat_reuse = fbx_stat_redraw = fbx_stat_redraw_fail = 0;
+    }
     stat_subset_kept = stat_clear_saved = 0;
     stat_feedback_copies = stat_upload_bytes = stat_occ_reports = stat_occ_hidden = stat_build_waits = stat_build_wait_ns = 0;
     fb_stats_flush();
@@ -2083,6 +2096,10 @@ static void begin_pass(void) {
     pass_seq_no++;
     PendingClear pc = pending_clear;
     memset(&pending_clear, 0, sizeof pending_clear);
+    {   // [XCDE] T-FBX: a pass that clears or discards an attachment on load writes it
+        static const PendingClear none;
+        if (dcm || memcmp(&pc, &none, sizeof pc)) WGEN_BUMP(dcm ? "pass load dont-care" : "pass load clear");
+    }
     bool was_in_pass = in_pass, untracked = pass_untracked;
     vk_end_pass();
     if (!was_in_pass) pass_untracked = untracked;  // (that call ended nothing: keep how the last pass ended)
@@ -2516,6 +2533,7 @@ static bool try_fast_flush_clear(void) {
         if (ly >= b->layers) ly = 0;
         VkImageSubresourceRange sub = {VK_IMAGE_ASPECT_COLOR_BIT, lv, 1, ly, 1};
         vk_tex_transition(cb, b, VK_IMAGE_LAYOUT_GENERAL);
+        WGEN_BUMP("fast clear");  // [XCDE] T-FBX
         vkCmdClearColorImage(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, &pc.color[i], 1, &sub);
         b->w_epoch = pass_epoch;
         b->w_att = att_epoch;
@@ -2593,7 +2611,7 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
         VkImageAspectFlags dsa = (depth && pass_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (stencil && pass_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
         if (dsa) a[n++] = (VkClearAttachment){.aspectMask = dsa, .clearValue.depthStencil = {dval, sval}};
         VkClearRect cr = {rect, 0, 1};
-        if (n) vkCmdClearAttachments(cb, n, a, 1, &cr);
+        if (n) { WGEN_BUMP("clear attachments"); vkCmdClearAttachments(cb, n, a, 1, &cr); }  // [XCDE] T-FBX
         return;
     }
     VkPipeline p = clear_pipeline(index, kind, mask, depth, stencil);
@@ -2618,6 +2636,7 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
     if (color) memcpy(pc, color, 16);
     pc[4] = dval;
     vkCmdPushConstants(cb, pc_layout(), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, pc);
+    WGEN_BUMP("clear draw");  // [XCDE] T-FBX
     vkCmdDraw(cb, 3, 1, 0, 0);
 }
 
@@ -2666,6 +2685,14 @@ typedef struct {
     uint64_t t_new, t_x0, t_xl, t_x1, t_c1;
     uint8_t spv_new, prewarmed;
     bool cliff_candidate;  // [XCDE] T-CLIFF-BATCH: one of the content-identified cliff programs
+    // [XCDE] T-FBX: self-reading draws per visibility period (fbx_iso: periods in a row with exactly one) and the
+    // snapshot redraw pipeline (this vertex shader, the copy fragment shader; fbx_key: what it was built for)
+    uint64_t fbx_vis;
+    uint32_t fbx_n;
+    uint8_t fbx_iso;
+    uint64_t fbx_key;
+    VkPipeline fbx_pipe;
+    VkPipelineLayout fbx_layout;
 } Prog;
 
 static VkPipelineLayout make_layout(Prog *p, int nsets, VkShaderStageFlags s0, VkShaderStageFlags s1) {
@@ -4894,6 +4921,51 @@ int vk_precompile_variant(const NvnProgram *np, const void *rec, size_t rec_size
     return ok;
 }
 
+// ================================================================== [XCDE] XCDE_TILED_TRACE=<presented frame> (diagnostic)
+// One frame's order of barriers, draws (runs of one program, with the bound targets) and feedback snapshot copies, as
+// "[tt]" lines: which draws surround the barriers that end cached self-feedback copies (docs/dev/feedback-copies.md).
+static long tt_frame = -1;
+static uint64_t tt_vs, tt_fs;
+static unsigned tt_n, tt_nc, tt_w, tt_h, tt_depth;
+static inline bool tt_on(void) {
+    if (__builtin_expect(tt_frame < 0, 0)) { const char *e = getenv("XCDE_TILED_TRACE"); tt_frame = e ? atol(e) : 0; }
+    return tt_frame && renderer_present_count() == (uint64_t)tt_frame;
+}
+static void tt_flush(void) {
+    if (tt_n) LOG("[tt] draw vs %llx fs %llx x%u (%u color %ux%u%s)\n", (unsigned long long)tt_vs, (unsigned long long)tt_fs,
+                  tt_n, tt_nc, tt_w, tt_h, tt_depth ? " +depth" : "");
+    tt_n = 0;
+}
+static void tt_draw(uint64_t vs, uint64_t fs, unsigned nc, unsigned w, unsigned h, bool depth) {
+    if (tt_n && vs == tt_vs && fs == tt_fs && nc == tt_nc && w == tt_w && h == tt_h && depth == (tt_depth != 0)) { tt_n++; return; }
+    tt_flush();
+    tt_vs = vs; tt_fs = fs; tt_nc = nc; tt_w = w; tt_h = h; tt_depth = depth; tt_n = 1;
+}
+
+// ================================================================== [XCDE] T-FBX: snapshots kept current without copies
+// docs/dev/feedback-copies.md. A self-reading material (cached_color: it samples, at its own pixel, colour targets it
+// also writes) reads a copy of each target taken at the last guest visibility boundary. Some materials draw once per
+// boundary (enemy skin: skin writer -> barrier 0x21 -> barrier 0x4 -> one draw), so each one cost four 4K copies.
+//  - Content stamps: a snapshot stamped with g_wgen still equals its target when nothing wrote an image since; it is
+//    reused across the boundary (exact: the copy would be identical).
+//  - Redraw: right after such a draw, its mesh is drawn again (same vertex shader, buffers and draw parameters, so the
+//    same pixels or more) into the snapshots with a fragment shader that copies the target's texel at its own pixel.
+//    The snapshots then equal their targets again and are stamped. Only programs that read once per visibility period
+//    (learned: fbx_iso) are redrawn; a wrong guess costs time, never pixels (any other write breaks the stamp).
+// XCDE_FB_REDRAW=1: stamps + redraw; 2: stamps only; 0 / unset: off (full copies as before).
+static int fbx_mode(void) {
+    static int m = -1;
+    if (m < 0) {
+        const char *e = getenv("XCDE_FB_REDRAW");
+        m = e ? atoi(e) : 0;
+        if (m) LOG("[vk] feedback snapshots: %s\n", m == 2 ? "content stamps" : "content stamps + redraw refresh");
+    }
+    return m;
+}
+static struct { NvnTexture *t; TexBackend *src; void *snap; } fbx_rd[8];  // this draw's self-read snapshots
+static int fbx_rd_n;
+static bool fbx_rd_ok;  // every one of them equalled its target before the draw
+
 // ================================================================== feedback snapshots (renderer.m resolve_feedback)
 static NvnTexture *feedback_tex[9];  // [XCDE] #7: up to eight colour targets plus depth
 static VkImageView feedback_view[9];
@@ -4908,7 +4980,7 @@ static const char *snap_reason = "?";
 // GPU-owned image) ends every cached same-frame feedback read. Between two boundaries the game has no guarantee that a
 // draw sees its own earlier colour writes through the texture unit, so one copy per material serves until the next one.
 static uint64_t feedback_visibility = 1;
-void vk_feedback_write_boundary(void) { feedback_visibility++; }
+void vk_feedback_write_boundary(void) { feedback_visibility++; WGEN_BUMP("upload / storage write"); }  // ([XCDE] T-FBX: uploads and storage writes too)
 static inline void snapshots_invalidate(NvnTexture *t) {
     if (!t) vk_feedback_write_boundary();
     uint8_t m = snap_ok_mask;
@@ -4930,6 +5002,8 @@ typedef struct {
     VkImage source_image;        // the attachment image it was copied from (a resize/reallocation is a new image)
     uint32_t view_gen;
     VkImageView view;            // identity 2D view of copy, valid while view_gen == vk_view_gen
+    uint64_t wgen;               // [XCDE] T-FBX: g_wgen when the copy last equalled its source (0: unknown)
+    bool inited;                 // [XCDE] T-FBX: written once (later writes start from SHADER_READ_ONLY_OPTIMAL)
 } Snap;
 static Snap snaps[16];
 static int nsnaps;
@@ -4975,10 +5049,15 @@ static TexBackend *snapshot_image(NvnTexture *t, TexBackend *src) {
     }
     if (!d->image) {
         s->view = VK_NULL_HANDLE;
+        s->wgen = 0;
+        s->inited = false;
+        // [XCDE] T-FBX: colour snapshots can also be refreshed by a redraw (fbx_redraw), which renders into them
+        VkImageUsageFlags fbx_usage = fbx_mode() == 1 && !(src->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+                                      ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0;
         VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = src->format,
                                 .extent = {src->width, src->height, 1}, .mipLevels = 1, .arrayLayers = 1,
                                 .samples = (VkSampleCountFlagBits)src->samples, .tiling = VK_IMAGE_TILING_OPTIMAL,
-                                .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+                                .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | fbx_usage};
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
         VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, NULL));
         d->format = src->format; d->width = src->width; d->height = src->height; d->depth = 1; d->layers = 1; d->levels = 1;
@@ -5026,6 +5105,7 @@ static void debug_save_depth(TexBackend *b, const char *path) {
 // [XCDE] (debug) XCDE_WATCH_FS=<fs hash>: the depth image of that shader's draw is watched; every later Vulkan write to it
 // (copies, blits, clears, render passes using it) is logged with its call site.
 void vk_watch(VkImage dst, const char *site) {
+    WGEN_BUMP(site);  // [XCDE] T-FBX: every copy / blit / upload into an image goes through here
     if (g_watch_img && dst == g_watch_img && g_debug_frame) LOG("[watch] write to watched image at %s (pass %d)\n", site, debug_pass_no);
 }
 
@@ -5371,6 +5451,7 @@ static bool resolve_feedback(Prog *pr, NvnTexture **out_tex) {
         LOG("[vk] colour self-feedback: %s\n", cache_self ? "visibility-scoped copies" : "native feedback reference");
     }
     nfeedback = 0;
+    fbx_rd_n = 0; fbx_rd_ok = true;  // [XCDE] T-FBX
     static int off = -1;
     if (off < 0) off = getenv("LARECOMP_NO_FEEDBACK") != NULL;
     if (off) return false;
@@ -5446,15 +5527,41 @@ static bool resolve_feedback(Prog *pr, NvnTexture **out_tex) {
             for (int k = 0; k < 8; k++) if (snap_tex[k] == t) si = k;
             bool self_write = t == st.rt.depth && st.ds[0] && st.ds[1];
             VkImageAspectFlags sa = src->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : src->aspect;
-            bool epoch_hit = cached_color && existing && existing->visibility == feedback_visibility &&
-                existing->frame == frame && existing->source_image == src->image &&
+            bool same_src = cached_color && existing && existing->frame == frame && existing->source_image == src->image &&
                 existing->copy.width == src->width && existing->copy.height == src->height && existing->copy.format == src->format;
+            bool epoch_hit = same_src && existing->visibility == feedback_visibility;
+            // [XCDE] T-FBX: no image written since the copy equalled its target: still equal, across the boundary too
+            bool content_hit = same_src && fbx_mode() && existing->wgen && existing->wgen == g_wgen;
+            if (content_hit && !epoch_hit) { existing->visibility = feedback_visibility; fbx_stat_reuse++; epoch_hit = true; }
             if (!nosnap && existing && (epoch_hit || (!cached_color && si >= 0 && (snap_ok[si] || self_write)))) {
                 feedback_tex[nfeedback] = t;
                 feedback_view[nfeedback++] = snapshot_view(existing);
+                if (cached_color && fbx_rd_n < 8) {
+                    fbx_rd[fbx_rd_n].t = t; fbx_rd[fbx_rd_n].src = src; fbx_rd[fbx_rd_n++].snap = existing;
+                    if (!(existing->wgen && existing->wgen == g_wgen)) fbx_rd_ok = false;
+                }
                 continue;
             }
             stat_feedback_copies++;
+            if (__builtin_expect(tt_on(), 0)) {
+                tt_flush();
+                LOG("[tt] copy %ux%u for vs %llx fs %llx%s (snapshot stamp %llu, now %llu after: %s)\n", src->width, src->height,
+                    (unsigned long long)pr->code[0], (unsigned long long)pr->code[1], cached_color ? " (cached self-read)" : "",
+                    existing ? (unsigned long long)existing->wgen : 0ull, (unsigned long long)g_wgen, g_wgen_site);
+                static uint64_t tt_cb_vs;  // the draw's vertex-stage constant buffers, once per program and frame
+                if (tt_cb_vs != pr->code[0]) {
+                    tt_cb_vs = pr->code[0];
+                    for (int k = 0; k < 18; k++) {
+                        const Range *u = &st.ubuf[0][k];
+                        if (!u->addr) continue;
+                        const float *f = (const float *)(uintptr_t)u->addr;
+                        unsigned nf = (unsigned)((u->size && u->size < 128 ? u->size : 128) / 4);
+                        char line[1200]; int o = snprintf(line, sizeof line, "[tt]   vs cb%d %llx +%llu:", k, (unsigned long long)u->addr, (unsigned long long)u->size);
+                        for (unsigned q = 0; q < nf && o < (int)sizeof line - 16; q++) o += snprintf(line + o, sizeof line - o, " %.4g", f[q]);
+                        LOG("%s\n", line);
+                    }
+                }
+            }
             {   // [XCDE] T161: XCDE_FB_STATS=1 - what the feedback snapshots are (depth/colour, written by this draw?, why
                 // the last copy was invalidated); logged with the per-2 s stats
                 static int fbs = -1;
@@ -5478,6 +5585,10 @@ static bool resolve_feedback(Prog *pr, NvnTexture **out_tex) {
             if (snap) { snap->visibility = feedback_visibility; snap->frame = frame; snap->source_image = src->image; }
             if (si < 0) { static int rr; si = rr++ & 7; snap_tex[si] = t; }
             pend[np++] = (struct FbPend){t, src, dst, snap, sa, sg_stage, si, nfeedback};
+            if (cached_color && fbx_rd_n < 8) {  // [XCDE] T-FBX (stamped after the copies below)
+                fbx_rd[fbx_rd_n].t = t; fbx_rd[fbx_rd_n].src = src; fbx_rd[fbx_rd_n++].snap = snap;
+                if (!snap) fbx_rd_ok = false;
+            }
             feedback_tex[nfeedback] = t;  // (reserved: a second slot sampling t in this call must not queue another copy)
             feedback_view[nfeedback++] = VK_NULL_HANDLE;  // (filled by the flush below)
         }
@@ -5520,7 +5631,11 @@ static bool resolve_feedback(Prog *pr, NvnTexture **out_tex) {
                                             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT),
                     .srcAccessMask = 0,
                     .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT, .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                    .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    // [XCDE] T-FBX: a snapshot that can also be rendered into (redraw mode) keeps its layout history: a
+                    // discard (UNDEFINED) of a colour-attachment image stalled presentation for seconds on NVIDIA
+                    .oldLayout = fbx_mode() == 1 && e->snap && e->snap->inited ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                                                               : VK_IMAGE_LAYOUT_UNDEFINED,
+                    .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                     .image = e->dst->image, .subresourceRange = {e->src->aspect, 0, 1, 0, 1}};
             }
@@ -5568,6 +5683,7 @@ static bool resolve_feedback(Prog *pr, NvnTexture **out_tex) {
             vkCmdPipelineBarrier2(cb, &di);
             if (!full && !was_untracked) pass_untracked = false;
         }
+        for (int k = 0; k < np; k++) if (pend[k].snap) { pend[k].snap->wgen = g_wgen; pend[k].snap->inited = true; }  // [XCDE] T-FBX: equal to the source now
         st.rt_dirty = true;
     }
     static int fb_full = -1;
@@ -7349,6 +7465,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
         VkDescriptorSet ds = stage_set(&cp->p, cp->p.set_layout[0], 0, 5, cp->si, NULL, NULL, gx, gy, gz, NULL);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->p.layout, 0, 1, &ds, 0, NULL);
     }
+    WGEN_BUMP("dispatch");  // [XCDE] T-FBX (storage images)
     vkCmdDispatch(cb, gx, gy, gz);
     if (cp->si->uses_gmem_map && cp->si->uses_gmem_store) gfast_finish(cb);
     if (cp->si->uses_gmem_store) { vc_mark_sbufs(5); if (nwant || nxsh) xsh_stored(5); atomic_store(&host_read_pending, true); }
@@ -8390,7 +8507,224 @@ static bool menu_stage_draw(void) {
     return false;
 }
 
+// ================================================================== [XCDE] T-FBX: snapshot refresh by redraw
+// (see the T-FBX block above resolve_feedback). n targets of kinds 0 float / 1 int / 2 uint (rt_kind): each output is
+// the target's texel at the fragment's own pixel.
+static VkShaderModule fbx_fs_module(int n, const uint8_t *kinds) {
+    static struct { uint32_t key; VkShaderModule m; } cache[32];
+    static int nc;
+    uint32_t key = (uint32_t)n;
+    for (int i = 0; i < n; i++) key |= (uint32_t)kinds[i] << (4 + 2 * i);
+    for (int i = 0; i < nc; i++) if (cache[i].key == key) return cache[i].m;
+    char src[2048];
+    int o = snprintf(src, sizeof src, "#version 450\n");
+    for (int i = 0; i < n; i++) {
+        const char *p = kinds[i] == 1 ? "i" : kinds[i] == 2 ? "u" : "";
+        o += snprintf(src + o, sizeof src - o, "layout(set = 1, binding = %d) uniform %ssampler2D s%d;\n"
+                      "layout(location = %d) out %svec4 o%d;\n", i, p, i, i, p, i);
+    }
+    o += snprintf(src + o, sizeof src - o, "void main() {\n    ivec2 p = ivec2(gl_FragCoord.xy);\n");
+    for (int i = 0; i < n; i++) o += snprintf(src + o, sizeof src - o, "    o%d = texelFetch(s%d, p, 0);\n", i, i);
+    snprintf(src + o, sizeof src - o, "}\n");
+    VkShaderModule m = vk_compile_glsl(src, STAGE_FRAGMENT, "fbx_copy");
+    if (m && nc < 32) { cache[nc].key = key; cache[nc++].m = m; }
+    return m;
+}
+
+static VkDescriptorSetLayout fbx_set_layout(int n) {
+    static VkDescriptorSetLayout l[9];
+    if (!l[n]) {
+        VkDescriptorSetLayoutBinding b[8];
+        for (int i = 0; i < n; i++)
+            b[i] = (VkDescriptorSetLayoutBinding){(uint32_t)i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
+        VkDescriptorSetLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = (uint32_t)n, .pBindings = b};
+        if (vkCreateDescriptorSetLayout(g_vk.dev, &ci, NULL, &l[n]) != VK_SUCCESS) l[n] = VK_NULL_HANDLE;
+    }
+    return l[n];
+}
+
+// The redraw pipeline: the draw's own vertex shader and vertex input (so the same coverage), no culling (a superset of
+// the pixels is fine: outside the draw the snapshot already equals its target), no depth, the copy fragment shader.
+// Programs live for the session; their pipelines are kept in a small table (rebuilt for new vertex layouts / formats).
+static VkPipeline fbx_pipeline(Prog *pr, const PipeKey *kp, int n, const VkFormat *fmt, const uint8_t *kinds) {
+    uint64_t key = hash_words(0xcbf29ce484222325ull, kp->attr_fmt, sizeof kp->attr_fmt);
+    key = hash_words(key, kp->attr_off, sizeof kp->attr_off);
+    key = hash_words(key, kp->attr_bind, sizeof kp->attr_bind);
+    uint32_t misc[4] = {kp->attr_mask, kp->used_streams, kp->topo_class, (uint32_t)n};
+    key = hash_words(key, misc, sizeof misc);
+    key = hash_words(key, kp->stride, sizeof kp->stride);
+    key = hash_words(key, kp->divisor, sizeof kp->divisor);
+    key = hash_words(key, fmt, (size_t)n * sizeof *fmt);
+    key = hash_words(key, kinds, 8);
+    static struct { Prog *pr; uint64_t key; VkPipeline p; } tab[512];
+    uint32_t h = (uint32_t)(key ^ (uintptr_t)pr) & 511;
+    for (uint32_t i = 0; i < 512; i++, h = (h + 1) & 511) {
+        if (tab[h].pr == pr && tab[h].key == key) return tab[h].p;
+        if (!tab[h].pr) break;
+    }
+    if (tab[h].pr) return VK_NULL_HANDLE;  // (table full: copies as before)
+    VkShaderModule fs = fbx_fs_module(n, kinds);
+    VkDescriptorSetLayout fl = fbx_set_layout(n);
+    if (!fs || !fl || !pr->vs || !pr->set_layout[0]) return VK_NULL_HANDLE;
+    if (!pr->fbx_layout) {
+        VkDescriptorSetLayout sl[2] = {pr->set_layout[0], fl};
+        VkPipelineLayoutCreateInfo lci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 2, .pSetLayouts = sl};
+        if (vkCreatePipelineLayout(g_vk.dev, &lci, NULL, &pr->fbx_layout) != VK_SUCCESS) { pr->fbx_layout = VK_NULL_HANDLE; return VK_NULL_HANDLE; }
+        pr->fbx_key = (uint64_t)n;  // (the layout's set 1 is for n targets)
+    } else if (pr->fbx_key != (uint64_t)n) return VK_NULL_HANDLE;  // (another target count than its layout: copies)
+    VkPipelineShaderStageCreateInfo stages[2] = {
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = pr->vs, .pName = "main"},
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs, .pName = "main"}};
+    VkVertexInputAttributeDescription va[32];
+    VkVertexInputBindingDescription vb[17];
+    VkVertexInputBindingDivisorDescriptionEXT vd[17];
+    uint32_t na = 0, nb = 0, nd = 0;
+    for (int i = 0; i < 32; i++)
+        if (kp->attr_mask & (1u << i)) va[na++] = (VkVertexInputAttributeDescription){(uint32_t)i, kp->attr_bind[i], kp->attr_fmt[i], kp->attr_off[i]};
+    for (uint32_t s = 0; s < 17; s++) {
+        if (!(kp->used_streams & (1u << s))) continue;
+        bool in = kp->divisor[s] != 0;
+        vb[nb++] = (VkVertexInputBindingDescription){s, kp->stride[s], in ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
+        if (in && kp->divisor[s] > 1 && g_vk.divisor) vd[nd++] = (VkVertexInputBindingDivisorDescriptionEXT){s, kp->divisor[s]};
+    }
+    VkPipelineVertexInputDivisorStateCreateInfoEXT dvi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT,
+                                                          .vertexBindingDivisorCount = nd, .pVertexBindingDivisors = vd};
+    VkPipelineVertexInputStateCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, .pNext = nd ? &dvi : NULL,
+                                               .vertexBindingDescriptionCount = nb, .pVertexBindingDescriptions = vb,
+                                               .vertexAttributeDescriptionCount = na, .pVertexAttributeDescriptions = va};
+    VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+                                                 .topology = topo_class_base(kp->topo_class)};
+    VkPipelineViewportStateCreateInfo vps = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1};
+    VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+                                                 .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE, .lineWidth = 1};
+    VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                                               .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+    VkPipelineDepthStencilStateCreateInfo ds = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    VkPipelineColorBlendAttachmentState cba[8] = {0};
+    for (int i = 0; i < n; i++) cba[i].colorWriteMask = 0xF;
+    VkPipelineColorBlendStateCreateInfo cbs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+                                               .attachmentCount = (uint32_t)n, .pAttachments = cba};
+    static const VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY,
+                                         VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE};
+    VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 4, .pDynamicStates = dyn};
+    VkPipelineRenderingCreateInfo ri = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = (uint32_t)n,
+                                        .pColorAttachmentFormats = fmt};
+    VkGraphicsPipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &ri, .stageCount = 2,
+                                       .pStages = stages, .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vps,
+                                       .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds,
+                                       .pColorBlendState = &cbs, .pDynamicState = &dy, .layout = pr->fbx_layout};
+    VkPipeline p = VK_NULL_HANDLE;
+    uint64_t t0 = SDL_GetTicksNS();
+    if (vkCreateGraphicsPipelines(g_vk.dev, VK_NULL_HANDLE, 1, &pi, NULL, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+    LOG("[vk] feedback redraw pipeline for vs %llx (%d targets): %s, %.1f ms\n", (unsigned long long)pr->code[0], n,
+        p ? "built" : "FAILED", (SDL_GetTicksNS() - t0) / 1e6);
+    tab[h].pr = pr; tab[h].key = key; tab[h].p = p;
+    return p;
+}
+
+// Right after a self-reading draw that read only snapshots equal to their targets: draw it again into the snapshots.
+static bool fbx_redraw(Prog *pr, const PipeKey *kp, bool use_index, uint32_t count, uint32_t first, uint32_t icount,
+                       uint32_t inst, int32_t base_vertex, uint32_t base_inst) {
+    int n = fbx_rd_n;
+    if (n < 1 || n > 8) return false;
+    VkFormat fmt[8];
+    uint8_t kinds[8] = {0};
+    Snap *sn[8];
+    uint32_t w = 0, h = 0;
+    for (int i = 0; i < n; i++) {
+        TexBackend *s = fbx_rd[i].src;
+        sn[i] = (Snap *)fbx_rd[i].snap;
+        if (!s || !sn[i] || !sn[i]->copy.image || s->samples != 1 || s->aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
+            sn[i]->copy.format != s->format || sn[i]->copy.width != s->width || sn[i]->copy.height != s->height) return false;
+        if (i && (s->width != w || s->height != h)) return false;
+        w = s->width; h = s->height;
+        fmt[i] = s->format;
+        kinds[i] = (uint8_t)rt_kind(fbx_rd[i].t->format);
+        for (int j = 0; j < i; j++) if (sn[j] == sn[i]) return false;
+    }
+    VkPipeline p = fbx_pipeline(pr, kp, n, fmt, kinds);
+    if (!p) return false;
+    VkDescriptorSet set = vk_alloc_set(fbx_set_layout(n));
+    if (!set) return false;
+    bool opt = vk_optimal_layouts_on();
+    VkImageLayout src_lay[8];
+    VkDescriptorImageInfo ii[8];
+    VkWriteDescriptorSet wr[8];
+    static const VkComponentMapping id = {0};
+    for (int i = 0; i < n; i++) {
+        TexBackend *s = fbx_rd[i].src;
+        src_lay[i] = opt && !s->has_storage ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+        ii[i] = (VkDescriptorImageInfo){vk_default_sampler(false), vk_image_view(s, VK_IMAGE_VIEW_TYPE_2D, s->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT), src_lay[i]};
+        if (!ii[i].imageView) return false;
+        wr[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = (uint32_t)i,
+                                       .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii[i]};
+    }
+    vkUpdateDescriptorSets(g_vk.dev, (uint32_t)n, wr, 0, NULL);
+    VkViewport vp = ss.vp;
+    VkRect2D sc = ss.sc;
+    VkPrimitiveTopology topo = ss.topo;
+    VkBool32 pre = ss.pre;
+    vk_end_pass();
+    VkCommandBuffer cb = vk_cmd();
+    VkImageMemoryBarrier2 imb[16];
+    for (int i = 0; i < n; i++) {
+        TexBackend *s = fbx_rd[i].src;
+        imb[2 * i] = (VkImageMemoryBarrier2){.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+            .oldLayout = s->cur_layout ? s->cur_layout : VK_IMAGE_LAYOUT_GENERAL, .newLayout = src_lay[i],
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = s->image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        s->cur_layout = src_lay[i];
+        // the snapshot keeps its contents (old layout = the one its readers sampled it in)
+        imb[2 * i + 1] = (VkImageMemoryBarrier2){.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, .srcAccessMask = 0,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = sn[i]->copy.image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    }
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = (uint32_t)(2 * n), .pImageMemoryBarriers = imb};
+    vkCmdPipelineBarrier2(cb, &di);
+    gp_mark(cb, "feedback redraw (%d targets %ux%u)", n, w, h);
+    VkRenderingAttachmentInfo ca[8];
+    for (int i = 0; i < n; i++)
+        ca[i] = (VkRenderingAttachmentInfo){.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = snapshot_view(sn[i]),
+                                            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    VkRenderingInfo rinfo = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {w, h}}, .layerCount = 1,
+                             .colorAttachmentCount = (uint32_t)n, .pColorAttachments = ca};
+    vkCmdBeginRendering(cb, &rinfo);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->fbx_layout, 1, 1, &set, 0, NULL);
+    vkCmdSetViewport(cb, 0, 1, &vp);
+    vkCmdSetScissor(cb, 0, 1, &sc);
+    vkCmdSetPrimitiveTopology(cb, topo);
+    vkCmdSetPrimitiveRestartEnable(cb, pre);
+    if (use_index) vkCmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
+    else vkCmdDraw(cb, count, inst, first, base_inst);
+    vkCmdEndRendering(cb);
+    for (int i = 0; i < n; i++)
+        imb[i] = (VkImageMemoryBarrier2){.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = sn[i]->copy.image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    di.imageMemoryBarrierCount = (uint32_t)n;
+    vkCmdPipelineBarrier2(cb, &di);
+    for (int i = 0; i < n; i++) sn[i]->wgen = g_wgen;
+    ss_forget();         // (own pipeline, sets and dynamic state: the next draw sets everything again)
+    st.rt_dirty = true;  // (the game's pass begins again at the next draw; its targets left the attachment layout)
+    pass_untracked = true;
+    if (__builtin_expect(tt_on(), 0)) { tt_flush(); LOG("[tt] redraw %d snapshots for vs %llx\n", n, (unsigned long long)pr->code[0]); }
+    return true;
+}
+
 static void draw_(CmdRec *r, bool indexed) {
+    fbx_rd_n = 0;  // [XCDE] T-FBX (set again by resolve_feedback for a self-reading draw)
     cliff_batch_pending.draws = 1;  // [XCDE] T-CLIFF-BATCH
     mdi_batch_pending.draws = 1;
     if (prof) prof_tp_ = SDL_GetTicksNS();
@@ -8561,6 +8895,10 @@ static void draw_(CmdRec *r, bool indexed) {
     if (watch_fs && g_cur_fs_hash == strtoull(watch_fs, NULL, 16) && st.rt.depth && st.rt.depth->backend)
         g_watch_img = ((TexBackend *)st.rt.depth->backend)->image;
     if (g_debug_frame) debug_draw(pr, r, indexed);
+    if (__builtin_expect(tt_on(), 0)) {
+        TexBackend *c0 = st.rt.ncolor && st.rt.color[0] ? (TexBackend *)st.rt.color[0]->backend : NULL;
+        tt_draw(pr->code[0], pr->code[1], st.rt.ncolor, c0 ? c0->width : 0, c0 ? c0->height : 0, st.rt.depth != NULL);
+    }
     if (ct_on()) ct_draw(pr, "draw");
     alias_draw_check();
     if (pr->has_images) {   // [XCDE] T192: a texture used through SULD / SUST without storage usage yet gets it (re-created, contents copied)
@@ -9761,6 +10099,22 @@ fast_draw_vtx:;
         else vkCmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
     }
     rn_drawn = true;  // [XCDE] T-STG-RENAME
+    if (pass_ncolor) WGEN_BUMP("draw");  // [XCDE] T-FBX: this draw wrote its colour targets
+    if (__builtin_expect(fbx_rd_n > 0, 0)) {  // [XCDE] T-FBX: a self-reading draw (cached snapshots)
+        if (fbx_mode()) {
+            if (pr->fbx_vis != feedback_visibility) {  // (a new visibility period for this program)
+                if (pr->fbx_vis) pr->fbx_iso = pr->fbx_n == 1 ? (uint8_t)(pr->fbx_iso < 250 ? pr->fbx_iso + 1 : 250) : 0;
+                pr->fbx_vis = feedback_visibility;
+                pr->fbx_n = 0;
+            }
+            if (++pr->fbx_n > 1) pr->fbx_iso = 0;
+            if (fbx_mode() == 1 && fbx_rd_ok && pr->fbx_n == 1 && pr->fbx_iso >= 2 && !did_mdi && in_pass && !pr->gi) {
+                if (fbx_redraw(pr, kp, use_index, count, first, icount, inst, base_vertex, base_inst)) fbx_stat_redraw++;
+                else fbx_stat_redraw_fail++;
+            }
+        }
+        fbx_rd_n = 0;
+    }
     if (__builtin_expect(bc_on(), 0)) {
         BcDrawSnap snap = {0};
         snap.pass_seq = pass_seq_no;
@@ -10830,13 +11184,14 @@ static void exec_list(uint64_t handle, int depth) {
             }
             break;
         case CMD_BARRIER:
-            if ((uint32_t)r->x[0]) vk_feedback_write_boundary();  // [XCDE] #7: guest texture-visibility boundary
+            if ((uint32_t)r->x[0]) feedback_visibility++;  // [XCDE] #7: guest texture-visibility boundary (T-FBX: not a write)
             // [XCDE] T133: nvnCommandBufferBarrier(bits). XCDE computes skinning palettes on the GPU (vertex shaders of
             // point draws storing to memory) into one scratch range that each mesh's writer refills from index 0;
             // the barrier keeps a mesh's draw after its writer and before the next writer. Dropped, the draws
             // overlapped on the GPU: exploded hair and cloth, run-to-run differences (T124). The next draw starts a
             // new pass, which begins with a full barrier. (bits 0: the list-start marker of BeginRecording)
             if (g_debug_frame) LOG("[barrier] (pass %d) bits %#x in_pass %d\n", debug_pass_no, (unsigned)r->x[0], (int)in_pass);
+            if (__builtin_expect(tt_on(), 0)) { tt_flush(); LOG("[tt] barrier %#x in_pass %d\n", (unsigned)r->x[0], (int)in_pass); }
             if (hoist_log_on()) LOG("[hoist] f %llu BARRIER %#x in %d memwr %llx\n", (unsigned long long)renderer_present_count(),
                                     (unsigned)r->x[0], (int)in_pass, (unsigned long long)mem_wr);
             if ((uint32_t)r->x[0]) {
