@@ -6,6 +6,20 @@
 > but cheaper copies. Uncapped (same route, `fps = unlimited`, custom `abe86de`): 238 fps average, median frame
 > 3.0 ms, so the copies no longer limit anything at the 120 cap. The T-FBX code was not merged: it stays on branch `perf/feedback-copies` (`1d3e76a`) for
 > reference. This doc is kept for its measurements and the attempts that failed.
+>
+> **Correction (2026-12-04).** Those 2026-12-03 numbers (120 capped, 238 uncapped, and the cutscene / talk-scene runs)
+> used **FSR 1, not DLSS**: the bench exe folder had no DLSS DLLs next to it (`[upscaler] DLSS requested: unavailable,
+> FSR 1 spatial`). With DLSS Native AA loaded (vendor DLLs copied next to the bench exe; runtime DLLs from the
+> portable's `build\` on PATH), save 4 idle, route frames 600-1800, visible fullscreen, cwd = portable:
+>
+> | Build | Cap | avg fps | median ms | p99 ms |
+> |---|---|---|---|---|
+> | custom `7888696` (upstream `20c1bab`, skin hoist off) | 120 | 115.3 | 8.55 | 10.84 |
+> | custom `7888696` | unlimited | 114.4 / 124.0 | 8.74 / 9.64 | 9.78 / 13.06 |
+> | custom `7888696` + `XCDE_SKIN_HOIST=1` | unlimited | 123.9 / 124.2 | 9.55 / 9.60 | 13.30 / 13.38 |
+> | custom `abe86de` (12-03 deploy, skin hoist on by default) | unlimited | 132.5 / 138.3 | 8.92 / 8.58 | 12.59 / 12.40 |
+>
+> Before trusting a bench number, check its log's `[upscaler]` line says DLSS.
 
 Branch `perf/feedback-copies` (off `perf/cutscene-pacing` = the D: deploy). The code is in WIP commit `1d3e76a`
 (`runtime/nvn/vulkan/exec.c`). Goal: steady 120 fps at 4K Ultra (grass + enemy distance), starting from save 4.
