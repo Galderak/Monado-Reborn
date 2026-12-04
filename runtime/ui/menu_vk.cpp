@@ -269,6 +269,59 @@ extern "C" void menu_apply_window_requests(void *sdl_window) {
 
 extern "C" void menu_test_open(void) { open_ = true; }
 
+// [XCDE] XCDE_MENU_SCRIPT=<file>: scripted controller presses into the open Options menu (test runs; open it with
+// LARECOMP_MENU_AT=<presented frame>). One command per line, `<menu frame> <cmd>`, menu frames counted from the first
+// frame the menu is open: up / down / left / right / a / b press that button (released 3 frames later, through the
+// menu's own event queue: feed()), `tab <n>` switches to section n as a gamepad Right on that tab does. Zero cost
+// when unset. The [menu-preview] log lines (menu_render) report the picture-preview fade for these runs.
+static int menu_script_tab = -1;  // (ui(): the section a `tab` command asked for)
+static bool menu_script_on;
+static long menu_script_frame;  // (menu frames since the menu opened)
+static void menu_script_push(SDL_EventType type, Uint8 button) {
+    SDL_Event e{};
+    e.type = type;
+    e.gbutton.button = button;
+    e.gbutton.down = type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+    std::lock_guard<std::mutex> g(q_lock);
+    if (q_n < 256) { q[q_n].e = e; q[q_n].mods = SDL_KMOD_NONE; q[q_n].text[0] = 0; q_n++; }
+}
+static void menu_script_tick(void) {
+    struct Cmd { long frame; int button; int tab; };
+    static std::vector<Cmd> cmds;
+    static int state = -1;  // -1: not read, 0: off, 1: on
+    static size_t next;
+    if (state < 0) {
+        state = 0;
+        const char *path = getenv("XCDE_MENU_SCRIPT");
+        FILE *f = path ? fopen(path, "r") : nullptr;
+        if (!f) return;
+        char line[128], cmd[32];
+        long at;
+        int arg;
+        while (fgets(line, sizeof line, f)) {
+            if (line[0] == '#' || sscanf(line, "%ld %31s", &at, cmd) != 2) continue;
+            int b = !strcmp(cmd, "up") ? SDL_GAMEPAD_BUTTON_DPAD_UP : !strcmp(cmd, "down") ? SDL_GAMEPAD_BUTTON_DPAD_DOWN :
+                    !strcmp(cmd, "left") ? SDL_GAMEPAD_BUTTON_DPAD_LEFT : !strcmp(cmd, "right") ? SDL_GAMEPAD_BUTTON_DPAD_RIGHT :
+                    !strcmp(cmd, "a") ? SDL_GAMEPAD_BUTTON_SOUTH : !strcmp(cmd, "b") ? SDL_GAMEPAD_BUTTON_EAST : -1;
+            if (b >= 0) { cmds.push_back({at, b, -1}); cmds.push_back({at + 3, b | 0x100, -1}); }
+            else if (!strcmp(cmd, "tab") && sscanf(line, "%ld %31s %d", &at, cmd, &arg) == 3) cmds.push_back({at, -1, arg});
+        }
+        fclose(f);
+        std::stable_sort(cmds.begin(), cmds.end(), [](const Cmd &a, const Cmd &b) { return a.frame < b.frame; });
+        state = 1;
+        menu_script_on = true;
+        LOG("[menu-script] %s: %zu events\n", path, cmds.size());
+    }
+    if (state != 1) return;
+    for (; next < cmds.size() && cmds[next].frame <= menu_script_frame; next++) {
+        const Cmd &c = cmds[next];
+        if (c.tab >= 0) { menu_script_tab = c.tab; LOG("[menu-script] f=%ld tab %d\n", menu_script_frame, c.tab); }
+        else menu_script_push(c.button & 0x100 ? SDL_EVENT_GAMEPAD_BUTTON_UP : SDL_EVENT_GAMEPAD_BUTTON_DOWN,
+                              (Uint8)(c.button & 0xff));
+    }
+    menu_script_frame++;
+}
+
 static ImGuiKey key_of(SDL_Scancode s) {
     switch (s) {
     case SDL_SCANCODE_TAB: return ImGuiKey_Tab;
@@ -605,6 +658,11 @@ static void ui(void) {
     bool focus_section = false;
     bool reset_section_scroll = false;
     bool focus_footer = false;
+    if (menu_script_tab >= 0) {  // (XCDE_MENU_SCRIPT `tab`: as a gamepad Right on that tab)
+        section = menu_script_tab;
+        focus_section = true;
+        menu_script_tab = -1;
+    }
     compact_selector_id = 0;
     const char *sections[] = {T("Gráficos"), T("Audio"), "HUD", T("Controles"), T("Trucos"),
                               g_settings.ui_lang ? "Advanced" : "Avanzado"};
@@ -1386,6 +1444,7 @@ extern "C" void menu_preload_skin(void) { overlay_preload_romfs(); }
 
 // Options over a setting that changes the picture: after a short dwell the menu fades to a faint outline and the
 // presentation (post.c present_composite) draws the scene sharp behind it; the row being adjusted stays readable.
+// [XCDE] Turned off (menu_render: preview_hot is never set): the user wants the Options menu to stay opaque.
 static constexpr uint64_t OPTIONS_PREVIEW_DWELL_NS = 1000000000ull;  // (1 s: passing over a row does nothing)
 static constexpr float OPTIONS_PREVIEW_FADE_S = .15f, OPTIONS_PREVIEW_MIN_ALPHA = .12f;
 static std::atomic<bool> options_scene_preview;
@@ -1568,6 +1627,7 @@ extern "C" void menu_render(void *cmd, uint32_t w, uint32_t h) {
     io.DeltaTime = t_last ? (float)((now - t_last) / 1e9) : 1.0f / 60;
     if (io.DeltaTime <= 0) io.DeltaTime = 1.0f / 60;
     t_last = now;
+    if (open_) menu_script_tick();
     if (open_) feed(io, logical.x, logical.y);
     ImGui_ImplVulkan_NewFrame();
     ImGui::NewFrame();
@@ -1594,8 +1654,21 @@ extern "C" void menu_render(void *cmd, uint32_t w, uint32_t h) {
         }
         if (hud_preview_open) hud_preview_render();
         else ui();
-        const bool preview_hot = !hud_preview_open && overlay_font && overlay_preview_hot;
+        // [XCDE] The see-through picture preview is off: the menu never fades over the game (it kept fading while
+        // the user navigated). overlay_preview_hot still marks the row; the scene stays the blurred backdrop.
+        const bool preview_hot = false;
         options_preview_update(preview_hot, now, io.DeltaTime);
+        if (menu_script_on) {  // (XCDE_MENU_SCRIPT runs: every change of focus or fade state)
+            static ImGuiID last_nav = ~0u;
+            static int last_row = -1, last_faded = -1, last_scene = -1;
+            const ImGuiContext &g = *GImGui;
+            const int faded = options_preview_t > 0.f, row = overlay_preview_hot, scene = menu_options_scene_preview();
+            if (g.NavId != last_nav || row != last_row || faded != last_faded || scene != last_scene)
+                LOG("[menu-preview] f=%ld nav=%08x win=%s y=%.0f row=%d faded=%d t=%.2f scene=%d list=%d\n", menu_script_frame,
+                    g.NavId, g.NavWindow ? g.NavWindow->Name : "-", g.NavWindow ? g.NavWindow->NavRectRel[0].Min.y : 0.f,
+                    row, faded, options_preview_t, scene, g.OpenPopupStack.Size);
+            last_nav = g.NavId; last_row = row; last_faded = faded; last_scene = scene;
+        }
         if (options_preview_t > 0.f) {
             // A dark backing behind the row being adjusted keeps its text readable over the scene.
             const ImRect &r = overlay_preview_row;
