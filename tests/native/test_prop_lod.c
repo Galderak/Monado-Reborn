@@ -3,6 +3,7 @@
 #include "../../runtime/graphics_options.h"
 // [XCDE] T275: runtime/log.c is not linked into this focused test.
 void rt_logf(const char *fmt, ...) { (void)fmt; }
+bool xcde_cutscene_enemy_cap(void) { return false; }  // (runtime/hle/framepace.c: never in a cutscene here)
 #include <assert.h>
 #include <stdio.h>
 #include <sys/mman.h>

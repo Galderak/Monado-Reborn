@@ -10,6 +10,9 @@
 #include "../../runtime/hle/foliage_distance.h"
 // [XCDE] T275: runtime/log.c is not linked into this focused test.
 void rt_logf(const char *fmt, ...) { (void)fmt; }
+// (runtime/hle/framepace.c is not linked either: never in a cutscene here)
+bool xcde_cutscene_grass_cap(void) { return false; }
+bool xcde_cutscene_enemy_cap(void) { return false; }
 bool bind_settings_load(const char *key, const char *value) { (void)key; (void)value; return false; }
 void bind_settings_save(FILE *f) { fputs("mouse_look = 1\n", f); }
 static int g_cheats_reported = -1;  // [XCDE] what runtime/hle/achievements.c would be told (Casual for cheats)

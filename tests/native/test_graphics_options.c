@@ -6,6 +6,7 @@ void rt_logf(const char *fmt, ...) { (void)fmt; }
 #include "../../runtime/settings.h"
 Settings g_settings;
 void xcde_foliage_set_preset(int preset) { (void)preset; }
+bool xcde_cutscene_enemy_cap(void) { return false; }  // (runtime/hle/framepace.c: never in a cutscene here)
 #include <assert.h>
 #include <stdlib.h>
 int main(void) {

@@ -4,6 +4,7 @@
 #include <stdio.h>
 // [XCDE] T275: runtime/log.c is not linked into this focused test.
 void rt_logf(const char *fmt, ...) { (void)fmt; }
+bool xcde_cutscene_grass_cap(void) { return false; }  // (runtime/hle/framepace.c: never in a cutscene here)
 
 int main(void) {
     assert(xcde_foliage_far_scaled(0, 50, .5f) == 25);

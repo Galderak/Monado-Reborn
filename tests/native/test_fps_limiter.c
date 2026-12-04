@@ -122,6 +122,42 @@ int main(void) {
     // Frame N's measured work time was p60 + 1 ms, NOT 0.5 ms
     assert(ap.work_count == 1 && ap.work_hist[0] == p60 + 1000000ull);
 
+    // Late start with nothing in flight (the cutscene trace, 120 fps, 2026-12-01): the game ended its frame 1.2 ms after
+    // the present deadline; the present 2.3 ms later must go out at once, not ~6 ms later at "start + a period".
+    {
+        const uint64_t p120 = xcde_fps_period_ns(120);
+        XcdePresentPacer lp = {0};
+        uint64_t t = 5000000000ull;
+        assert(xcde_present_pacer_frame_start(&lp, t, 120) == 0);
+        assert(xcde_present_pacer_before_present(&lp, t + 2000000ull, 120) == t + p120);  // steady: waits to its slot
+        uint64_t deadline = lp.next_present_ns;  // the next present's slot
+        uint64_t late_start = deadline + 1200000ull;
+        assert(xcde_present_pacer_frame_start(&lp, late_start, 120) == 0);
+        assert(lp.next_present_ns == deadline);  // a late start leaves the deadline alone
+        uint64_t ready = late_start + 2300000ull;
+        assert(xcde_present_pacer_before_present(&lp, ready, 120) == 0);  // presents at once
+        assert(lp.next_present_ns == ready + p120);  // and re-anchors from there
+    }
+
+    // Frame lag (start_free): frame starts are never paced, even when early; the present side keeps the cadence.
+    {
+        const uint64_t p120 = xcde_fps_period_ns(120);
+        XcdePresentPacer fl = {0};
+        uint64_t t = 6000000000ull;
+        assert(xcde_present_pacer_frame_start(&fl, t, 120) == 0);
+        fl.start_free = true;
+        uint64_t prev = xcde_present_pacer_before_present(&fl, t + 2000000ull, 120);
+        assert(prev == t + p120);
+        for (int i = 0; i < 6; i++) {
+            fl.start_free = true;
+            // the game ends frame N (= starts N+1) 2 ms before frame N's present, well ahead of the slot
+            assert(xcde_present_pacer_frame_start(&fl, prev + 1000000ull, 120) == 0);
+            uint64_t pres = xcde_present_pacer_before_present(&fl, prev + 3000000ull, 120);
+            assert(pres == prev + p120);  // flat cadence
+            prev = pres;
+        }
+    }
+
     // Unlimited (0) resets pacer
     assert(xcde_present_pacer_frame_start(&pp, slow_now + 1000000ull, 0) == 0);
     assert(pp.next_present_ns == 0 && pp.work_count == 0);

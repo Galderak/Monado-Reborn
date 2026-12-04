@@ -156,7 +156,19 @@ static float enemy_override(void) {
 static int enemy_trace(void) { static int t=-1; if(t<0)t=getenv("XCDE_ENEMY_RANGE_TRACE")!=NULL; return t; }
 static int enemy_tier(void) {
     int v=gfx_value(atomic_load_explicit(&request,memory_order_acquire),GFX_ENEMY_RANGE);
-    return v>=0 && v<ENEMY_RANGE_TIERS ? v : 0;
+    v=v>=0 && v<ENEMY_RANGE_TIERS ? v : 0;
+    // [XCDE] talk scenes (xcde.ini cutscene_enemy_range = original | same): Original while one plays (framepace.c
+    // xcde_cutscene_enemy_cap). Ultra's extra live enemies cost game-thread CPU in scenes over open fields (save 3,
+    // Gaur Plain talk scene vs04040010: 70-90 fps at Ultra, 120 at Original, 2026-12-01). The smaller radius stops new
+    // far spawns; enemies already out there stay (the game does not despawn on a shrink); live path below.
+    extern bool xcde_cutscene_enemy_cap(void);
+    bool cap=v>0 && xcde_cutscene_enemy_cap();
+    static int was=-1;
+    if((int)cap!=was) {
+        if(was>=0)rt_logf("[enemy-range] cutscene cap %s (tier %d)\n",cap?"on":"off",cap?0:v);
+        was=cap;
+    }
+    return cap ? 0 : v;
 }
 static unsigned enemy_field(int kind) { return kind ? 0xb8 : 0xc8; }
 static void enemy_write(EnemyManager *m,int tier,const char *why) {

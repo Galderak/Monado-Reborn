@@ -8163,6 +8163,9 @@ int vk_vcache_state(void) { return vc_on; }  // -1 not decided yet, 0 off, 1 on 
 // memory at submit time instead when this is on; with the frame wait intact the direct copy is already ordered.
 static _Atomic bool vc_lag;
 void vk_set_frame_lag(bool on) { atomic_store(&vc_lag, on); }
+// (framepace.c: the present pacer leaves frame starts unpaced under frame lag. objects.c only turns it on, from
+// XCDE_FRAME_LAG, independent of the FPS option, so the latch is the current state.)
+bool vk_frame_lag_on(void) { return atomic_load(&vc_lag); }
 // XCDE_VC_STAGE=0: record the refresh from guest memory as before (with the GPU a frame behind that copy can run after
 // the game rewrote the pages: the reference way to reproduce the stretched effect / glow corruption for an A/B).
 static bool vc_stage_on(void) {
