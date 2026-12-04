@@ -57,6 +57,7 @@ static void cw_on_gmem_grow(void);
 static void cw_reset(void);
 static void cw_note_submit(uint64_t seq);
 static void gw_note_gpu_store_range(uint64_t lo, uint64_t hi);
+static uint64_t gw_stat_spill, gw_stat_merge;  // [XCDE] #337: windows written back to the heap (gw_spill) / merged (gw_merge)
 static void gw_note_gpu_store_stage(int stage);
 static void gw_reset(void);
 static bool xsh_dirty_any;                          // (a mirror has a deferred range: vk_end_pass must copy it)
@@ -9050,7 +9051,9 @@ static uint64_t g_direct_limit;  // (declared again below with its note)
 // frame - but running ~23k points (0.35-0.7 ms with 3 helper threads, FMA bodies) and publishing (~0.1 ms) sit on the
 // render worker early in the frame, where the GPU already waits for it: 178 -> 172 fps. It pays off only once the
 // points run off the worker's path (asynchronously, before the submission that reads them).
-typedef struct { uint64_t base, size, slot; } CwOverride;  // guest range [base, base + size) is read at slot
+typedef struct { uint64_t base, size, slot; bool gw; uint64_t frame; } CwOverride;  // guest range [base, base + size) is read at slot
+// (gw: written by a hoisted GPU writer, T-SKIN-HOIST - the slot is the only copy; the heap never received those bytes.
+// frame: the frame whose CW_SLACK third holds the slot - a gw window outlives one frame boundary, cw_new_frame)
 #define CW_NOVR 128
 #define CW_NPEND 64
 static CwOverride cw_ovr[CW_NOVR];
@@ -9145,12 +9148,21 @@ static void cw_new_frame(void) {
     uint64_t f = renderer_present_count();
     if (f == cw_frame) return;
     bool had = cw_novr != 0 || cw_npend != 0;
+    // [XCDE] Issue #337: the first draws of a frame read what the previous frame's skinning writers left in the arena
+    // (the morph chain's previous pose, the swimming wake's vertex fetch). On Maxwell those bytes stay in memory; a
+    // hoisted run only ever wrote its slot, so wiping its window here sent those readers to stale heap bytes (the
+    // slab across the water, faces and boots missing). Keep the previous frame's hoisted windows for one more frame:
+    // their third is not reused before frame + 3, and cw_note_submit keeps it busy while they are bound.
+    int keep = 0;
+    for (int i = 0; i < cw_novr; i++)
+        if (cw_ovr[i].gw && cw_ovr[i].frame + 1 == f && cw_frame + 1 == f) cw_ovr[keep++] = cw_ovr[i];
     cw_frame = f;
-    cw_novr = 0;
+    cw_novr = keep;
     cw_npend = 0;
     cw_ndone = 0;
     if (had) cw_bindings_changed();
     xsh_retire_cpu_written();
+    if (keep) cw_sub_used = true;
     uint64_t top = gmem_size < HEAP_MAX ? gmem_size : HEAP_MAX;
     if (g_vk.props.limits.maxStorageBufferRange && top > g_vk.props.limits.maxStorageBufferRange)
         top = g_vk.props.limits.maxStorageBufferRange;
@@ -9184,6 +9196,8 @@ static void cw_reset(void) {
 static void cw_note_submit(uint64_t seq) {
     if ((cw_novr != 0 || cw_sub_used) && cw_frame != ~0ull && seq > cw_third_seq[cw_frame % 3])
         cw_third_seq[cw_frame % 3] = seq;
+    for (int i = 0; i < cw_novr; i++)  // (#337: windows carried over from the previous frame read its third)
+        if (cw_ovr[i].frame != cw_frame && seq > cw_third_seq[cw_ovr[i].frame % 3]) cw_third_seq[cw_ovr[i].frame % 3] = seq;
     cw_sub_used = false;
 }
 
@@ -9225,7 +9239,7 @@ static void cw_publish(uint64_t lo, uint64_t hi) {
     cw_next = at + n;
     cw_third_seq[cw_frame % 3] = vk_pending_seq();
     cw_sub_used = true;
-    cw_ovr[cw_novr++] = (CwOverride){lo, n, at};
+    cw_ovr[cw_novr++] = (CwOverride){lo, n, at, false, cw_frame};
     cw_done_published(lo, lo + n, at);
     cw_stat_published++;
     cw_stat_bytes += n;
@@ -9545,6 +9559,41 @@ static void cw_invalidate_gpu_write(uint64_t lo, uint64_t hi, uint64_t vs) {
     if (bindings_changed) cw_bindings_changed();
 }
 
+// [XCDE] Issue #337: a hoisted writer (T-SKIN-HOIST) only ever writes its slot - the heap never receives those bytes.
+// Before a hoisted window is dropped while any of it may still be read, write the slot back to its guest range, in
+// order in the main command buffer, so the heap holds what Maxwell would have there:
+//  - a GPU store or compute store into the arena (vs 72c291df00: a 60-byte record at the start of a bone block; a
+//    writer that was not hoisted). Its binding is the whole arena, so what it really writes is unknown: spill every
+//    hoisted window it overlaps, then it writes the heap and later readers read the heap. (Redirecting such stores
+//    into the slot instead overran the slot into the next mesh's bones whenever the store was larger.)
+//  - a transform feedback capture covering only part of a window (draw_, before the pass).
+// (A later hoisted run over part of a window is merged instead: gw_merge.) The slot stays valid until this submission
+// completes (cw_sub_used).
+static void gw_spill(uint64_t base, uint64_t size, uint64_t slot) {
+    if (!gmem_buf || !size || base < HEAP_BASE || slot < HEAP_BASE) return;
+    vk_end_pass();
+    st.rt_dirty = true;
+    VkCommandBuffer cb = vk_cmd();
+    vk_full_barrier(cb);
+    VkBufferCopy c = {slot - HEAP_BASE, base - HEAP_BASE, size};
+    vkCmdCopyBuffer(cb, gmem_buf, gmem_buf, 1, &c);
+    vk_full_barrier(cb);
+    vc_mark_gpu(base - HEAP_BASE, base + size - HEAP_BASE);
+    gw_note_gpu_store_range(base, base + size);
+    atomic_store(&host_read_pending, true);
+    cw_sub_used = true;
+    gw_stat_spill++;
+}
+// Spill the hoisted windows overlapping [lo, hi) (exact: the write covers that range whole - skip windows inside it).
+static void gw_spill_overlapping(uint64_t lo, uint64_t hi, bool exact) {
+    for (int i = 0; i < cw_novr; i++) {
+        const CwOverride *o = &cw_ovr[i];
+        if (!o->gw || !(o->base < hi && lo < o->base + o->size)) continue;
+        if (exact && lo <= o->base && o->base + o->size <= hi) continue;  // (overwritten whole: dropping is right)
+        gw_spill(o->base, o->size, o->slot);
+    }
+}
+
 // Publish snapshots for GPU storage reads and invalidate them for GPU stores.
 // [XCDE] Issue #337: decide store vs read per stage (a fragment store or transform-feedback-only VS epilogue
 // must not drop live VS storage snapshots through stale st.sbuf[0] bindings; XFB writes st.xfb_buf[0], which
@@ -9559,8 +9608,10 @@ static void cw_gpu_access(const Prog *pr, bool xfb) {
         for (int k = 0; k < slots; k++) {
             uint64_t a = st.sbuf[stage][k].addr, n = st.sbuf[stage][k].size;
             if (!a || !n) continue;
-            if (stage_stores) cw_invalidate_gpu_write(a, a + n, pr->code[0]);
-            else cw_publish_overlapping(a, a + n);
+            if (stage_stores) {
+                gw_spill_overlapping(a, a + n, false);  // (#337: what the store really writes is unknown)
+                cw_invalidate_gpu_write(a, a + n, pr->code[0]);
+            } else cw_publish_overlapping(a, a + n);
         }
     }
 }
@@ -10353,7 +10404,10 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
         for (int k = 0; k < 16; k++) {
             uint64_t a = st.sbuf[5][k].addr, n = st.sbuf[5][k].size;
             if (!a || !n) continue;
-            if (cp->si->uses_gmem_store) cw_invalidate_gpu_write(a, a + n, st.program->stages[5].code_addr);
+            if (cp->si->uses_gmem_store) {
+                gw_spill_overlapping(a, a + n, false);  // (#337)
+                cw_invalidate_gpu_write(a, a + n, st.program->stages[5].code_addr);
+            }
             else cw_publish_overlapping(a, a + n);
         }
     }
@@ -11062,11 +11116,13 @@ static void rn_draw_end(void) {
 // a writer: no writer pass, no barrier, and the game's barriers around them keep the pass open (T-SKIN-BARRIER).
 // A repeat run with the same inputs this frame (T-SKIN-ONCE: the shadow views skin each mesh again) records nothing
 // and points the arena at the first run's slot. Inputs written by the GPU (mirrored ranges) fall back to the
-// ordinary draw. XCDE_SKIN_HOIST=0 turns it off.
+// ordinary draw. Off by default since #337: kept faithful to guest memory (gw_merge, gw_spill, windows outliving a
+// frame), it no longer gained anything - RX 6900 XT Banquet Hall, 1440p 206.6 vs 207.5 fps, 4K 163.6 vs 170.7 fps
+// (hoist on vs off). XCDE_SKIN_HOIST=1 turns it on.
 static uint64_t gw_stat_draws, gw_stat_points, gw_stat_dedup, gw_stat_fallback;
 static int gw_on(void) {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("XCDE_SKIN_HOIST"); on = !e || atoi(e) != 0; }
+    if (on < 0) { const char *e = getenv("XCDE_SKIN_HOIST"); on = e && atoi(e) != 0; }
     return on;
 }
 // guest memory GPU draws stored to this frame (storage slot 0 of the store draws left on the GPU, e.g. the morph
@@ -11127,7 +11183,7 @@ static void gw_install(uint64_t base, uint64_t n, uint64_t slot) {
     cw_done_overwritten(base, base + n);
     xsh_retire_overlaps(base, n);
     cw_bindings_changed();
-    if (cw_novr < CW_NOVR) cw_ovr[cw_novr++] = (CwOverride){base, n, slot};
+    if (cw_novr < CW_NOVR) cw_ovr[cw_novr++] = (CwOverride){base, n, slot, true, cw_frame};
 }
 // [XCDE] T-MORPH-HOIST: the morph / position-history chain (the sparse point writers: 32-byte records indexed by a1.w,
 // read-modify-write, into a ~72 KB record buffer per batch of characters) is hoisted the same way, but in place: its
@@ -11201,6 +11257,56 @@ static void gw_reset(void) {
     gw_tgt_hi = 0;
     gw_nhw = 0;
     gw_hw_seq = ~0ull;
+}
+// [XCDE] Issue #337: a hoisted run that rewrites only part of what earlier hoisted runs left in the arena. The game
+// skins a body's palette at the arena base, then e.g. a 1-bone writer rewrites matrix 0 (48 bytes) or the previous
+// pose lands 48 bytes in; the face / gear readers bind the base and use the whole palette. Maxwell keeps the earlier
+// run's other matrices there - a window of the new run alone sent those reads into unrelated slot memory (faces,
+// boots and weapons gone, the slab across the water). Copy-on-write: a fresh slot spanning the union receives the
+// earlier windows' slots (upload buffer, after their runs), then the new run (or its repeat's bytes) on top; readers
+// recorded before keep the earlier slots. Returns the merged slot, 1 when nothing of the earlier windows survives
+// (no merge), 0 when the union has a gap or no room (the caller falls back: the writer runs in place and
+// cw_gpu_access spills the windows to the heap first).
+static uint64_t gw_merge(uint64_t lo, uint64_t n, uint64_t *ulo_out, uint64_t *usz_out, uint64_t snap) {
+    uint64_t ulo = lo, uhi = lo + n, covered = n;
+    bool merge = false;
+    *ulo_out = lo; *usz_out = n;
+    for (int i = 0; i < cw_novr; i++) {
+        const CwOverride *o = &cw_ovr[i];
+        if (!(o->base < lo + n && lo < o->base + o->size)) continue;
+        if (!o->gw) continue;  // (a CPU writer's snapshot: replaced, as before)
+        uint64_t olo = o->base > lo ? o->base : lo, ohi = o->base + o->size < lo + n ? o->base + o->size : lo + n;
+        covered += o->size - (ohi - olo);
+        if (o->base < lo || o->base + o->size > lo + n) merge = true;
+        if (o->base < ulo) ulo = o->base;
+        if (o->base + o->size > uhi) uhi = o->base + o->size;
+    }
+    if (!merge) return 1;
+    if (covered != uhi - ulo) return 0;  // (a gap between the windows: that part lives in the heap)
+    uint64_t u = (cw_next + 255) & ~255ull;
+    if (u + (uhi - ulo) > cw_end || cw_novr >= CW_NOVR) return 0;
+    VkBufferCopy c[CW_NOVR];
+    int nc = 0;
+    for (int i = 0; i < cw_novr; i++) {
+        const CwOverride *o = &cw_ovr[i];
+        if (o->gw && o->base < lo + n && lo < o->base + o->size)
+            c[nc++] = (VkBufferCopy){o->slot - HEAP_BASE, u + (o->base - ulo) - HEAP_BASE, o->size};
+    }
+    VkCommandBuffer up = vk_upload_cmd();  // (!gw_recording: ends the writers' rendering)
+    vk_full_barrier(up);
+    vkCmdCopyBuffer(up, gmem_buf, gmem_buf, (uint32_t)nc, c);
+    vk_full_barrier(up);
+    if (snap) {  // (a repeat: its bytes on top)
+        VkBufferCopy t = {snap - HEAP_BASE, u + (lo - ulo) - HEAP_BASE, n};
+        vkCmdCopyBuffer(up, gmem_buf, gmem_buf, 1, &t);
+        vk_full_barrier(up);
+    }
+    cw_next = u + (uhi - ulo);
+    cw_third_seq[cw_frame % 3] = vk_pending_seq();
+    cw_sub_used = true;
+    gw_stat_merge++;
+    *ulo_out = ulo; *usz_out = uhi - ulo;
+    return u;
 }
 static bool gw_draw(Prog *pr, const CmdRec *r, bool indexed, uint32_t mode) {
     bool sparse = pr->point_writer == WRITER_SPARSE;
@@ -11320,7 +11426,10 @@ static bool gw_draw(Prog *pr, const CmdRec *r, bool indexed, uint32_t mode) {
     if (!sparse && key_ok && cw_dedupe_on())
         for (int i = 0; i < cw_ndone; i++)
             if (cw_done[i].snap && !cw_done[i].dead && !memcmp(&cw_done[i].k, &key, sizeof key)) {
-                gw_install(s0.addr, need, (uint64_t)(uintptr_t)cw_done[i].snap);
+                uint64_t snap = (uint64_t)(uintptr_t)cw_done[i].snap, wlo, wsz;
+                uint64_t u = gw_merge(s0.addr, need, &wlo, &wsz, snap);  // (#337)
+                if (!u) { gw_fb[5]++; gw_stat_fallback++; return false; }
+                gw_install(wlo, wsz, u == 1 ? snap : u);
                 cw_third_seq[cw_frame % 3] = vk_pending_seq();
                 cw_sub_used = true;
                 gw_stat_dedup++;
@@ -11355,6 +11464,12 @@ static bool gw_draw(Prog *pr, const CmdRec *r, bool indexed, uint32_t mode) {
     }
     pp->last_used = renderer_present_count();
     if (!wait_ready(&pp->state, pp) || atomic_load(&pp->state) != 1) { gw_fb[6]++; gw_stat_fallback++; return false; }
+    uint64_t win_lo = s0.addr, win_sz = need, win_slot = slot;
+    if (!sparse) {  // (#337: copy-on-write over what earlier hoisted runs left there)
+        uint64_t u = gw_merge(s0.addr, need, &win_lo, &win_sz, 0);
+        if (!u) { gw_fb[5]++; gw_stat_fallback++; return false; }
+        if (u != 1) { win_slot = u; slot = u + (s0.addr - win_lo); }
+    }
     // ---- record into the upload buffer
     Sub *sb = sub();
     gw_recording = true;
@@ -11430,10 +11545,10 @@ static bool gw_draw(Prog *pr, const CmdRec *r, bool indexed, uint32_t mode) {
         return true;
     }
     gw_hw_add(slot, need);
-    cw_next = slot + need;
+    if (slot + need > cw_next) cw_next = slot + need;
     cw_third_seq[cw_frame % 3] = vk_pending_seq();
     cw_sub_used = true;
-    gw_install(s0.addr, need, slot);
+    gw_install(win_lo, win_sz, win_slot);
     if (key_ok && cw_dedupe_on()) {
         if (cw_ndone == CW_NDONE) cw_ndone = 0;
         cw_done[cw_ndone++] = (CwDone){key, s0.addr, s0.addr + need, (const uint8_t *)(uintptr_t)slot, false};
@@ -11442,15 +11557,16 @@ static bool gw_draw(Prog *pr, const CmdRec *r, bool indexed, uint32_t mode) {
     gw_stat_draws++;
     gw_stat_points += count;
     if ((gw_stat_draws & 16383) == 0) {
-        static uint64_t f0, d0, p0, q0, b0, m0, u0, w0;
+        static uint64_t f0, d0, p0, q0, b0, m0, u0, w0, sp0, mg0;
         uint64_t f = renderer_present_count();
         if (f0 && f > f0)
             LOG("[skin] per frame: %.1f writer draws hoisted (%.0f points), %.1f repeats served, %.2f fell back; morph: %.1f hoisted, "
-                "%.2f upload barriers, %.2f kept (read earlier in the submission)\n",
+                "%.2f upload barriers, %.2f kept (read earlier in the submission), %.2f spilled, %.2f merged\n",
                 (double)(gw_stat_draws - d0) / (f - f0), (double)(gw_stat_points - p0) / (f - f0),
                 (double)(gw_stat_dedup - q0) / (f - f0), (double)(gw_stat_fallback - b0) / (f - f0),
-                (double)(gw_stat_morph - m0) / (f - f0), (double)(gw_stat_ubar - u0) / (f - f0), (double)(gw_stat_war - w0) / (f - f0));
-        m0 = gw_stat_morph; u0 = gw_stat_ubar; w0 = gw_stat_war;
+                (double)(gw_stat_morph - m0) / (f - f0), (double)(gw_stat_ubar - u0) / (f - f0), (double)(gw_stat_war - w0) / (f - f0),
+                (double)(gw_stat_spill - sp0) / (f - f0), (double)(gw_stat_merge - mg0) / (f - f0));
+        m0 = gw_stat_morph; u0 = gw_stat_ubar; w0 = gw_stat_war; sp0 = gw_stat_spill; mg0 = gw_stat_merge;
         LOG("[skin] fallbacks by reason: %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n", (unsigned long long)gw_fb[0], (unsigned long long)gw_fb[1], (unsigned long long)gw_fb[2], (unsigned long long)gw_fb[3], (unsigned long long)gw_fb[4], (unsigned long long)gw_fb[5], (unsigned long long)gw_fb[6], (unsigned long long)gw_fb[7], (unsigned long long)gw_fb[8], (unsigned long long)gw_fb[9]);
         f0 = f; d0 = gw_stat_draws; p0 = gw_stat_points; q0 = gw_stat_dedup; b0 = gw_stat_fallback;
     }
@@ -12467,9 +12583,8 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
                         (tw == 64 && th == 24 && bw > bh && bh > 0 &&
                          bw <= 64.5f && bh <= 24.5f);
     bool reticle_sprite = sprite && inst == 1 && count == 6;
-    // An edge target can draw the dot even when its marker is clipped.
-    if (reticle_sprite && tw == 40 && th == 40 &&
-        (box[0] <= 0 || box[2] >= fw || box[1] <= 0 || box[3] >= fh)) {
+    // A distant or clipped target can draw its dot without a world marker.
+    if (reticle_sprite && tw == 40 && th == 40) {
         target_marker_frame = frame;
         target_center_size = 40;
     }
@@ -13934,6 +14049,13 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
     if (__builtin_expect(cw_novr != 0 || cw_npend != 0 || (wst != 0 && cw_ndone != 0), 0) &&
         (pr->vi->uses_gmem || pr->fi->uses_gmem || (pr->gi && pr->gi->uses_gmem)))
         cw_gpu_access(pr, xfb);  // (T-CPU-WRITERS)
+    if (__builtin_expect(xfb && cw_novr != 0, 0) && st.program->stages[0].control) {  // [XCDE] #337 (before the pass)
+        const uint8_t *ctl = st.program->stages[0].control;
+        uint64_t stride = *(const uint32_t *)(ctl + 0x6dc), inst = r->x[4] ? r->x[4] : 1;
+        uint64_t at = st.xfb_buf[0].addr + st.xfb_written, end = st.xfb_buf[0].addr + st.xfb_buf[0].size;
+        uint64_t hi = at + (uint64_t)(uint32_t)r->x[2] * inst * stride;
+        if (at < end) gw_spill_overlapping(at, hi < end ? hi : end, true);
+    }
     // [XCDE] T-STG-WRITERS: a draw whose only memory writes are vertex-shader stores (no transform-feedback emulation,
     // no fragment/geometry stores) follows NVN's contract: shader stores are unordered against later draws unless the
     // game calls nvnCommandBufferBarrier, and the game does (0x1 before a mesh's skinning writers, 0x21 after). A census
@@ -14619,7 +14741,10 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
                        st.rt.ncolor && renderer_texture_presented(st.rt.color[0]);
     const uint64_t ui_frame = renderer_present_count();
     // The battle timing flare draws into the scene before the Layout HUD.
-    // Both layers use the timing prompt's center anchor.
+    // The timing streak follows its 32 px disk. Standalone 64 px scene
+    // overlays also use this program and must keep the scene viewport.
+    static uint64_t timing_disk_frame = UINT64_MAX;
+    static const NvnTexture *timing_disk_target;
     bool scale_timing_flare = false;
     if (!ui_stretch && (ui_s != 1.0f || g_settings.hide_hud) &&
         indexed && mode == 7 && r->x[2] == 4 && r->x[6] == 1 &&
@@ -14630,8 +14755,17 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
         st.viewport[0][2] == st.rt.color[0]->width && st.viewport[0][3] == st.rt.color[0]->height &&
         (st.color_state[0] & 1) && pr->fi->ntex == 1) {
         const NvnTexture *flare = shader_texture_object(1, &pr->fi->tex[0]);
-        if (flare && flare->format == 0x25 && flare->width == flare->height &&
-            (flare->width == 32 || flare->width == 64)) {
+        bool timing_disk = flare && flare->format == 0x25 &&
+                           flare->width == 32 && flare->height == 32;
+        bool timing_streak = flare && flare->format == 0x25 &&
+                             flare->width == 64 && flare->height == 64 &&
+                             timing_disk_frame == ui_frame && timing_disk_target == st.rt.color[0];
+        if (timing_disk) {
+            timing_disk_frame = ui_frame;
+            timing_disk_target = st.rt.color[0];
+        }
+        if (timing_streak) timing_disk_frame = UINT64_MAX;
+        if (timing_disk || timing_streak) {
             if (!preview && g_settings.hide_hud) return;
             uint32_t disabled = preview ? menu_hud_preview_disabled() : g_settings.hud_scale_disabled;
             scale_timing_flare = ui_s != 1.0f && hud_scale_group_enabled(disabled, HUD_SCALE_TIMING);
