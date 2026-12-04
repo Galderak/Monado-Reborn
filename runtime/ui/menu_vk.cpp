@@ -1442,10 +1442,10 @@ static bool overlay_update_art_color(ImFontAtlas &atlas, bool hdr) {
 
 extern "C" void menu_preload_skin(void) { overlay_preload_romfs(); }
 
-// Options over a setting that changes the picture: once the row is changed (overlay_preview_arm) the menu fades to a
-// faint outline and the presentation (post.c present_composite) draws the scene sharp behind it; the row being
-// adjusted stays readable. [XCDE] No dwell: resting on a row no longer arms it, a change does.
-static constexpr uint64_t OPTIONS_PREVIEW_DWELL_NS = 0;
+// Options over a setting that changes the picture: after a short dwell the menu fades to a faint outline and the
+// presentation (post.c present_composite) draws the scene sharp behind it; the row being adjusted stays readable.
+// [XCDE] Turned off (menu_render: preview_hot is never set): the user wants the Options menu to stay opaque.
+static constexpr uint64_t OPTIONS_PREVIEW_DWELL_NS = 1000000000ull;  // (1 s: passing over a row does nothing)
 static constexpr float OPTIONS_PREVIEW_FADE_S = .15f, OPTIONS_PREVIEW_MIN_ALPHA = .12f;
 static std::atomic<bool> options_scene_preview;
 static float options_preview_t;
@@ -1572,7 +1572,6 @@ extern "C" void menu_render(void *cmd, uint32_t w, uint32_t h) {
         focus_tabs_requested = false;
         options_preview_t = 0.f;
         options_preview_since = 0;
-        overlay_preview_armed = 0;
         options_scene_preview.store(false, std::memory_order_relaxed);
         if (ctx) {
             for (int i = 0; i < IM_ARRAYSIZE(menu_directions); ++i) {
@@ -1653,22 +1652,22 @@ extern "C" void menu_render(void *cmd, uint32_t w, uint32_t h) {
             ImGui::PushStyleColor(ImGuiCol_HeaderActive, monado_rgb(0x74685A));
             ImGui::PushStyleColor(ImGuiCol_Border, monado_rgb(0xAAA395));
         }
-        overlay_preview_armed_seen = false;
         if (hud_preview_open) hud_preview_render();
         else ui();
-        if (!overlay_preview_armed_seen) overlay_preview_armed = 0;  // (the changed row left view or lost focus)
-        const bool preview_hot = !hud_preview_open && overlay_font && overlay_preview_hot;
+        // [XCDE] The see-through picture preview is off: the menu never fades over the game (it kept fading while
+        // the user navigated). overlay_preview_hot still marks the row; the scene stays the blurred backdrop.
+        const bool preview_hot = false;
         options_preview_update(preview_hot, now, io.DeltaTime);
         if (menu_script_on) {  // (XCDE_MENU_SCRIPT runs: every change of focus or fade state)
-            static ImGuiID last_nav = ~0u, last_armed = ~0u;
-            static int last_hot = -1, last_faded = -1;
+            static ImGuiID last_nav = ~0u;
+            static int last_row = -1, last_faded = -1, last_scene = -1;
             const ImGuiContext &g = *GImGui;
-            const int faded = options_preview_t > 0.f;
-            if (g.NavId != last_nav || overlay_preview_armed != last_armed || preview_hot != last_hot || faded != last_faded)
-                LOG("[menu-preview] f=%ld nav=%08x win=%s y=%.0f hot=%d armed=%08x faded=%d t=%.2f list=%d\n", menu_script_frame,
+            const int faded = options_preview_t > 0.f, row = overlay_preview_hot, scene = menu_options_scene_preview();
+            if (g.NavId != last_nav || row != last_row || faded != last_faded || scene != last_scene)
+                LOG("[menu-preview] f=%ld nav=%08x win=%s y=%.0f row=%d faded=%d t=%.2f scene=%d list=%d\n", menu_script_frame,
                     g.NavId, g.NavWindow ? g.NavWindow->Name : "-", g.NavWindow ? g.NavWindow->NavRectRel[0].Min.y : 0.f,
-                    preview_hot, overlay_preview_armed, faded, options_preview_t, g.OpenPopupStack.Size);
-            last_nav = g.NavId; last_armed = overlay_preview_armed; last_hot = preview_hot; last_faded = faded;
+                    row, faded, options_preview_t, scene, g.OpenPopupStack.Size);
+            last_nav = g.NavId; last_row = row; last_faded = faded; last_scene = scene;
         }
         if (options_preview_t > 0.f) {
             // A dark backing behind the row being adjusted keeps its text readable over the scene.
