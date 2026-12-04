@@ -3,7 +3,8 @@
 > **Superseded (2026-12-03).** Upstream v21.0.0-pre1 (merged into custom `1f58ff1`) brought T-FB-BOUNDS: feedback
 > copies bounded to each draw's own pixels plus dirty-region partial copies. On the merged build save 4 (grass +
 > enemy Ultra, visible, the user's settings) runs at 120 fps on the cap (p99 8.5 ms) against 102-104 before, with more
-> but cheaper copies. The T-FBX code was not merged: it stays on branch `perf/feedback-copies` (`1d3e76a`) for
+> but cheaper copies. Uncapped (same route, `fps = unlimited`, custom `abe86de`): 238 fps average, median frame
+> 3.0 ms, so the copies no longer limit anything at the 120 cap. The T-FBX code was not merged: it stays on branch `perf/feedback-copies` (`1d3e76a`) for
 > reference. This doc is kept for its measurements and the attempts that failed.
 
 Branch `perf/feedback-copies` (off `perf/cutscene-pacing` = the D: deploy). The code is in WIP commit `1d3e76a`
