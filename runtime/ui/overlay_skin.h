@@ -115,10 +115,25 @@ static constexpr ImU32 overlay_sprite_rgb = IM_COL32(254,255,255,0);
 
 // Live preview of settings that change the picture (menu_vk.cpp ui()): the widgets below report when they are
 // hovered, focused or being changed inside such a zone, and the frame then fades the menu around that row.
+// [XCDE] Only a change arms the fade: resting on a row (or the mouse parked over one) no longer fades the menu while
+// navigating. A row is armed when its value changes, its slider is dragged or its list is open, and stays armed
+// while it remains hovered / focused; moving to another row disarms it (menu_vk.cpp clears an armed row not seen).
 static bool overlay_preview_zone;
 static bool overlay_preview_hot;
 static ImRect overlay_preview_row;
 static float overlay_preview_label_y = -1.f;  // overlay_field_combo: where its label row starts
+static ImGuiID overlay_preview_armed;  // the picture row last changed (0: none)
+static bool overlay_preview_armed_seen;  // (this frame: the armed row was drawn and still hot)
+
+// hot: hovered / focused / active; engaged: being changed this frame (edited, dragged, list open).
+static bool overlay_preview_arm(ImGuiID id, bool hot, bool engaged) {
+    if (!overlay_preview_zone || !id) return false;
+    if (engaged) overlay_preview_armed = id;
+    if (overlay_preview_armed != id) return false;
+    if (!hot && !engaged) { overlay_preview_armed = 0; return false; }
+    overlay_preview_armed_seen = true;
+    return true;
+}
 
 static void overlay_preview_track(float top, float bottom, bool hot) {
     if (!overlay_preview_zone || !hot || overlay_preview_hot) return;
@@ -469,7 +484,8 @@ static bool overlay_slider(const char *label, T *value, T min, T max, const char
     if (custom_text) ImGui::PushStyleColor(ImGuiCol_Text, 0u);
     const bool changed = ImGui::SliderScalar(label, type, value, &min, &max, format, flags);
     ImGui::PopStyleColor(custom_text ? 7 : 6);
-    overlay_preview_track(p.y - ImGui::GetFontSize() * .5f, ImGui::GetItemRectMax().y, overlay_preview_item_hot());
+    overlay_preview_track(p.y - ImGui::GetFontSize() * .5f, ImGui::GetItemRectMax().y,
+                          overlay_preview_arm(id, overlay_preview_item_hot(), changed || ImGui::IsItemActive()));
     if (ImGui::IsItemVisible() && !ImGui::TempInputIsActive(ImGui::GetItemID())) {
         const float fraction = ImSaturate(float(*value-min) / (max-min));
         const float inset = 2.f + ImGui::GetStyle().GrabMinSize * .5f;
@@ -526,8 +542,9 @@ static bool overlay_begin_combo(const char *label, const char *preview) {
     {
         const float top = overlay_preview_label_y >= 0.f ? ImMin(overlay_preview_label_y, p.y) : p.y;
         overlay_preview_label_y = -1.f;
-        const bool hot = opened || GImGui->HoveredId == id || ImGui::IsPopupOpen(popup, ImGuiPopupFlags_AnyPopupLevel) ||
-                         (GImGui->NavId == id && GImGui->NavCursorVisible);
+        const bool list_open = opened || ImGui::IsPopupOpen(popup, ImGuiPopupFlags_AnyPopupLevel);
+        const bool hot = overlay_preview_arm(id, list_open || GImGui->HoveredId == id ||
+                                                     (GImGui->NavId == id && GImGui->NavCursorVisible), list_open);
         if (hot && overlay_preview_zone && !overlay_preview_hot) {
             const ImRect work = window->WorkRect;  // (the popup may be the current window by now)
             overlay_preview_hot = true;
@@ -583,7 +600,8 @@ static bool overlay_checkbox(const char *label, bool *value) {
     ImGui::PushStyleColor(ImGuiCol_CheckMark, 0u);
     const bool changed = ImGui::Checkbox(label, value);
     ImGui::PopStyleColor(4);
-    overlay_preview_track(p.y, ImGui::GetItemRectMax().y, overlay_preview_item_hot());
+    overlay_preview_track(p.y, ImGui::GetItemRectMax().y,
+                          overlay_preview_arm(ImGui::GetItemID(), overlay_preview_item_hot(), changed));
     if (ImGui::IsItemVisible()) {
         const float h = ImGui::GetFrameHeight();
         ImDrawList *draw = ImGui::GetWindowDrawList();

@@ -1384,9 +1384,10 @@ static bool overlay_update_art_color(ImFontAtlas &atlas, bool hdr) {
 
 extern "C" void menu_preload_skin(void) { overlay_preload_romfs(); }
 
-// Options over a setting that changes the picture: after a short dwell the menu fades to a faint outline and the
-// presentation (post.c present_composite) draws the scene sharp behind it; the row being adjusted stays readable.
-static constexpr uint64_t OPTIONS_PREVIEW_DWELL_NS = 1000000000ull;  // (1 s: passing over a row does nothing)
+// Options over a setting that changes the picture: once the row is changed (overlay_preview_arm) the menu fades to a
+// faint outline and the presentation (post.c present_composite) draws the scene sharp behind it; the row being
+// adjusted stays readable. [XCDE] No dwell: resting on a row no longer arms it, a change does.
+static constexpr uint64_t OPTIONS_PREVIEW_DWELL_NS = 0;
 static constexpr float OPTIONS_PREVIEW_FADE_S = .15f, OPTIONS_PREVIEW_MIN_ALPHA = .12f;
 static std::atomic<bool> options_scene_preview;
 static float options_preview_t;
@@ -1513,6 +1514,7 @@ extern "C" void menu_render(void *cmd, uint32_t w, uint32_t h) {
         focus_tabs_requested = false;
         options_preview_t = 0.f;
         options_preview_since = 0;
+        overlay_preview_armed = 0;
         options_scene_preview.store(false, std::memory_order_relaxed);
         if (ctx) {
             for (int i = 0; i < IM_ARRAYSIZE(menu_directions); ++i) {
@@ -1592,8 +1594,10 @@ extern "C" void menu_render(void *cmd, uint32_t w, uint32_t h) {
             ImGui::PushStyleColor(ImGuiCol_HeaderActive, monado_rgb(0x74685A));
             ImGui::PushStyleColor(ImGuiCol_Border, monado_rgb(0xAAA395));
         }
+        overlay_preview_armed_seen = false;
         if (hud_preview_open) hud_preview_render();
         else ui();
+        if (!overlay_preview_armed_seen) overlay_preview_armed = 0;  // (the changed row left view or lost focus)
         const bool preview_hot = !hud_preview_open && overlay_font && overlay_preview_hot;
         options_preview_update(preview_hot, now, io.DeltaTime);
         if (options_preview_t > 0.f) {
