@@ -134,21 +134,12 @@ static _Atomic bool g_evt_on;
 static _Atomic int g_talk_mark;
 static _Atomic bool g_talk_on;  // a talk scene is running (its mark within the hold below)
 void xcde_talk_step(void) { atomic_store_explicit(&g_talk_mark, 1, memory_order_relaxed); }
-// [XCDE] Talk / event scenes (text boxes, event cameras: save 3's vs04040010 on Gaur Plain) never run rtmevt. The game's
-// event manager (*(*0x7000b90f40)) holds an active event in one of its 4 slots (+0xd8, stride 0x60) while one plays -
-// GitHub #17's detector (party.c cutscene_playing), which also caught FMV-led and talk scenes. Either signal counts.
-static bool event_slot_active(void) {
-    uint64_t root = *(volatile uint64_t *)(uintptr_t)0x7000b90f40ull;
-    if (root < 0x7000000000ull || root > 0x7400000000ull) return false;
-    uint64_t emgr = *(volatile uint64_t *)(uintptr_t)root;
-    if (emgr < 0x7000000000ull || emgr > 0x7400000000ull) return false;
-    for (int k = 0; k < 4; k++)
-        if (*(volatile uint64_t *)(uintptr_t)(emgr + 0xd8 + k * 0x60)) return true;
-    return false;
-}
+// [XCDE] The game's event-manager slots (*(*0x7000b90f40) +0xd8, stride 0x60: party.c cutscene_playing, GitHub #17) are
+// NOT a cutscene signal here: after an in-game Load and a skipped cutscene (save 1, the Gaur Plain buggy scene) slot 0 stays
+// filled in the field for good, which held the grass cap at Original and blocked the F1 grass setting (2026-12-05).
+// Across every bench run they never started a scene the two marks above missed.
 static void cutscene_evt_step(void) {
     int marked = atomic_exchange_explicit(&g_evt_mark, 0, memory_order_relaxed);
-    if (!marked && event_slot_active()) marked = 2;
     // a talk scene holds the state 15 game frames past its last mark: consecutive events of one scene hand over with a
     // few frames between them (3 in save 3's), and each on / off switch of the caps costs a spike
     static int talk_hold;
@@ -164,7 +155,7 @@ static void cutscene_evt_step(void) {
         atomic_store_explicit(&g_evt_on, on, memory_order_relaxed);
         extern uint64_t renderer_present_count(void);
         LOG("[cutscene] %s (frame %llu, %s)\n", on ? "start" : "end", (unsigned long long)renderer_present_count(),
-            !on ? "no scene" : first_by == 1 ? "cutscene engine" : first_by == 3 ? "talk scene" : "event manager");
+            !on ? "no scene" : first_by == 1 ? "cutscene engine" : "talk scene");
     }
 }
 bool xcde_in_cutscene(void) {
