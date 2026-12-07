@@ -644,6 +644,8 @@ Review follow-ups on the two commits above (the Windows runtime is still not exe
   1 / (1 + max / L), dims the white core much more than the halo, default 0.8). Defaults tuned by eye by the user
   (Gaur Plain, night, 4K). `EDGE=1 MASK=1 ALPHA=1 CORE=0` is the game's look. All four are precompile-signature inputs.
   The program looks like a general particle material: other effects drawn with it change too.
+  2026-12-06: the user went back to the game's glow, so the defaults are now the game's values (no patch); the tuned
+  look above is still available with `XCDE_ORB_EDGE=2 XCDE_ORB_MASK=1.3 XCDE_ORB_ALPHA=0.9 XCDE_ORB_CORE=0.8`.
 - Pitfall: a patch number written with `%g` gave `2f` for whole values, not a GLSL literal - the program failed to
   compile and every draw with it was skipped (the orbs vanished). Patch literals use `%f`; the patched source was
   compile-checked with `glslc` from the `XCDE_DUMP_FS_HASH` dump before each deploy.
