@@ -3512,8 +3512,9 @@ static const char *tmaa_texel_src(uint64_t code, const char *src, char **out_pat
 // the orbs' egg-shaped haze (captures 2026-11-29), whose outline is more likely the mask's.
 // XCDE_ORB_CORE=<L>: the colour (HDR, far above 1 in the white core, mild in the halo) is scaled by 1 / (1 + max / L),
 // a soft knee that dims the core much more than the halo; 0: the game's colour.
-// The defaults are the values the user tuned by eye (see orb_edge_src). To get the game's look back: XCDE_ORB_EDGE=1
-// XCDE_ORB_MASK=1 XCDE_ORB_ALPHA=1 XCDE_ORB_CORE=0. All four are shader-signature inputs (precompile_sig.c).
+// Off by default since 2026-12-06 (the user went back to the game's glow): the defaults are the game's values, so the
+// program is not patched. The softer look the user tuned by eye on 2026-11-29 is XCDE_ORB_EDGE=2 XCDE_ORB_MASK=1.3
+// XCDE_ORB_ALPHA=0.9 XCDE_ORB_CORE=0.8. All four are shader-signature inputs (precompile_sig.c).
 // Numbers are written with %.6f, never %.6g: a whole number came out as "2f", which is not a GLSL literal - the
 // program failed to compile and every draw with it was skipped (the orbs vanished).
 static char *orb_replace_once(const char *src, const char *anchor, const char *rep) {
@@ -3529,8 +3530,8 @@ static char *orb_replace_once(const char *src, const char *anchor, const char *r
 }
 static const char *orb_edge_src(uint64_t code, const char *src, char **out_patch) {
     static _Thread_local int init;
-    // defaults: the user's tuned look (2026-11-29, Gaur Plain at night, 4K): edge 2, alpha 0.9, mask 1.3, core 0.8
-    static _Thread_local float p = 2.0f, ka = 0.9f, pm = 1.3f, lc = 0.8f;
+    // defaults: the game's look (no patch); the user's tuned look was edge 2, alpha 0.9, mask 1.3, core 0.8
+    static _Thread_local float p = 1.0f, ka = 1.0f, pm = 1.0f, lc = 0.0f;
     *out_patch = NULL;
     if (!init) {
         init = 1;
