@@ -92,12 +92,14 @@ static void edit_ini(File *f, const char *edits) {
 static void maybe_edit(File *f) {
     extern bool kbicons_wanted(const char *path), kbicons_init(void), settings_mod_enabled(const char *name);
     extern uint8_t *kbicons_make(const char *path, uint64_t *len);
-    if (kbicons_wanted(f->path)) {  // [XCDE] T234: keyboard button prompts (runtime/services/kbicons.c)
+    if (kbicons_wanted(f->path)) {  // [XCDE] T234 + #366: keyboard prompts are swapped dynamically in prompt_swap.c
         static int loaded;
         if (!loaded++) settings_load();
-        uint64_t n;
-        uint8_t *m = settings_mod_enabled("icons_keyboard") && kbicons_init() ? kbicons_make(f->path, &n) : NULL;
-        if (m) free(f->mem), f->mem = m, f->size = n;
+        if (getenv("XCDE_KBICONS_DUMP") && settings_mod_enabled("icons_keyboard") && kbicons_init()) {
+            uint64_t n;
+            uint8_t *m = kbicons_make(f->path, &n);
+            if (m) free(f->mem), f->mem = m, f->size = n;
+        }
         return;
     }
     size_t pl = strlen(f->path);
@@ -279,31 +281,199 @@ static int by_mod_order(const void *a, const void *b) {
     if (pa != pb) return pa < pb ? -1 : 1;
     return strcmp(sa, sb);
 }
-static void apply_mods(Dir *root) {
-    if (getenv("XCDE_NO_MODS")) return;
-    char mods_env[1100];
-    const char *base = xcde_utf8_getenv("XCDE_MODS_DIR", mods_env, sizeof mods_env) ? mods_env : "mods";
+static const char *mods_base(char *buf, size_t size) {
+    return xcde_utf8_getenv("XCDE_MODS_DIR", buf, size) ? buf : "mods";
+}
+// The folders in base with a romfs/ or a bdat/ (BDAT patches, bdat_patch.h) inside, in load order (xcde.ini mod_order,
+// then alphabetical). Caller frees.
+static int mod_folders(const char *base, char **names, int max) {
     XcdeDir *d = xcde_opendir(base);
-    if (!d) return;
-    char *names[256];
+    if (!d) return 0;
     int n = 0;
     XcdeDirent *e;
-    while ((e = xcde_readdir(d)) && n < 256) if (e->d_name[0] != '.') names[n++] = strdup(e->d_name);
+    while ((e = xcde_readdir(d)) && n < max) {
+        if (e->d_name[0] == '.') continue;
+        char p[1024], q[1024];
+        snprintf(p, sizeof p, "%s/%s/romfs", base, e->d_name);
+        snprintf(q, sizeof q, "%s/%s/bdat", base, e->d_name);
+        struct stat st;
+        if ((xcde_utf8_stat(p, &st) == 0 && S_ISDIR(st.st_mode)) || (xcde_utf8_stat(q, &st) == 0 && S_ISDIR(st.st_mode)))
+            names[n++] = strdup(e->d_name);
+    }
     xcde_closedir(d);
     qsort(names, n, sizeof *names, by_mod_order);
+    return n;
+}
+
+// [XCDE] F1 Mods tab (runtime/ui/menu_vk.cpp): what this run applied, so the tab can tell a restart is needed.
+static RvfsMod g_boot_mods[RVFS_MODS_MAX];
+static int g_boot_nmods;
+int rvfs_boot_mods(const RvfsMod **out) { *out = g_boot_mods; return g_boot_nmods; }
+
+const char *rvfs_mods_dir(char *buf, size_t size) { return mods_base(buf, size); }
+
+int rvfs_mod_folders(char (*names)[RVFS_MOD_NAME], int max) {
+    if (getenv("XCDE_NO_MODS")) return 0;
+    char mods_env[1100], *found[RVFS_MODS_MAX];
+    int n = mod_folders(mods_base(mods_env, sizeof mods_env), found, max < RVFS_MODS_MAX ? max : RVFS_MODS_MAX), k = 0;
+    for (int i = 0; i < n; i++) {
+        if (strlen(found[i]) < RVFS_MOD_NAME) snprintf(names[k++], RVFS_MOD_NAME, "%s", found[i]);
+        free(found[i]);
+    }
+    return k;
+}
+
+static void apply_mods(Dir *root) {
+    g_boot_nmods = 0;
+    if (getenv("XCDE_NO_MODS")) return;
+    char mods_env[1100], *names[RVFS_MODS_MAX];
+    const char *base = mods_base(mods_env, sizeof mods_env);
+    int n = mod_folders(base, names, RVFS_MODS_MAX);
     extern bool settings_mod_enabled(const char *name);
     for (int i = 0; i < n; i++) {
         char p[1024];
         snprintf(p, sizeof p, "%s/%s/romfs", base, names[i]);
-        struct stat st;
-        if (xcde_utf8_stat(p, &st) != 0 || !S_ISDIR(st.st_mode)) { free(names[i]); continue; }
+        RvfsMod *m = strlen(names[i]) < RVFS_MOD_NAME ? &g_boot_mods[g_boot_nmods++] : NULL;
+        if (m) *m = (RvfsMod){.on = false}, snprintf(m->name, sizeof m->name, "%s", names[i]);
+        if (g_settings.prompts == PROMPTS_AUTO &&
+            (!strcmp(names[i], "icons_xbox") || !strcmp(names[i], "icons_playstation"))) {
+            rt_logf("[mods] %s: managed dynamically (button_icons = auto)\n", names[i]);
+            free(names[i]);
+            continue;
+        }
         if (!settings_mod_enabled(names[i])) { rt_logf("[mods] %s: off (xcde.ini)\n", names[i]); free(names[i]); continue; }
         int rep_ = 0, add = 0;
         rt_logf("[mods] %s:\n", names[i]);
         overlay(root, p, 0, &rep_, &add);
         rt_logf("[mods] %s: %d files replaced, %d added\n", names[i], rep_, add);
+        if (m) m->on = true, m->replaced = rep_, m->added = add;
         free(names[i]);
     }
+}
+
+// [XCDE] BDAT delta patches (runtime/services/bdat_patch.h): each enabled mod's bdat/<file>.json edits rows of the
+// romfs bdat/<file>.bdat that won the overlay above, in load order, so mods touching the same table file stack. The
+// edited file is served from memory. A cell two mods both set goes to the later one, and the log names both.
+#include "bdat_patch.h"
+static File *tree_file(Dir *root, const char *rel) {  // (path components without case, as overlay() matches them)
+    char buf[1024];
+    snprintf(buf, sizeof buf, "%s", rel);
+    Dir *d = root;
+    for (char *part = buf, *slash; d && part; part = slash ? slash + 1 : NULL) {
+        slash = strchr(part, '/');
+        if (slash) *slash = 0;
+        if (!slash) {
+            for (int i = 0; i < d->nfiles; i++) if (ci_eq(d->files[i]->name, part)) return d->files[i];
+            return NULL;
+        }
+        Dir *next = NULL;
+        for (int i = 0; i < d->ndirs && !next; i++) if (ci_eq(d->dirs[i]->name, part)) next = d->dirs[i];
+        d = next;
+    }
+    return NULL;
+}
+typedef struct { uint64_t hash; char *key; const char *mod; } BdatOwner;  // who set a cell (file|table|row|column)
+typedef struct {
+    const char *mod, *target;
+    int logged;
+    BdatOwner *owners;
+    size_t cap, used;
+    int overrides;
+} BdatCtx;
+static void bdat_log(void *ud, const char *msg) {
+    BdatCtx *c = (BdatCtx *)ud;
+    if (c->logged < 20) rt_logf("[bdat] %s: %s: %s\n", c->mod, c->target, msg);
+    else if (c->logged == 20) rt_logf("[bdat] %s: %s: (more problems not shown)\n", c->mod, c->target);
+    c->logged++;
+}
+static void bdat_cell(void *ud, const char *table, long row, const char *column) {
+    BdatCtx *c = (BdatCtx *)ud;
+    char key[512];
+    int tl = snprintf(key, sizeof key, "%s|", c->target);
+    for (int i = 0; i < tl && i < (int)sizeof key; i++) if (key[i] >= 'A' && key[i] <= 'Z') key[i] += 32;  // (path: no case)
+    if (tl < (int)sizeof key) snprintf(key + tl, sizeof key - (size_t)tl, "%s|%ld|%s", table, row, column);
+    uint64_t h = 1469598103934665603ull;
+    for (const unsigned char *p = (const unsigned char *)key; *p; p++) h = (h ^ *p) * 1099511628211ull;
+    if (c->used * 2 >= c->cap) {  // (open addressing, kept at most half full)
+        size_t ncap = c->cap ? c->cap * 2 : 1024;
+        BdatOwner *n = (BdatOwner *)calloc(ncap, sizeof *n);
+        if (!n) return;
+        for (size_t i = 0; i < c->cap; i++)
+            if (c->owners[i].key) {
+                size_t k = c->owners[i].hash & (ncap - 1);
+                while (n[k].key) k = (k + 1) & (ncap - 1);
+                n[k] = c->owners[i];
+            }
+        free(c->owners);
+        c->owners = n, c->cap = ncap;
+    }
+    size_t k = h & (c->cap - 1);
+    while (c->owners[k].key && (c->owners[k].hash != h || strcmp(c->owners[k].key, key))) k = (k + 1) & (c->cap - 1);
+    BdatOwner *o = &c->owners[k];
+    if (!o->key) { o->hash = h, o->key = strdup(key), o->mod = c->mod, c->used++; return; }
+    if (strcmp(o->mod, c->mod)) {
+        if (c->overrides < 50) rt_logf("[bdat] %s %s row %ld %s: %s overrides %s\n", c->target, table, row, column, c->mod, o->mod);
+        c->overrides++;
+    }
+    o->mod = c->mod;
+}
+static int bdat_patch_dir(Dir *root, BdatCtx *c, const char *dir, const char *rel, int depth) {
+    if (depth > 8) return 0;
+    XcdeDir *d = xcde_opendir(dir);
+    if (!d) return 0;
+    int cells = 0;
+    XcdeDirent *e;
+    while ((e = xcde_readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        char p[1100], r[1100];
+        snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+        snprintf(r, sizeof r, "%s%s%s", rel, *rel ? "/" : "", e->d_name);
+        struct stat st;
+        if (xcde_utf8_stat(p, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) { cells += bdat_patch_dir(root, c, p, r, depth + 1); continue; }
+        size_t rl = strlen(r);
+        if (!S_ISREG(st.st_mode) || rl < 6 || !ci_eq(r + rl - 5, ".json")) continue;
+        char target[1100];
+        snprintf(target, sizeof target, "bdat/%.*s.bdat", (int)(rl - 5), r);
+        c->target = target, c->logged = 0;
+        File *f = tree_file(root, target);
+        if (!f) { bdat_log(c, "no such file in the game's bdat folder"); continue; }
+        size_t jn = 0;
+        uint8_t *json = gf_read(p, &jn);
+        if (!json) { bdat_log(c, "cannot read the patch"); continue; }
+        if (!f->mem) {  // (first patch of this file: load the copy that won the romfs overlay)
+            size_t n = 0;
+            uint8_t *bytes = gf_read(f->path, &n);
+            if (!bytes) { bdat_log(c, "cannot read the game's file"); free(json); continue; }
+            f->mem = bytes, f->size = n;
+        }
+        size_t size = (size_t)f->size;  // (text and new rows grow the file: f->mem may be replaced)
+        XBdatResult res = xbdat_apply(&f->mem, &size, (const char *)json, jn, bdat_log, c, bdat_cell, c);
+        f->size = size;
+        rt_logf("[bdat] %s: %s: %d values set, %d rows added%s\n", c->mod, target, res.cells, res.rows,
+                res.errors ? " (see the problems above)" : "");
+        cells += res.cells;
+        free(json);
+    }
+    xcde_closedir(d);
+    return cells;
+}
+static void apply_bdat_patches(Dir *root) {
+    if (getenv("XCDE_NO_MODS")) return;
+    char mods_env[1100];
+    const char *base = mods_base(mods_env, sizeof mods_env);
+    BdatCtx c = {0};
+    for (int i = 0; i < g_boot_nmods; i++) {
+        RvfsMod *m = &g_boot_mods[i];
+        if (!m->on) continue;
+        char dir[1100];
+        snprintf(dir, sizeof dir, "%s/%s/bdat", base, m->name);
+        c.mod = m->name;
+        m->bdat_cells = bdat_patch_dir(root, &c, dir, "", 0);
+    }
+    if (c.overrides) rt_logf("[bdat] values set by more than one mod: %d (the later mod in the load order wins)\n", c.overrides);
+    for (size_t i = 0; i < c.cap; i++) free(c.owners[i].key);
+    free(c.owners);
 }
 
 static void flatten(Dir *d, Lists *l) {
@@ -340,6 +510,7 @@ bool rvfs_init(const char *dir, char *why, size_t why_size) {
     Dir *root = gf_is_package() ? scan_package(gf_pkg_node(dir), dir, "", NULL, 0) : scan(dir, "", NULL, 0);
     if (!root) { snprintf(why, why_size, "cannot read %s", dir); return false; }
     apply_mods(root);
+    apply_bdat_patches(root);  // [XCDE] after every overlay: patches edit whichever copy of a .bdat won
     Lists l = {0};
     l.dirs = malloc(sizeof *l.dirs * 64), l.cd = 64;
     l.dirs[l.nd++] = root;

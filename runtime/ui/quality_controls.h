@@ -96,25 +96,23 @@ static inline const char *monado_gfx_tooltip(int i, bool en) {
                                 : "Desactivado quita el sombreado dinámico (también las sombras de nubes); el sombreado precalculado se queda.";
     case GFX_SHADOW_MAPS: return en ? "Cascade shadow-map resolution. 2048 px: four times the original texels."
                                     : "Resolución de los mapas de sombras en cascada. 2048 px: cuatro veces los texels originales.";
+    case GFX_SHADOW_DISTANCE: return en ? "Extends shadow cascade coverage further into open areas (applies live). Best paired with 2048 px shadow maps."
+                                        : "Extiende el alcance de las cascadas de sombras en zonas abiertas (en vivo). Recomendado con mapas de 2048 px.";
+    case GFX_SHADOW_FILTER: return en ? "Upgrades shadow-map sampling with rotated-disk PCF soft filtering (applies live)."
+                                      : "Mejora el filtrado de sombras con PCF suave en disco rotado (en vivo).";
     case GFX_CLOUD: return en ? "Shadows Off takes priority over this setting." : "Sombras Desactivado tiene prioridad sobre este ajuste.";
     case GFX_PROP_LOD: return en ? "Intermediate mesh-LOD transitions of recognized trees, ivy and rocks only; final distances stay."
                                  : "Solo las transiciones intermedias de LOD de árboles, hiedra y rocas reconocidos; las distancias finales no cambian.";
-    case GFX_ENEMY_RANGE: return en ? "How far away enemies appear in the field. High: 1.6x the map's radius. Ultra: 255 units, the range the\n"
-                                      "game uses in Future Connected. Applies at once; more enemies on screen costs CPU time."
-                                    : "A qué distancia aparecen los enemigos en el campo. Alta: 1,6x el radio del mapa. Ultra: 255 unidades, el\n"
-                                      "alcance que usa el juego en Future Connected. Se aplica al instante; más enemigos cuesta tiempo de CPU.";
+    case GFX_ACTOR_DISTANCE: return en ? "Scales the known monster visibility thresholds live. NPC coverage is still under investigation.\n"
+                                             "3x keeps many more monsters loaded and simulated: very CPU heavy."
+                                        : "Ajusta en tiempo real los umbrales de visibilidad de monstruos identificados. Los PNJ siguen en investigación.\n"
+                                          "3x mantiene cargados y simulados muchos más monstruos: muy exigente para la CPU.";
     case GFX_BLOOM: return en ? "Enhanced uses a wider bloom filter to reduce shimmer in motion."
                                : "Mejorado usa un filtro de bloom más amplio para reducir el parpadeo en movimiento.";
     case GFX_AO: return en ? "Original / Off / On: the game's temporal SSAO. Classic: its per-frame SSAO, without the faint trail\n"
                              "behind thin objects (ropes, railings) while the camera moves."
                            : "Original / Desactivado / Activado: el SSAO temporal del juego. Clásica: su SSAO por frame, sin la estela\n"
                              "tenue detrás de objetos finos (cuerdas, barandillas) al mover la cámara.";
-    case GFX_EFFECTS_RES: return en ? "Resolution of the game's half-resolution passes: transparent effects (glows, smoke, sparks),\n"
-                                      "bloom, ambient occlusion, god rays, reflections, blur. High: up to 2x instead of 1.25x -\n"
-                                      "sharper effects at high resolutions, costs GPU time. Applies at the next start."
-                                    : "Resolución de los pases a media resolución del juego: efectos transparentes (brillos, humo, chispas),\n"
-                                      "bloom, oclusión ambiental, rayos de luz, reflejos, desenfoque. Alta: hasta 2x en vez de 1,25x -\n"
-                                      "efectos más nítidos a alta resolución, cuesta tiempo de GPU. Se aplica al reiniciar.";
     default: return nullptr;
     }
 }
@@ -125,16 +123,18 @@ static inline bool monado_gfx_group(GraphicsOptions *o, const int *ids, int n, b
         const char *items[5];
         // [XCDE] T283: display Off first without changing persisted values.
         const int bloom_order[] = {GFX_BLOOM_OFF, GFX_BLOOM_ORIGINAL, GFX_BLOOM_ENHANCED};
+        const int actor_order[] = {1, 0, 2, 3};
+        const int *order = i == GFX_BLOOM ? bloom_order : i == GFX_ACTOR_DISTANCE ? actor_order : nullptr;
         int current = gfx_normalize(i, o->value[i]);
         int selected = current;
         for (int v = 0; v < gfx_count(i); v++) {
-            int value = i == GFX_BLOOM ? bloom_order[v] : v;
+            int value = order ? order[v] : v;
             items[v] = gfx_display_lang(i, value, en);
             if (value == current) selected = v;
         }
         if (width > 0) ImGui::SetNextItemWidth(width);
         if (monado_combo(gfx_label(i, en), &selected, items, gfx_count(i))) {
-            o->value[i] = i == GFX_BLOOM ? bloom_order[selected] : selected;
+            o->value[i] = order ? order[selected] : selected;
             changed = true;
         }
         if (const char *tip = monado_gfx_tooltip(i, en)) ImGui::SetItemTooltip("%s", tip);

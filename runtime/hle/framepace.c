@@ -170,7 +170,7 @@ bool xcde_in_cutscene(void) {
 // Read by the foliage pass (foliage_distance.c xcde_foliage_begin); the cap starts and ends on the engine's own frames.
 bool xcde_cutscene_grass_cap(void) { return !g_settings.cutscene_grass_same && xcde_in_cutscene(); }
 // [XCDE] enemy draw distance in talk scenes (xcde.ini cutscene_enemy_range = original | same): Original while one plays
-// (graphics.c enemy_tier, applied through the F1 live path). Talk scenes only: in engine cutscenes (Sharla's, save 2)
+// (graphics.c xcde_live_enemy_radius: Monster draw distance above 1x drops to 1x). Talk scenes only: in engine cutscenes (Sharla's, save 2)
 // the cap added two 42-61 ms hitch pairs mid-scene and gained nothing (120 fps either way; A/B 2026-12-01).
 bool xcde_cutscene_enemy_cap(void) {
     return !g_settings.cutscene_enemy_range_same && atomic_load_explicit(&g_talk_on, memory_order_relaxed);
@@ -922,6 +922,7 @@ static uint32_t lim_spin_iters;
 void xcde_limiter_done(void) {
     lim_spin_iters = 0;
     xcde_achievements_frame();  // [XCDE] RecompLauncher's messages (a no-op without RL_SESSION)
+    { extern void xcde_overflow_stash_frame_tick(void); xcde_overflow_stash_frame_tick(); }  // [XCDE] GH-379
     xcde_frame_clock_step(&xcde_clock, xcde_frame_now_ns());
     fvalfind();
     floatfind();

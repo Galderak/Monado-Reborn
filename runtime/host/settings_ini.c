@@ -22,11 +22,12 @@ const char *const g_language_names[N_LANGUAGES] = {"Auto", "Japanese", "English"
                                                    "Chinese", "Korean", "Dutch", "Portuguese", "Russian",
                                                    "Chinese (Simplified)", "Chinese (Traditional)"};
 int g_upscaler_auto_choice = UPSCALE_FSR1;
-Settings g_settings = {.fps = 30, .fps_overlay = true, .upscaler_auto = true, .volume = 1.0f, .bg_fps = 15, .display_index = -1, .hotkey_menu = XCDE_KEY_F1, .menu_pad_combo = true, .hotkey_party = XCDE_KEY_F2, .hotkey_screenshot = XCDE_KEY_F12, .hotkey_hud_config = XCDE_KEY_F3, .hotkey_hud = XCDE_KEY_F4, .movie_audio = true, .res_mode = RES_MATCH, .upscaler = UPSCALE_FSR1, .upscale_quality = UQ_QUALITY, .upscale_sharpness = -1.0f, .game_blur = false, .taa_off = true, .vsync = true, .ui_lang = 1, .gpu_index = -1, .gpu_profile = GPU_PROFILE_AUTO, .gpu_gpl = GPU_GPL_AUTO, .occlusion = OCCL_AUTO, .gpu_memory_budget = true, .input_rumble = true, .grass_lod = GRASS_DEFAULT, .run_speed = 1.0f, .ui_scale = 100,
+Settings g_settings = {.fps = 30, .fps_overlay = true, .upscaler_auto = true, .volume = 1.0f, .bg_fps = 15, .display_index = -1, .hotkey_menu = XCDE_KEY_F1, .menu_pad_combo = true, .hotkey_party = XCDE_KEY_F2, .hotkey_screenshot = XCDE_KEY_F12, .hotkey_hud_config = XCDE_KEY_F3, .hotkey_hud = XCDE_KEY_F4, .movie_audio = true, .res_mode = RES_MATCH, .upscaler = UPSCALE_FSR1, .upscale_quality = UQ_QUALITY, .upscale_sharpness = -1.0f, .game_blur = false, .taa_off = true, .vsync = true, .ui_lang = 1, .gpu_index = -1, .gpu_profile = GPU_PROFILE_AUTO, .gpu_gpl = GPU_GPL_AUTO, .occlusion = OCCL_AUTO, .gpu_memory_budget = true, .input_rumble = true, .grass_lod = GRASS_DEFAULT, .environment_draw_distance = 100, .run_speed = 1.0f, .ui_scale = 100,
     .hdr_tonemapper = 1, .hdr_saturation_percent = 100, .hdr_gamma_percent = 120,
     .hdr_peak_nits = 1000, .hdr_ui_nits = 250, .hdr_paper_white_nits = 350,
     .cheat_damage_dealt_percent = 100, .cheat_damage_received_percent = 100, .cheat_exp_percent = 100, .cheat_ap_percent = 100,
-    .cheat_sp_percent = 100, .cheat_gold_percent = 100, .cheat_enemy_health_percent = 100, .save_slots_99 = true,
+    .cheat_sp_percent = 100, .cheat_gold_percent = 100, .cheat_enemy_health_percent = 100,
+    .cheat_quest_material_drops_percent = 100, .cheat_party_affinity_percent = 100, .save_slots_99 = true,
     .graphics = {.value = {[GFX_SHADOW_MASK] = 1, [GFX_MOTION_BLUR] = 1}}};
 int g_window_w = 1280, g_window_h = 720;  // windowed size (settings.h)
 
@@ -66,7 +67,42 @@ static void mod_set(const char *name, bool on) {
     snprintf(g_mods[g_nmods].name, sizeof g_mods[g_nmods].name, "%s", name);
     g_mods[g_nmods++].on = on;
 }
+// [XCDE] F1 Mods tab (runtime/ui/menu_vk.cpp): the same keys as the launcher's Mods tab; they apply at the next start.
+void settings_mod_set(const char *name, bool on) {
+    if (name && *name && strlen(name) < sizeof g_mods[0].name) mod_set(name, on);
+}
+void settings_mod_order_set(const char *const *names, int n) {  // (entries not named keep their order, after these)
+    char old[128][96];
+    int old_n = g_mod_order_n;
+    memcpy(old, g_mod_order, sizeof old);
+    g_mod_order_n = 0;
+    for (int i = 0; i < n && g_mod_order_n < 128; i++)
+        if (names[i] && *names[i] && strlen(names[i]) < sizeof g_mod_order[0])
+            snprintf(g_mod_order[g_mod_order_n++], sizeof g_mod_order[0], "%s", names[i]);
+    for (int i = 0; i < old_n && g_mod_order_n < 128; i++) {
+        bool named = false;
+        for (int k = 0; k < n && !named; k++) named = names[k] && !strcmp(names[k], old[i]);
+        if (!named) memcpy(g_mod_order[g_mod_order_n++], old[i], sizeof old[i]);
+    }
+}
 static char g_button_icons[16] = "auto";  // [XCDE] the launcher's choice (button_icons), kept when the game saves
+static int prompts_parse(const char *v) {
+    if (!v) return PROMPTS_AUTO;
+    if (!strcmp(v, "switch")) return PROMPTS_NINTENDO;
+    if (!strcmp(v, "xbox")) return PROMPTS_XBOX;
+    if (!strcmp(v, "playstation")) return PROMPTS_PLAYSTATION;
+    if (!strcmp(v, "keyboard")) return PROMPTS_KEYBOARD;
+    return PROMPTS_AUTO;
+}
+static const char *prompts_ini_name(int p) {
+    switch (p) {
+    case PROMPTS_NINTENDO:    return "switch";
+    case PROMPTS_XBOX:        return "xbox";
+    case PROMPTS_PLAYSTATION: return "playstation";
+    case PROMPTS_KEYBOARD:    return "keyboard";
+    default:                  return "auto";
+    }
+}
 // [XCDE] RecompLauncher: with button_icons = auto, Monado's launcher (which resolves auto to the connected controller's
 // prompt pack) never ran; RecompLauncher names that controller in RECOMPLAUNCHER_PAD (xbox | playstation) instead.
 // Read at each query and never written back: the next start without RecompLauncher keeps the saved choice.
@@ -197,6 +233,9 @@ static int lang_index(const char *v) {
 }
 
 void settings_load(void) {
+    g_settings.hud_screen_edges = false;
+    g_settings.environment_draw_distance = 100;
+    xcde_set_prop_lod_percent(g_settings.environment_draw_distance);
     xcde_foliage_configure(g_settings.grass_lod);  // [XCDE] default / XCDE_GRASS_DISTANCE even without an INI
     // test runs (hidden window, deterministic, scripted input) ignore the player's settings unless XCDE_INI names a file
     if (!getenv("XCDE_INI") && (getenv("LARECOMP_HIDDEN") || getenv("XCDE_DETERMINISTIC") || getenv("XCDE_INPUT_REPLAY"))) {
@@ -259,8 +298,12 @@ void settings_load(void) {
         else if (!strcmp(k, "occlusion")) g_settings.occlusion = !strcmp(v, "on") ? OCCL_ON : !strcmp(v, "off") ? OCCL_OFF : OCCL_AUTO;
         else if (!strcmp(k, "gpu_memory_budget")) g_settings.gpu_memory_budget = atoi(v) != 0;
         else if (!strcmp(k, "rumble")) g_settings.input_rumble = atoi(v) != 0;
+        else if (!strcmp(k, "environment_draw_distance")) {
+            g_settings.environment_draw_distance = xcde_environment_distance_parse(v);
+            xcde_set_prop_lod_percent(g_settings.environment_draw_distance);
+        }
         else if (!strcmp(k, "grass_lod")) g_settings.grass_lod = grass_lod_parse(v);  // [XCDE]
-        else if (!strcmp(k, "antialias")) g_settings.antialias = !strcmp(v, "smaa") ? AA_SMAA : AA_OFF;
+        else if (!strcmp(k, "antialias")) g_settings.antialias = xcde_aa_parse(v);
         else if (!strcmp(k, "depth_of_field")) g_settings.dof_off = atoi(v) == 0;
         else if (!strcmp(k, "game_blur")) g_settings.game_blur = atoi(v) != 0;
         else if (!strcmp(k, "taa")) g_settings.taa_off = atoi(v) == 0;  // [XCDE] taa = 0 removes the game's temporal AA only
@@ -277,10 +320,13 @@ void settings_load(void) {
         else if (!strcmp(k, "skip_launcher")) g_settings.skip_launcher = atoi(v) != 0 || !strcmp(v, "true");
         else if (!strcmp(k, "stick_deadzone")) { int d = atoi(v); g_settings.stick_deadzone = d < 0 ? 0 : d > 30 ? 30 : d; }
         else if (!strcmp(k, "party_switch")) g_party_switch = atoi(v) != 0;  // [XCDE] party mod (runtime/hle/party.c)
+        else if (!strcmp(k, "dpad_left_action")) g_settings.dpad_left_action = xcde_dpad_action_parse(v);    // [XCDE] GitHub #375
+        else if (!strcmp(k, "dpad_right_action")) g_settings.dpad_right_action = xcde_dpad_action_parse(v);  // [XCDE] GitHub #375
         else if (!strcmp(k, "run_speed")) {  // [XCDE] GitHub #100: player movement multiplier
             float x = (float)atof(v);
             g_settings.run_speed = x < 1.0f ? 1.0f : x > 2.0f ? 2.0f : x;
         }
+        else if (!strcmp(k, "run_speed_combat_default")) g_settings.run_speed_combat_default = xcde_cheat_enabled(v);  // [XCDE] GitHub #365
 #define LOAD_CHEAT(name, minimum) \
         else if (!strcmp(k, "cheat_" #name)) g_settings.cheat_##name = xcde_cheat_enabled(v); \
         else if (!strcmp(k, "cheat_" #name "_percent")) g_settings.cheat_##name##_percent = xcde_cheat_percent(v, minimum);
@@ -289,6 +335,9 @@ void settings_load(void) {
         else if (!strcmp(k, "cheat_no_fall_damage")) g_settings.cheat_no_fall_damage = xcde_cheat_enabled(v);
         else if (!strcmp(k, "cheat_high_jump")) g_settings.cheat_high_jump = xcde_cheat_enabled(v);  // [XCDE] T276: jump height x8
         else if (!strcmp(k, "camera_follow_jump")) g_settings.camera_follow_jump = xcde_cheat_enabled(v);  // [XCDE] T276: camera follows jumps
+        else if (!strcmp(k, "auto_loot_enemy_drops")) g_settings.auto_loot_enemy_drops = xcde_cheat_enabled(v);  // [XCDE] GH-368
+        else if (!strcmp(k, "suppress_loot_notifications")) g_settings.suppress_loot_notifications = xcde_cheat_enabled(v);  // [XCDE] GH-368
+        else if (!strcmp(k, "overflow_inventory_stash")) g_settings.overflow_inventory_stash = xcde_cheat_enabled(v);  // [XCDE] GH-379
         else if (!strcmp(k, "quickstep_slot")) g_settings.quickstep_slot = xcde_cheat_enabled(v);  // [XCDE] Quick Step slot mod
         else if (!strcmp(k, "save_slots_99")) g_settings.save_slots_99 = xcde_cheat_enabled(v);  // [XCDE] 99 manual save slots, applied at the next start
         else if (!strcmp(k, "hud_scale_disabled"))
@@ -297,6 +346,7 @@ void settings_load(void) {
                 (HUD_SCALE_DISABLED_MASK & ~((1u << HUD_SCALE_ENEMY_MARKER) | (1u << HUD_SCALE_TARGET)));
         else if (!strcmp(k, "hud_scale_overrides"))
             g_settings.hud_scale_disabled = (uint32_t)strtoul(v, NULL, 10) & HUD_SCALE_DISABLED_MASK;
+        else if (!strcmp(k, "hud_screen_edges")) g_settings.hud_screen_edges = !strcmp(v, "1");
         else if (!strcmp(k, "ui_scale")) g_settings.ui_scale = ui_scale_percent(atoi(v));  // [XCDE] GitHub #121
         else if (!strcmp(k, "volume")) g_settings.volume = (float)atof(v) / 100.0f;
         else if (!strcmp(k, "audio_channels")) g_settings.audio_channels = audio_out_parse(v);  // [XCDE]
@@ -316,7 +366,10 @@ void settings_load(void) {
         else if (!strcmp(k, "language")) g_settings.language = lang_index(v);
         else if (!strcmp(k, "mod_order")) mod_order_parse(v);
         else if (!strncmp(k, "mod_", 4)) mod_set(k + 4, atoi(v) != 0);
-        else if (!strcmp(k, "button_icons")) snprintf(g_button_icons, sizeof g_button_icons, "%s", v);
+        else if (!strcmp(k, "button_icons")) {
+            snprintf(g_button_icons, sizeof g_button_icons, "%s", v);
+            g_settings.prompts = prompts_parse(v);
+        }
         else if (!strcmp(k, "game_dump")) snprintf(g_game_dump, sizeof g_game_dump, "%s", v);
         else if (!strcmp(k, "gamebuild_in_dump")) g_gamebuild_in_dump = atoi(v) != 0;
         else if (!gfx_load_key(&g_settings.graphics, k, v)) bind_settings_load(k, v);  // [XCDE] graphics options
@@ -362,7 +415,7 @@ void settings_save(void) {
     static const char *up[] = {"bilinear", "bilinear", "fsr", "fsr3", "dlss", "fsr4lite"};
     static const char *uq[] = {"native", "quality", "balanced", "performance", "ultra"};
     fprintf(f, "upscaler = %s\nantialias = %s\n", g_settings.upscaler_auto ? "auto" : up[g_settings.upscaler >= 0 && g_settings.upscaler <= 5 ? g_settings.upscaler : 0],
-            g_settings.antialias == AA_SMAA ? "smaa" : "off");
+            xcde_aa_ini_name(g_settings.antialias));
     if (g_settings.upscale_sharpness < 0.0f) fprintf(f, "upscale_sharpness = default\n");  // [XCDE]
     else fprintf(f, "upscale_sharpness = %.3f\n", g_settings.upscale_sharpness);
     fprintf(f, "upscale_quality = %s\nframe_gen = %d\n",
@@ -391,9 +444,14 @@ void settings_save(void) {
             g_settings.gpu_memory_budget);
     fprintf(f, "rumble = %d\n", g_settings.input_rumble);
     fprintf(f, "grass_lod = %s\n", grass_lod_ini[grass_lod_valid(g_settings.grass_lod)]);  // [XCDE]
+    fprintf(f, "environment_draw_distance = %d\n", g_settings.environment_draw_distance);
     gfx_save(f, &g_settings.graphics);  // [XCDE]
     fprintf(f, "party_switch = %d\n", g_party_switch);
+    fprintf(f, "dpad_left_action = %s\ndpad_right_action = %s\n",
+            xcde_dpad_action_ini_name(g_settings.dpad_left_action),
+            xcde_dpad_action_ini_name(g_settings.dpad_right_action));  // [XCDE] GitHub #375
     fprintf(f, "run_speed = %.2f\n", g_settings.run_speed);
+    fprintf(f, "run_speed_combat_default = %d\n", g_settings.run_speed_combat_default);  // [XCDE] GitHub #365
 #define SAVE_CHEAT(name, minimum) fprintf(f, "cheat_" #name " = %d\ncheat_" #name "_percent = %d\n", \
         g_settings.cheat_##name, xcde_cheat_percent_bound(g_settings.cheat_##name##_percent, minimum));
     XCDE_CHEAT_MULTIPLIERS(SAVE_CHEAT)
@@ -401,9 +459,13 @@ void settings_save(void) {
     fprintf(f, "cheat_no_fall_damage = %d\n", g_settings.cheat_no_fall_damage);
     fprintf(f, "cheat_high_jump = %d\n", g_settings.cheat_high_jump);  // [XCDE] T276
     fprintf(f, "camera_follow_jump = %d\n", g_settings.camera_follow_jump);  // [XCDE] T276: camera follows jumps
+    fprintf(f, "auto_loot_enemy_drops = %d\n", g_settings.auto_loot_enemy_drops);  // [XCDE] GH-368
+    fprintf(f, "suppress_loot_notifications = %d\n", g_settings.suppress_loot_notifications);  // [XCDE] GH-368
+    fprintf(f, "overflow_inventory_stash = %d\n", g_settings.overflow_inventory_stash);  // [XCDE] GH-379
     fprintf(f, "quickstep_slot = %d\n", g_settings.quickstep_slot);
     fprintf(f, "save_slots_99 = %d\n", g_settings.save_slots_99);
     fprintf(f, "hud_scale_overrides = %u\n", (unsigned)g_settings.hud_scale_disabled);
+    fprintf(f, "hud_screen_edges = %d\n", g_settings.hud_screen_edges);
     fprintf(f, "ui_scale = %d\n", ui_scale_percent(g_settings.ui_scale));  // [XCDE] GitHub #121
     fprintf(f, "vulkan_api = %s\nfps_overlay = %d\n", g_settings.vulkan_api == 12 ? "1.2" : g_settings.vulkan_api == 13 ? "1.3" : g_settings.vulkan_api == 14 ? "1.4" : "auto", g_settings.fps_overlay);
     fprintf(f, "fps_overlay_style = %s\n", g_settings.fps_overlay_style == FPS_OVERLAY_SIMPLE ? "simple" : "detailed");
@@ -433,6 +495,7 @@ void settings_save(void) {
         fputc('\n', f);
     }
     for (int i = 0; i < g_nmods; i++) fprintf(f, "mod_%s = %d\n", g_mods[i].name, g_mods[i].on);
+    snprintf(g_button_icons, sizeof g_button_icons, "%s", prompts_ini_name(g_settings.prompts));
     fprintf(f, "button_icons = %s\n", g_button_icons);
     if (g_game_dump[0]) fprintf(f, "game_dump = %s\n", g_game_dump);
     fprintf(f, "gamebuild_in_dump = %d\n", g_gamebuild_in_dump ? 1 : 0);

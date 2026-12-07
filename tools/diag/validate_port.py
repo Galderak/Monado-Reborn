@@ -87,6 +87,7 @@ def main():
     extra_sources = {
         'test_settings_roundtrip': ['runtime/host/settings_ini.c', 'runtime/hle/cheats_options.c', 'runtime/hle/graphics.c', 'runtime/hle/foliage_distance.c',
                                     str(sdk / 'lib/libwinpthread.dll.a')],
+        'test_quest_material_drops': ['runtime/hle/cheats_rewards.c'],
         'test_output_scale': ['runtime/nvn/output_scale.c'],
         'test_log_timestamp': ['runtime/log.c'],
         'test_host_fma': ['-O1', '-fno-strict-aliasing'],  # [XCDE] FMA3 path vs the library fma
@@ -103,23 +104,23 @@ def main():
         'test_fibers': ['runtime/hle/fibers.c'],
         'test_condvar': ['runtime/platform/windows.c', 'runtime/log.c', 'runtime/diag/diag.c', 'runtime/diag/sampler.c', '-lwinmm', '-ldbghelp'],
         'test_foliage_distance': ['runtime/hle/foliage_distance.c'],
-        'test_graphics_options': ['runtime/hle/graphics.c'],
+        'test_graphics_options': ['runtime/hle/graphics.c', 'runtime/hle/foliage_distance.c'],
         # [XCDE] T037: atomic save writes/commits; fs.c is included by the test.
         'test_fs_commit': ['-O1', str(sdk / 'lib/libwinpthread.dll.a')],
         # [XCDE] T282: the precompile signature. Its own source unit compiles with the macro instead of the header.
         'test_precompile_sig': ['runtime/nvn/vulkan/precompile_sig.c', '-DXCDE_SHADER_SIG="native"'],
     }
     strict_tests = {
-        'test_cliff_batch', 'test_display_options', 'test_foliage_distance', 'test_gpu_probe',
+        'test_cliff_batch', 'test_display_options', 'test_foliage_distance', 'test_gpu_probe', 'test_memory_policy',
         'test_graphics_options', 'test_port_core', 'test_render_policy', 'test_precompile_sig',
-        'test_settings_roundtrip', 'test_stick_click', 'test_tex_resize', 'test_title_exit_model', 'test_ui_scale',
-        'test_window_size',
+        'test_settings_roundtrip', 'test_quest_material_drops', 'test_stick_click', 'test_tex_resize', 'test_title_exit_model', 'test_ui_scale',
+        'test_window_size', 'test_bdat_patch',
     }
     standalone_tests = [
-        'test_cliff_batch', 'test_display_options', 'test_port_core', 'test_gpu_probe',
+        'test_cliff_batch', 'test_display_options', 'test_port_core', 'test_gpu_probe', 'test_memory_policy',
         'test_render_policy', 'test_settings_roundtrip', 'test_stick_click', 'test_tex_resize',
         'test_time_math', 'test_movie_buf', 'test_title_exit_model', 'test_ui_scale', 'test_window_size',
-        'test_utf8_paths',
+        'test_utf8_paths', 'test_bdat_patch',
     ]  # (test_precompile_sig is built from extra_sources above: it needs its own source unit + macro; do not list it twice)
     for test in [*standalone_tests, *[k for k in extra_sources if k != 'test_settings_roundtrip']]:
         if test in args.skip_test:

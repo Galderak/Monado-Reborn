@@ -3,7 +3,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools", "lifter"))
-from patchfmt import JumpTable, Patch  # noqa: E402,F401
+from patchfmt import CallPatch, JumpTable, LocalOpPatch, Patch, SyncedOpPatch  # noqa: E402,F401
 
 
 def _hook_then_original(fn):
@@ -188,6 +188,28 @@ for _site in (0x7000655e80, 0x7000655f8c):
     PATCHES[_site] = Patch(0xbd400908, _foliage_radius, 'T-FOLIAGE-DISTANCE',
                           'ldr s8, [x8, #8] - extend MPF CPU patch-selection radius')
 
+# MPF authored placements do their own admission and fade before building
+# the per-mesh instance streams. The broad test adds a node bounding radius to
+# the authored distance. Extend the authored portion of that sum.
+def _foliage_placement_radius(site, bounds):
+    def emit(gen, addr):
+        ins = gen.lift(addr)
+        if ins.kind != 'op':
+            raise ValueError(f'{addr:#x}: foliage placement hook needs a plain instruction')
+        reg = 0 if bounds else 1
+        return (ins.code + ' { extern uint32_t xcde_foliage_placement_radius(uint32_t, uint32_t, unsigned); '
+                f'c->v[{reg}] = xcde_foliage_placement_radius((uint32_t)c->v[{reg}], '
+                f'{"(uint32_t)c->v[8]" if bounds else "0"}, {site}); }}')
+    return emit
+
+
+for _site in (0x700065b620, 0x700065b820):
+    PATCHES[_site] = LocalOpPatch(0x1e282800, _foliage_placement_radius(0, True), 'T-FOLIAGE-PLACEMENT-DISTANCE',
+                          'fadd s0, s0, s8 - extend authored distance in the placement bounds test')
+for _site in (0x700065b950, 0x700065bd4c):
+    PATCHES[_site] = LocalOpPatch(0xbd400741, _foliage_placement_radius(1, False), 'T-FOLIAGE-PLACEMENT-DISTANCE',
+                          'ldr s1, [x26, #4] - extend MPF placement cutoff and fade')
+
 # The type-3 default selector discards that input and loads a fixed 50-unit
 # radius for its 5-unit cells. Scale AFTER this replacement as well; otherwise
 # increasing the upstream radius leaves this grass edge unchanged. The original
@@ -243,11 +265,8 @@ PATCHES[0x700067eae4] = Patch(0x9401693b, _foliage_live_materials, 'T-FOLIAGE-LI
                           'bl f_70006d8fd0 - request normal material upload after live change')
 
 
-# T-FOLIAGE-STREAMING: high presets exhausted the authored 3.5 MiB patch pool.
-# Provision the complete contiguous native allocation for 3x coverage (9x the
-# authored area) with 24x pool capacity and a 2x bitmap for dense zones. Keep the
-# bitmap, free-list pool, metadata and scratch/table offsets coherent; no live
-# pool is resized, reset or freed outside the guest's normal lifetime.
+# T-FOLIAGE-STREAMING: keep the bitmap, patch pool, placement lists and
+# scratch offsets coherent for all presets. The pool keeps its native lifetime.
 def _foliage_pool(reg, part, base=False):
     def emit(gen, addr):
         ins = gen.lift(addr)
@@ -280,6 +299,108 @@ PATCHES[0x7000687520] = Patch(0x97fdbb78, _foliage_allocate, 'T-FOLIAGE-STREAMIN
                            'allocate MPF scratch/pool outside the fixed map heap')
 PATCHES[0x7000687714] = Patch(0x97fdbb2b, _foliage_release, 'T-FOLIAGE-STREAMING',
                            'release MPF private storage on native destruction')
+
+
+# The shared world instance upload buffer alternates between two banks.
+# Dense foliage at the extended presets needs larger banks.
+def _world_instance_buffer_size(gen, addr):
+    ins = gen.lift(addr)
+    if ins.kind != 'op':
+        raise ValueError('world instance buffer hook requires a plain load')
+    return ins.code + ' c->x[1] = 0x1000000u;'
+
+
+PATCHES[0x700068b734] = LocalOpPatch(0xb9400101, _world_instance_buffer_size, 'T-FOLIAGE-STREAMING',
+                          'load world instance buffer capacity (two 8 MiB banks)')
+
+
+def _world_instance_buffer_init(gen, addr):
+    ins = gen.lift(addr)
+    if ins.kind != 'op':
+        raise ValueError('world instance buffer init requires its plain prologue')
+    return ('{ extern _Bool xcde_world_upload_init(uint64_t owner); '
+            'if (c->x[30] == 0x700068b740ull && xcde_world_upload_init(c->x[0])) return; } ' + ins.code)
+
+
+def _world_instance_buffer_release(gen, addr):
+    ins = gen.lift(addr)
+    if ins.kind != 'op':
+        raise ValueError('world instance buffer release requires its plain prologue')
+    return ('{ extern _Bool xcde_world_upload_release(uint64_t owner); '
+            'if (xcde_world_upload_release(c->x[0])) return; } ' + ins.code)
+
+
+PATCHES[0x7000616a90] = Patch(0xf81d0ff5, _world_instance_buffer_init, 'T-FOLIAGE-STREAMING',
+                          'allocate the world instance banks in reserved GPU-visible memory')
+for _site in (0x7000616a70, 0x7000616a80):
+    PATCHES[_site] = Patch(0x91006000, _world_instance_buffer_release, 'T-FOLIAGE-STREAMING',
+                           'release the owner of the reserved world instance banks')
+
+
+def _world_instance_bank_usage(gen, addr):
+    ins = gen.lift(addr)
+    if ins.kind != 'op':
+        raise ValueError('world instance bank trace requires a plain load')
+    return (ins.code + ' { extern void xcde_foliage_trace_upload(uint64_t buffer); '
+            'xcde_foliage_trace_upload(c->x[0]); }')
+
+
+PATCHES[0x7000616b10] = LocalOpPatch(0x29412408, _world_instance_bank_usage, 'T-FOLIAGE-STREAMING',
+                                 'watch world instance bank usage before cache flush (grass step-down)')
+
+
+# Native per-draw counts are 16-bit. The upload cursor covers every group,
+# so use the full accumulated count or byte size from the layout loop.
+def _world_instance_cursor(expression, preserve=False):
+    def emit(gen, addr):
+        ins = gen.lift(addr)
+        if ins.kind != 'op':
+            raise ValueError(f'{addr:#x}: instance cursor hook requires a plain instruction')
+        return (ins.code + ' ' if preserve else '') + expression
+    return emit
+
+
+for _site, _word, _code, _preserve in (
+    # Unsplit 56-byte stream. Save the two full counts before they are reused.
+    (0x700065d54c, 0x7900010a, 'c->x[12] = (uint32_t)(c->x[10] + c->x[9]);', True),
+    (0x700065d580, 0x1b082928, 'c->x[8] = (uint32_t)(c->x[12] * 56 + c->x[10]);', False),
+    # Split 56-byte stream. Its loop leaves the byte total in w17.
+    (0x700065da3c, 0x1b092908, 'c->x[8] = (uint32_t)(c->x[17] + c->x[10]);', False),
+    # Unsplit 24-byte billboard stream. Preserve both counts before reuse.
+    (0x700065e164, 0x7900014c, 'c->x[13] = (uint32_t)(c->x[12] + c->x[11]);', True),
+    (0x700065e1a0, 0x1b0a2128, 'c->x[8] = (uint32_t)(c->x[8] + c->x[13] * 24);', False),
+    # Both split billboard streams already compute the byte total.
+    (0x700065e2cc, 0x1b0a2128, 'c->x[8] = (uint32_t)(c->x[8] + c->x[16]);', False),
+    (0x700065e690, 0x1b0a2128, 'c->x[8] = (uint32_t)(c->x[8] + c->x[17]);', False),
+    # The other 56-byte writer joins both paths with the byte total in w10.
+    (0x700065ecd4, 0x79004eb3, 'c->x[10] = (uint32_t)(c->x[9] - c->x[20]);', True),
+    (0x700065edd8, 0x321d0bea, '(void)c;', False),
+    (0x700065ede0, 0x1b0a2128, 'c->x[8] = (uint32_t)(c->x[8] + c->x[10]);', False),
+):
+    PATCHES[_site] = LocalOpPatch(_word, _world_instance_cursor(_code, _preserve), 'T-FOLIAGE-STREAMING',
+                                  'advance the instance upload cursor by the full byte count')
+
+
+# Scale the live uses of FLD_maplist monster thresholds. The second consumer
+# stores horizontal values already squared. Keep the native vertical test.
+def _enemy_map_radius(reg, site):
+    def emit(gen, addr):
+        ins = gen.lift(addr)
+        if ins.kind != 'op':
+            raise ValueError(f'{addr:#x}: monster radius hook requires a plain instruction')
+        return (ins.code + ' { extern uint32_t xcde_live_enemy_radius(uint32_t bits, unsigned site); '
+                f'c->v[{reg}] = xcde_live_enemy_radius((uint32_t)c->v[{reg}], {site}); }}')
+    return emit
+
+
+for _site, _word, _reg, _field in (
+    (0x70000ff670, 0xbd40caa0, 0, 0),
+    (0x70000ff028, 0xbd40ce82, 2, 1),
+    (0x7000134a84, 0xbd40b800, 0, 2),
+    (0x7000134a64, 0xbd40bc01, 1, 3),
+):
+    PATCHES[_site] = LocalOpPatch(_word, _enemy_map_radius(_reg, _field), 'T-ENEMY-DISTANCE',
+                                  'scale the native live monster radius with the separate actor preset')
 
 
 # [XCDE] Follower footsteps above 30 FPS: keep the normal marker eligibility
@@ -396,20 +517,33 @@ def _prop_lod_prepare(gen,addr):
 PATCHES[0x700067b77c]=Patch(0xb9403908,_prop_lod_prepare,'T-PROP-LOD','ldr w8,[x8,#0x38] - guarded prop stream preparation')
 
 
-# T284: enemy draw distance (runtime/enemy_range.h). Two enemy managers read the map's FLD_maplist ene_disp_r /
-# ene_release_r / ene_release_h as bytes in their map setup and keep floats: A (f_7000101be0) at +0xc8/+0xcc/+0xd0,
-# B (f_70001362f0) squared at +0xb8/+0xbc. Both reach their single epilogue (ldr d8,[sp,#0x10]) on every path,
-# including the no-map defaults, with x19 = the manager; xcde_enemy_range_setup scales the radii there.
-def _enemy_range_setup(kind):
-    def emit(gen,addr):
-        ins=gen.lift(addr)
-        if ins.kind!='op':raise ValueError('enemy range hook requires a plain load')
-        return ('{ extern void xcde_enemy_range_setup(uint64_t manager,int kind); '
-                f'xcde_enemy_range_setup(c->x[19],{kind}); }} '+ins.code)
+def _live_prop_lod(owner, entry, output, remaining):
+    def emit(gen, addr):
+        ins = gen.lift(addr)
+        if ins.kind != 'op':
+            raise ValueError(f'{addr:#x}: prop LOD hook needs a plain load')
+        return (ins.code + ' { extern uint32_t xcde_live_prop_lod(uint64_t, uint64_t, uint32_t, uint32_t); '
+                f'c->v[{output}] = xcde_live_prop_lod(c->x[{owner}], c->x[{entry}] - 4, '
+                f'{remaining}, (uint32_t)c->v[{output}]); }}')
     return emit
-PATCHES[0x7000101d00]=Patch(0xfd400be8,_enemy_range_setup(0),'T284','ldr d8,[sp,#0x10] - enemy manager A radii stored')
-PATCHES[0x7000136428]=Patch(0xfd400be8,_enemy_range_setup(1),'T284','ldr d8,[sp,#0x10] - enemy manager B radii stored')
 
+
+def _live_prop_group_cull(gen, addr):
+    ins = gen.lift(addr)
+    if ins.kind != 'op':
+        raise ValueError(f'{addr:#x}: prop group cull hook needs a plain load')
+    return (ins.code + ' { extern uint32_t xcde_live_prop_cull_radius_squared(uint32_t); '
+            'c->v[1] = xcde_live_prop_cull_radius_squared((uint32_t)c->v[1]); }')
+
+
+PATCHES[0x70006d4ab4] = LocalOpPatch(0xbd401021, _live_prop_group_cull,
+                             'T-PROP-LOD-LIVE', 'load squared prop group cull radius')
+PATCHES[0x70006d4c74] = LocalOpPatch(0xbc5fc308, _live_prop_lod(20, 24, 8, '(uint32_t)(c->x[10] - c->x[23])'),
+                             'T-PROP-LOD-LIVE', 'load prop selection threshold')
+PATCHES[0x70006d5dc8] = LocalOpPatch(0xbc5fc260, _live_prop_lod(21, 19, 0, '(uint32_t)c->x[24]'),
+                             'T-PROP-LOD-LIVE', 'load grouped prop threshold')
+PATCHES[0x70006d6f58] = LocalOpPatch(0xbc5fc161, _live_prop_lod(20, 11, 1, '(uint32_t)(c->x[10] - c->x[12])'),
+                             'T-PROP-LOD-LIVE', 'load alternate prop selection threshold')
 
 # Undo the prior frame's overlay even when the working configuration is reused.
 def _graphics_begin(gen, addr):
@@ -470,6 +604,64 @@ def _native_call(gen, addr, target):
             f'c->x[30] = 0x{addr + 4:x}ull; f_{target:x}(c); ')
 
 
+def _foliage_sphere_test(gen, addr):
+    native = _native_call(gen, addr, 0x70006f5460)
+    return ('{ extern _Bool xcde_foliage_sphere_visible(uint64_t planes, uint64_t position, uint32_t radius); '
+            '\n#ifdef MONADO_FAST_FP\n'
+            f'c->x[30] = 0x{addr + 4:x}ull; '
+            'c->x[0] = xcde_foliage_sphere_visible(c->x[0], c->x[1], (uint32_t)c->v[0]);\n'
+            '#else\n' + native + '\n#endif\n}')
+
+
+for _site, _word in (
+    (0x700065b478, 0x940267fa),
+    (0x700065b6dc, 0x94026761),
+    (0x700065b8dc, 0x940266e1),
+    (0x700065ba58, 0x94026682),
+    (0x700065be14, 0x94026593),
+):
+    PATCHES[_site] = CallPatch(_word, _foliage_sphere_test, 'T-FOLIAGE-CPU',
+                           'run the native five-plane foliage sphere comparison in host code')
+
+
+def _foliage_static_rotation(target, component):
+    def emit(gen, addr):
+        native = _native_call(gen, addr, target)
+        return ('{ \n#if defined(MONADO_FAST_FP) && defined(__x86_64__)\n'
+                f'extern void f_{target:x}(Cpu *c); '
+                'extern void xcde_foliage_static_rotation(Cpu *, void (*)(Cpu *), unsigned); '
+                f'c->x[30] = 0x{addr + 4:x}ull; '
+                f'xcde_foliage_static_rotation(c, f_{target:x}, {component});\n'
+                '#else\n' + native + '\n#endif\n}')
+    return emit
+
+
+for _site, _word, _target, _component in (
+    (0x700065ef04, 0x94095f55, 0x70008b6c58, 0),
+    (0x700065ef0c, 0x94095f57, 0x70008b6c68, 1),
+    (0x700065f144, 0x94095ec5, 0x70008b6c58, 0),
+    (0x700065f150, 0x94095ec6, 0x70008b6c68, 1),
+    (0x700065f3bc, 0x94095e27, 0x70008b6c58, 2),
+    (0x700065f3c4, 0x94095e29, 0x70008b6c68, 3),
+    (0x700065f7e0, 0x94095d1e, 0x70008b6c58, 2),
+    (0x700065f7ec, 0x94095d1f, 0x70008b6c68, 3),
+    (0x700065fa88, 0x94095c74, 0x70008b6c58, 2),
+    (0x700065fa94, 0x94095c75, 0x70008b6c68, 3),
+    (0x700065fd04, 0x94095bd5, 0x70008b6c58, 2),
+    (0x700065fd0c, 0x94095bd7, 0x70008b6c68, 3),
+    (0x700065ff60, 0x94095b3e, 0x70008b6c58, 2),
+    (0x700065ff6c, 0x94095b3f, 0x70008b6c68, 3),
+    (0x70006601dc, 0x94095a9f, 0x70008b6c58, 2),
+    (0x70006601e4, 0x94095aa1, 0x70008b6c68, 3),
+    (0x7000660614, 0x94095991, 0x70008b6c58, 2),
+    (0x7000660620, 0x94095992, 0x70008b6c68, 3),
+    (0x70006608e0, 0x940958de, 0x70008b6c58, 2),
+    (0x70006608ec, 0x940958df, 0x70008b6c68, 3),
+):
+    PATCHES[_site] = CallPatch(_word, _foliage_static_rotation(_target, _component),
+                               'T-FOLIAGE-CPU', 'reuse the guest-computed static rotation component')
+
+
 def _prefix(helper, returns=False):
     """Call helper(c) before the original plain instruction; returns=True: a true result returns from the function."""
     def emit(gen, addr):
@@ -515,6 +707,68 @@ for _site, _word in CHEATS_REWARD_CALLS.items():
                            'new EXP/AP/SP award; original call when off/1x, owned scaled record otherwise')
 PATCHES[0x70000bc830] = Patch(0xf81e0ff3, _prefix('xcde_cheats_gold'), 'LINUX-072',
                               'positive gold-gain amount only; retain original add/cap behavior and prologue')
+
+# GitHub #348: re-evaluate only the two material thresholds, not the chest tier,
+# RNG call, native overrides or the conditional second-slot control flow.
+for _site, _word in ((0x70000c87f0, 0x6b2002ff), (0x70000c88e8, 0x6b2002df)):
+    PATCHES[_site] = SyncedOpPatch(_word, 'xcde_cheats_quest_material_roll', 'GH-348',
+                                   'optional active-quest enemy material rate; keep native roll and loot path')
+
+# GitHub #368: optional automatic collection of enemy drops (f_70003fafa0 -> f_70004b4000)
+# and independent suppression of the blocking enemy-chest loot popup (f_70000ebeb0).
+AUTO_LOOT_SPAWN_CONTEXT = {
+    0x70003fb168: 0x97f332e6,  # bl 0x70000c7d00: native chest rank roll
+    0x70003fb178: 0xb90003e0,  # str w0, [sp]: chest rank in spawn params
+    0x70003fb1a0: 0x79004bf6,  # strh w22, [sp, #0x24]: enemy ID in spawn params
+    0x70003fb1a8: 0x910003e1,  # mov x1, sp: spawn params pointer
+    0x70003fb1b0: 0xaa1303e0,  # mov x0, x19: return value of spawn_tbox is ignored
+}
+
+
+def _cheats_auto_loot_spawn(gen, addr):
+    for site, expected in AUTO_LOOT_SPAWN_CONTEXT.items():
+        if gen.word(site) != expected:
+            raise ValueError(f'{site:#x}: GH-368 native enemy chest spawn context changed')
+    original = _native_call(gen, addr, 0x70004b4000)
+    return ('{ extern _Bool xcde_cheats_auto_loot_spawn(Cpu *c); '
+            f'c->x[30] = 0x{addr + 4:x}ull; '
+            'if (!xcde_cheats_auto_loot_spawn(c)) { ' + original + '} }')
+
+
+PATCHES[0x70003fb1ac] = Patch(0x9402e395, _cheats_auto_loot_spawn, 'GH-368',
+                              'bl f_70004b4000 - optional auto-loot on defeated enemy chest spawn')
+PATCHES[0x70000ebeb0] = Patch(0xa9ba6ffc, _prefix('xcde_cheats_suppress_loot_popup', returns=True), 'GH-368',
+                              'stp x28, x27, [sp, #-0x60]! - optional silent enemy chest loot collection')
+
+# GitHub #379: optional overflow inventory stash for crystals, gems, and equipment when
+# XCDE's fixed 500-slot (450 for gems) native Bag arrays are full. Native saves stay unchanged.
+PATCHES[0x70000bf350] = Patch(0xd10203ff, _prefix('xcde_overflow_stash_add_item', returns=True), 'GH-379',
+                              'sub sp, sp, #0x80 - stash overflow equipment/crystals/gems in f_70000bf350')
+PATCHES[0x70000bf790] = Patch(0xd10143ff, _prefix('xcde_overflow_stash_add_crystal', returns=True), 'GH-379',
+                              'sub sp, sp, #0x50 - stash overflow crystals in f_70000bf790')
+PATCHES[0x70000c0830] = Patch(0xd10143ff, _prefix('xcde_overflow_stash_add_gem', returns=True), 'GH-379',
+                              'sub sp, sp, #0x50 - stash overflow gems in f_70000c0830')
+PATCHES[0x70000c1ef0] = Patch(0xf81c0ff7, _prefix('xcde_overflow_stash_add_cylinder', returns=True), 'GH-379',
+                              'str x23, [sp, #-0x40]! - stash overflow crafted cylinders in f_70000c1ef0')
+
+# GH-303: party-pair affinity delta (w3), after the game validates both character IDs and the pair.
+# Replace mov w24, w3; the native add, 0..5000 clamp, save update and skill-link events all remain.
+CHEATS_PARTY_AFFINITY_CONTEXT = {
+    0x70000b63fc: 0x0b180109,  # add w9, w8, w24: current points + delta
+    0x70000b6400: 0x5282710a,  # mov w10, #5000: native cap
+}
+
+
+def _cheats_party_affinity(gen, addr):
+    for site, expected in CHEATS_PARTY_AFFINITY_CONTEXT.items():
+        if gen.word(site) != expected:
+            raise ValueError(f'{site:#x}: native party affinity add/cap changed')
+    return ('{ extern uint32_t xcde_cheats_party_affinity(uint32_t); '
+            'c->x[24] = xcde_cheats_party_affinity((uint32_t)c->x[3]); }')
+
+
+PATCHES[0x70000b63cc] = LocalOpPatch(0x2a0303f8, _cheats_party_affinity, 'GH-303',
+                                     'scale only positive party affinity gains before the native add')
 
 # LINUX-072 (runtime/hle/cheats_combat.c): scale positive native event-9 HP loss once, after the native source/target
 # lookup. Normal and linked damage dispatch keep their own immunity / presentation.
@@ -667,6 +921,8 @@ TITLE_EXIT_PATCHES = {
     0x70002979f8: (0xb8787b56, _title_rows, 'first native row-label iteration; insert into verified spare capacity'),
     0x7000297a50: (0xb9400328, _title_render_action, 'native label-render action; preserve stored Exit action'),
     0x7000297c80: (0x940b9138, _title_label, 'native row text setter; authored Exit label'),
+    0x7000298450: (0xd10103ff, _prefix('xcde_title_exit_select'), 'native title initial select; scroll desired action into the 7-row window'),
+    0x70002986c0: (0xd10103ff, _prefix('xcde_title_exit_move', True), 'native title cursor move; scroll across 8+ logical rows'),
     0x70003c48e0: (0x7100181f, _title_confirm_action, 'confirmed selection; enter existing native confirmation route'),
     0x70003c4be4: (0xaa0003f3, _title_force_prompt, 'checked title owner; Exit always asks, including Future Connected'),
     0x70003c4c54: (0x12800014, _title_prompt_label, 'native confirmation construction after original bypass conditions'),
@@ -718,6 +974,11 @@ def _system_child(gen, addr):
             'extern void xcde_system_exit_child(Cpu *c); xcde_system_exit_child(c); }')
 
 
+def _system_move(gen, addr):
+    return ('{ ' + _native_call(gen, addr, 0x70002944c0) +
+            'extern void xcde_system_exit_after_move(Cpu *c); xcde_system_exit_after_move(c); }')
+
+
 def _system_options_sound(gen, addr):
     # The Monado Options row leaves through the native rejected-selection path (it only opens the host overlay):
     # play the confirm sound (0x6b, as the native rows do) instead of the reject sound there.
@@ -739,6 +1000,7 @@ SYSTEM_EXIT_PATCHES = {
     0x7000294690: (0xa9be4ff4, _prefix('xcde_system_exit_update'), 'native System frame update; update seventh widget, mirror Title Screen permission'),
     0x7000294070: (0xd10103ff, _prefix('xcde_system_exit_help', True), 'native help setter; authored Exit help only on the seventh row'),
     0x7000294680: (0xb9402808, _prefix('xcde_system_exit_selected', True), 'native selected row getter; accept verified seventh row'),
+    0x70003b59cc: (0x97fb7abd, _system_move, 'native System cursor move; sync physical rows when ListCursor scrolls'),
     0x70003b5a18: (0x97fb7b1a, _system_action, 'confirmed System selection; route Exit through native Title Screen confirmation'),
     0x70003b5a48: (0x97fb7b0e, _system_action, 'native System action validation; temporary Exit action alias'),
     0x70003b5aac: (0x97fb7af5, _system_action, 'native System dispatch; retain original Title Screen enabled check'),
@@ -1122,6 +1384,18 @@ QUICKSTEP_PATCHES = {
 for _site, (_word, _emit, _note) in QUICKSTEP_PATCHES.items():
     PATCHES[_site] = Patch(_word, _emit, 'LINUX-040', _note)
 
+# GitHub #379: compose overflow-stash auto-refill trigger onto item destruction (0x700009bbd0).
+_STASH_DESTROY_BASE = PATCHES[0x700009bbd0].emit
+
+
+def _stash_destroy(gen, addr):
+    return ('{ extern void xcde_overflow_stash_on_destroy(Cpu *c); '
+            'xcde_overflow_stash_on_destroy(c); } ' + _STASH_DESTROY_BASE(gen, addr))
+
+
+PATCHES[0x700009bbd0] = Patch(0xb40001e1, _stash_destroy, 'GH-379',
+                              'cbz x1, +0x3c - trigger overflow stash auto-refill on item destroy')
+
 
 # [XCDE] LINUX-039: native payloads remain unchanged; optional character-slot
 # metadata binds to exact serialized bytes and confirmed load intent.
@@ -1387,3 +1661,65 @@ PATCHES[0x700077d710] = Patch(
     lambda gen, addr: '{ extern void xcde_anim_eval_quat(Cpu *c); xcde_anim_eval_quat(c); return; }',
     'PERF', 'native cubic quat keyframe eval + normalize (f_700077d710)',
 )
+
+
+# The fully visible forward cell can replay packed output at the native loop
+# boundary. The original loop remains the fallback for every other cell.
+_CELL_BULK_FAST_FP = 'defined(MONADO_FAST_FP) && defined(__x86_64__)'
+PATCHES[0x7000660194] = SyncedOpPatch(
+    0xb9400168, 'xcde_foliage_block_verify_begin', 'T-FOLIAGE-CPU',
+    'observe or replay primary block', target=0x7000660a7c, condition=_CELL_BULK_FAST_FP)
+PATCHES[0x7000660a7c] = SyncedOpPatch(
+    0xf9400d6b, 'xcde_foliage_block_verify_end', 'T-FOLIAGE-CPU',
+    'observe native primary block output', condition=_CELL_BULK_FAST_FP)
+PATCHES[0x70006601d0] = SyncedOpPatch(
+    0xbd00d3e0, 'xcde_foliage_cell_bulk', 'T-FOLIAGE-CPU', 'reuse packed cell output',
+    target=0x7000660a68, condition=_CELL_BULK_FAST_FP)
+PATCHES[0x7000660a68] = SyncedOpPatch(
+    0xa94027e8, 'xcde_foliage_cell_bulk_record', 'T-FOLIAGE-CPU', 'record completed cell',
+    condition=_CELL_BULK_FAST_FP)
+PATCHES[0x7000660a98] = SyncedOpPatch(
+    0x910e43ff, 'xcde_foliage_cell_bulk_end', 'T-FOLIAGE-CPU', 'record cache counters',
+    condition=_CELL_BULK_FAST_FP)
+
+
+# [XCDE] GitHub #375: customizable Left/Right D-pad bindings during field exploration (runtime/hle/dpad_shortcuts.c).
+# Hooks XCDE's own field shortcut validator (f_7000535f90) so custom D-pad Left/Right actions inherit all 16+ native
+# field guards (combat, cutscenes, active menus, tutorials, climbing/swimming, Area Maps story locks), and redirects
+# Main Menu (f_7000334940) to Change Time (f_70003c1610) only when committed by a Change Time D-pad press.
+DPAD_SHORTCUT_CONTEXT = {
+    0x7000535fa4: 0xb9452c08,  # f_7000535f90: ldr w8, [x0, #0x52c] (pending field menu shortcut id)
+    0x7000535fac: 0x340014c8,  # f_7000535f90: cbz w8, L_7000536244
+    0x7000536238: 0xb90003e8,  # f_7000535f90: str w8, [sp] (passed to f_7000539b60 after all guards pass)
+    0x700053623c: 0x94000e49,  # f_7000535f90: bl f_7000539b60 (spawn field menu task)
+    0x7000536240: 0xb9052e7f,  # f_7000535f90: str wzr, [x19, #0x52c] (clear pending shortcut id)
+    0x7000334940: 0xa9bd57f6,  # f_7000334940: stp x22, x21, [sp, #-0x30]! (Main Menu handler entry)
+    0x700033498c: 0x9400c925,  # f_7000334940: bl f_7000366e20 (Main Menu constructor)
+}
+
+
+def _dpad_check_context(gen):
+    for site, expected in DPAD_SHORTCUT_CONTEXT.items():
+        if gen.word(site) != expected:
+            raise ValueError(f'{site:#x}: GH-375 native field shortcut context changed')
+
+
+def _dpad_field_tick(gen, addr):
+    _dpad_check_context(gen)
+    return '{ extern void xcde_dpad_field_tick(Cpu *c); xcde_dpad_field_tick(c); } ' + _plain(gen, addr)
+
+
+def _dpad_redirect_main_menu(gen, addr):
+    _dpad_check_context(gen)
+    return ('{ extern _Bool xcde_dpad_redirect_main_menu(Cpu *c); '
+            'if (xcde_dpad_redirect_main_menu(c)) return; } ' + _plain(gen, addr))
+
+
+PATCHES[0x7000535fa4] = Patch(0xb9452c08, _dpad_field_tick, 'GH-375',
+                              'f_7000535f90 entry: inject custom exploration D-pad Left/Right action')
+PATCHES[0x7000536238] = Patch(0xb90003e8, _hook_then_original('xcde_dpad_field_commit'), 'GH-375',
+                              'f_7000535f90 commit: promote armed Change Time redirect before spawning menu task')
+PATCHES[0x7000536240] = Patch(0xb9052e7f, _hook_then_original('xcde_dpad_field_clear'), 'GH-375',
+                              'f_7000535f90 cleanup: disarm uncomitted Change Time redirect')
+PATCHES[0x7000334940] = Patch(0xa9bd57f6, _dpad_redirect_main_menu, 'GH-375',
+                              'f_7000334940 entry: redirect committed Change Time shortcut directly to f_70003c1610')

@@ -31,7 +31,9 @@
 
 #define PARTY_LIST_FN 0x70000b6790ull
 #define SET_LEADER_FN 0x70004c5710ull
-#define FOCUS_FN 0x70000507e0ull       // (party manager, entity handle): the Party menu calls it just before
+#define FOCUS_FN 0x70000507e0ull        // (party manager, entity handle): the Party menu calls it just before
+#define HUD_SET_CHAR_FN 0x700054fca0ull // (hud+0x2c0, handle, delay_anim, restore_monado): rebind battle HUD character
+#define HUD_SET_MODE_FN 0x700054fa20ull // (hud+0x2c0, mode, force): set palette mode and queue bit 1 rebuild
 
 static volatile int g_switch_req;  // members to advance (set from the input thread: a key / button)
 
@@ -39,6 +41,11 @@ static volatile int g_switch_req;  // members to advance (set from the input thr
 void party_switch_request(int step) {
     extern bool g_party_switch;
     if (g_party_switch) g_switch_req = step ? step : 1;
+}
+
+// [XCDE] GitHub #375: explicit exploration D-pad binding requests a party swap directly.
+void party_switch_request_direct(int step) {
+    g_switch_req = step ? step : 1;
 }
 
 // The guest-heap objects the switch needs, found by class (vtable) with a scan of the whole heap (~0.3 s). The scan runs
@@ -91,6 +98,37 @@ static void found_write_unlock(void) { pthread_rwlock_unlock(&g_found_lock); }
 #endif
 
 static bool obj_ok(uint64_t o, int k) { return o && *(volatile uint64_t *)(uintptr_t)o == k_vtables[k]; }
+
+// [XCDE] GitHub #378: guard guest pointer chains read by field_group() (f_7000593120) and slot_entity() before
+// calling into guest code. run_speed_leader() runs on every pad poll while run_speed > 1.0, including during boot,
+// loading, or when heap_scan sees a half-initialized/stale FIELD_VTABLE object whose +0x20/+0x680/+0xda8 pointers
+// are NULL; f_7000593120 dereferences them unconditionally and crashes.
+#ifndef PARTY_FIELD_GROUP_IDX_PTR
+#define PARTY_FIELD_GROUP_IDX_PTR 0x7000b84748ull
+#endif
+#ifndef PARTY_GUEST_PTR_OK
+static bool party_guest_ptr_ok(uint64_t addr, uint64_t size, uint64_t align) {
+    return (addr & (align - 1)) == 0 && addr >= GUEST_LO && addr < GUEST_HI && size <= GUEST_HI - addr;
+}
+#define PARTY_GUEST_PTR_OK(addr, size) party_guest_ptr_ok((addr), (size), 8)
+#define PARTY_GUEST_PTR_OK_ALIGN(addr, size, align) party_guest_ptr_ok((addr), (size), (align))
+#endif
+
+static bool field_pm_ready(uint64_t pm) {
+    if (!PARTY_GUEST_PTR_OK(pm, 8)) return false;
+    uint64_t p1 = *(volatile uint64_t *)(uintptr_t)pm;
+    if (!PARTY_GUEST_PTR_OK(p1, 0x688)) return false;
+    uint64_t mgr = *(volatile uint64_t *)(uintptr_t)(p1 + 0x680);
+    if (!PARTY_GUEST_PTR_OK(mgr, 0xdb8)) return false;
+    uint64_t idx_ptr = *(volatile uint64_t *)(uintptr_t)PARTY_FIELD_GROUP_IDX_PTR;
+    if (!PARTY_GUEST_PTR_OK_ALIGN(idx_ptr, 4, 4)) return false;
+    int32_t idx = *(volatile int32_t *)(uintptr_t)idx_ptr;
+    if (idx < 0) return false;
+    uint64_t arr = *(volatile uint64_t *)(uintptr_t)(mgr + 0xda8);
+    uint64_t cap = *(volatile uint64_t *)(uintptr_t)(mgr + 0xdb0);
+    if (!PARTY_GUEST_PTR_OK(arr, 8) || (uint64_t)idx >= cap) return false;
+    return PARTY_GUEST_PTR_OK(arr + ((uint64_t)idx << 3), 8);
+}
 
 static void heap_scan(Found *f) {
     memset(f, 0, sizeof *f);
@@ -178,8 +216,17 @@ static void found_get(Found *f) {
     *f = g_found;
     found_read_unlock();
 }
+#ifndef PARTY_FIELD_GROUP_READY
+#define PARTY_FIELD_GROUP_READY(pm) field_pm_ready((pm))
+#endif
+
 static uint64_t found_one(const Found *f, int k) {
-    for (int i = 0; i < f->n[k]; i++) if (obj_ok(f->obj[k][i], k)) return f->obj[k][i];
+    for (int i = 0; i < f->n[k]; i++) {
+        uint64_t o = f->obj[k][i];
+        if (!obj_ok(o, k)) continue;
+        if (k == K_FIELD && !PARTY_FIELD_GROUP_READY(o + 0x20)) continue;
+        return o;
+    }
     g_rescan = 1;
     return 0;
 }
@@ -215,6 +262,33 @@ static uint64_t call_guest3(Cpu *c, uint64_t fn, uint64_t x0, uint64_t x1, uint6
     *c = saved;
     return r;
 }
+static uint64_t call_guest4(Cpu *c, uint64_t fn, uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3) {
+    Cpu saved = *c;
+    c->x[0] = x0;
+    c->x[1] = x1;
+    c->x[2] = x2;
+    c->x[3] = x3;
+    c->sp = (c->sp - 0x400) & ~15ull;
+    guest_call(c, fn);
+    uint64_t r = c->x[0];
+    *c = saved;
+    return r;
+}
+
+// [XCDE] GitHub #371: rebind the battle HUD palette sub-object (hud + 0x2c0) to the new leader using the game's own
+// setters (f_700054fca0 + f_700054fa20, as battle start / Chain Attack do at 0x7000529d5c). Writing only the entity
+// handle (+0x2d0) and bit 1 of +0x330 left the previous character's per-frame updater callback (+0x2e0/+0x2e8) intact:
+// swapping away from Melia left her Element updater (f_70005506b0) running on a non-Melia character whose +0x4e70 is
+// NULL, crashing in f_7000466fc0 at 0x58. f_700054fca0(sub, handle, 0, 0) updates the handle, zeroes the delay timer
+// (+0x38), clears the old invoker (+0x20), and sets bit 0 of +0x70 so f_700054feb0 rebinds the Talent Gauge mode
+// (standard / Sharla Cool Off / Melia Elements), installs the new character's updater, and rebuilds the palette.
+// If Shulk's Monado Arts sub-palette (mode 2 at +0x2c8) was open, drop back to the normal battle palette (mode 1).
+static void rebind_battle_hud(Cpu *c, uint64_t hud, uint32_t handle) {
+    uint64_t sub = hud + 0x2c0;
+    uint32_t mode = *(volatile uint32_t *)(uintptr_t)(hud + 0x2c8);
+    call_guest4(c, HUD_SET_CHAR_FN, sub, handle, 0, 0);
+    call_guest3(c, HUD_SET_MODE_FN, sub, mode == 2 ? 1u : mode, 1);
+}
 
 // The field party group (followers): the deployed members' entity handles in party order (entries of 0x30 at +0x6a0,
 // count at +0x730), slot 0 the leader the others follow. The Party menu's close (f_70005419e0) rebuilds it in the new
@@ -222,11 +296,14 @@ static uint64_t call_guest3(Cpu *c, uint64_t fn, uint64_t x0, uint64_t x1, uint6
 // without that the followers keep following the old leader (the old one stays first).
 //   group = f_7000593120(&party manager)->+0x40 - 8
 static uint64_t field_group(Cpu *c, uint64_t pm) {
+    if (!PARTY_FIELD_GROUP_READY(pm)) return 0;
     uint64_t slot = ((c->sp - 0x100) & ~15ull);  // (above the callee's frames: call_guest starts them at sp - 0x400)
     *(volatile uint64_t *)(uintptr_t)slot = pm;
     uint64_t holder = call_guest(c, 0x7000593120ull, slot, 0);
-    uint64_t g = holder ? *(volatile uint64_t *)(uintptr_t)(holder + 0x40) : 0;
-    return g ? g - 8 : 0;
+    if (!PARTY_GUEST_PTR_OK(holder, 0x48)) return 0;
+    uint64_t g = *(volatile uint64_t *)(uintptr_t)(holder + 0x40);
+    if (!PARTY_GUEST_PTR_OK(g, 8) || !PARTY_GUEST_PTR_OK(g - 8, 0x7a8)) return 0;
+    return g - 8;
 }
 // A party member's entity handle (0: none) - the game's own lookup (f_70004c5490(party manager, character id), as the
 // Party menu's close uses it through f_7000541c00): the entity whose battle arts control's +0x8 is that character id.
@@ -350,12 +427,7 @@ static bool switch_leader(Cpu *c, int step, uint64_t frame) {
     call_guest(c, FOCUS_FN, fo + 0x20, handle);  // (as the Party menu does first: the new leader's entity)
     call_guest(c, SET_LEADER_FN, fo + 0x20, ids[0]);
     drop_follow_move(c, fo + 0x20, handle);
-    if (battle) {
-        *(volatile uint32_t *)(uintptr_t)(hud + 0x2d0) = handle;
-        // bit 1 of +0x330 (the sub-object's +0x70): "rebuild" - its per-frame update (f_7000550b00) then rebuilds the
-        // arts palette and portraits for that character (f_700054fbe0) and clears the bit
-        *(volatile uint8_t *)(uintptr_t)(hud + 0x330) |= 2;
-    }
+    if (battle) rebind_battle_hud(c, hud, handle);
     return true;
 }
 
@@ -363,11 +435,16 @@ static bool switch_leader(Cpu *c, int step, uint64_t frame) {
 // the entity. 0 when the slot is empty or not a character (the game's entity handles also name other object kinds).
 // obj_out / handle_out (optional) get the character object and the entity handle, for diagnostics.
 static uint64_t slot_entity(Cpu *c, uint64_t fo, uint64_t g, uint64_t i, uint64_t *obj_out, uint32_t *handle_out) {
-    uint64_t vt = *(volatile uint64_t *)(uintptr_t)g;
-    uint64_t e = call_guest(c, *(volatile uint64_t *)(uintptr_t)(vt + 0x40), g, i);
-    uint32_t h = e ? *(volatile uint32_t *)(uintptr_t)e : 0;
-    if (handle_out) *handle_out = h;
+    if (handle_out) *handle_out = 0;
     if (obj_out) *obj_out = 0;
+    if (!PARTY_GUEST_PTR_OK(g, 8)) return 0;
+    uint64_t vt = *(volatile uint64_t *)(uintptr_t)g;
+    if (!PARTY_GUEST_PTR_OK(vt, 0x48)) return 0;
+    uint64_t getter = *(volatile uint64_t *)(uintptr_t)(vt + 0x40);
+    if (!getter) return 0;
+    uint64_t e = call_guest(c, getter, g, i);
+    uint32_t h = PARTY_GUEST_PTR_OK_ALIGN(e, 4, 4) ? *(volatile uint32_t *)(uintptr_t)e : 0;
+    if (handle_out) *handle_out = h;
     if (!h) return 0;
     uint64_t scratch = ((c->sp - 0x100) & ~15ull);
     memset((void *)(uintptr_t)scratch, 0, 0x20);
@@ -488,14 +565,21 @@ static float run_scale(void) {
 // 0x7000b58660. It is the fallback when a story switch (prologue: Dunban -> Shulk) leaves the field group cache behind.
 #define PLAYER_CONTROLLER_VTABLE 0x7000b591b8ull
 static volatile uint64_t g_run_leader;
+static volatile bool g_run_in_battle;
+
+// [XCDE] GitHub #365: the field group's combat-mode flag (+0x7a0 bit 0). Set on entering combat (0x7000412cf0, alongside
+// the 0.81x combat movement scale) and cleared on leaving combat (0x7000412520, alongside restoring 1.0x field scale).
+#define FIELD_GROUP_IN_BATTLE_OFFSET 0x7a0ull
 
 static void run_speed_leader(Cpu *c) {
     g_run_leader = 0;
+    g_run_in_battle = false;
     if (!(run_scale() > 1.0f)) return;
     Found f;
     found_get(&f);
     uint64_t fo = found_one(&f, K_FIELD);
     uint64_t g = fo ? field_group(c, fo + 0x20) : 0;
+    if (g) g_run_in_battle = (*(volatile uint8_t *)(uintptr_t)(g + FIELD_GROUP_IN_BATTLE_OFFSET) & 1) != 0;
     uint64_t obj = 0;
     if (g) slot_entity(c, fo, g, 0, &obj, NULL);
     if (obj) g_run_leader = obj + RUN_CONTROLLER_OFFSET;
@@ -504,6 +588,7 @@ static void run_speed_leader(Cpu *c) {
 // Called from the f_70004463b0 patch: rate is the game's rate (s8), speed its movement speed (s0) and obj the character
 // controller being updated (x20), as float bits / guest pointer. Only the controlled leader gets the multiplier: its
 // cached controller, or the player-controller class after a story switch moved control to another character.
+// [XCDE] GitHub #365: when run_speed_combat_default is on, combat keeps the game's own 1x movement speed.
 uint32_t xcde_run_speed_mul(uint32_t rate, uint32_t speed, uint64_t obj) {
     float scale = run_scale();
     static int reported;
@@ -512,7 +597,8 @@ uint32_t xcde_run_speed_mul(uint32_t rate, uint32_t speed, uint64_t obj) {
     memcpy(&y, &speed, 4);
     out = x * y;
     bool leader = obj && (obj == g_run_leader || *(volatile uint64_t *)(uintptr_t)obj == PLAYER_CONTROLLER_VTABLE);
-    if (scale > 1.0f && leader) {  // (also rejects a NaN setting: no movement change)
+    bool combat_default = g_settings.run_speed_combat_default && g_run_in_battle;
+    if (scale > 1.0f && leader && !combat_default) {  // (also rejects a NaN setting: no movement change)
         if (!reported) { reported = 1; LOG("[run] leader game speed x%.2f (setting %.2f)\n", scale, g_settings.run_speed); }
         out *= scale;
     }
@@ -1243,14 +1329,18 @@ void party_game_tick(Cpu *c, uint64_t frame) {
     }
 #ifdef _WIN32
     static bool scanner;
-    if (!scanner && (g_party_switch || nat || g_art_used || g_cam_used || g_warp_used || run_scale() > 1.0f)) {  // (only with an option on: no thread, no scans otherwise)
+    if (!scanner && (g_party_switch || nat || g_art_used || g_cam_used || g_warp_used || run_scale() > 1.0f ||
+                     xcde_dpad_action_is_party_switch(g_settings.dpad_left_action) ||
+                     xcde_dpad_action_is_party_switch(g_settings.dpad_right_action))) {  // (only with an option on: no thread, no scans otherwise)
         scanner = true;
         HANDLE t = CreateThread(NULL, 0, party_scanner, NULL, 0, NULL);
         if (t) { SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL); CloseHandle(t); }
     }
 #else
     static bool scanner;
-    if (!scanner && (g_party_switch || nat || g_art_used || g_cam_used || g_warp_used || run_scale() > 1.0f)) {
+    if (!scanner && (g_party_switch || nat || g_art_used || g_cam_used || g_warp_used || run_scale() > 1.0f ||
+                     xcde_dpad_action_is_party_switch(g_settings.dpad_left_action) ||
+                     xcde_dpad_action_is_party_switch(g_settings.dpad_right_action))) {
         scanner = true;
         pthread_t t;
         if (!pthread_create(&t, NULL, party_scanner, NULL)) pthread_detach(t);

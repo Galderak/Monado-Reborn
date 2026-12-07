@@ -33,6 +33,7 @@ extern "C" {
 #include "../graphics_options.h"
 #include "../ui_scale.h"  // [XCDE] GitHub #121
 #include "../cheats_options.h"
+#include "../hle/overflow_stash.h"  // [XCDE] GH-379
 #include "../input_bind.h"
 #include "menu.h"
 extern bool g_party_switch;
@@ -45,6 +46,8 @@ const char *dlss_status(void);
 bool diag_deterministic(void);
 bool tmp_jitter_active(void);  // a temporal upscaler is selected: the game's TAA is off (runtime/hle/graphics.c)
 void plat_terminate(void);  // [XCDE] GitHub #22: the F1 menu's "exit the game" button (the platform's immediate exit)
+void plat_restart(void);    // [XCDE] the Mods tab's "Restart game" (runtime/platform.h; returns only on failure)
+#include "../services/romfs_virtual.h"  // [XCDE] the Mods tab: the mods this run loaded
 void audio_notify_device_change(void);  // [XCDE] live 5.1/stereo hot-swap (runtime/services/audio.c)
 const SDL_DisplayMode *xcde_pick_exclusive_mode(SDL_Window *win, SDL_DisplayMode *out);
 // [XCDE] GitHub #39: what the performance overlay (perf_overlay.h) reads
@@ -53,6 +56,7 @@ float vk_display_hz_cached(void);
 bool tmp_fg_active(void);
 const char *tmp_overlay_info(uint32_t *render_w, uint32_t *render_h, uint32_t *out_w, uint32_t *out_h);
 }
+#include "mod_conflicts.h"  // [XCDE] the Mods tab: files two enabled mods both ship (shared with the launcher)
 
 
 #ifndef _WIN32
@@ -641,6 +645,153 @@ static void performance_overlay_controls(Settings *settings, bool en) {
     overlay_preview_zone = false;
 }
 
+// [XCDE] Mods tab: the mods/<name>/romfs folders (runtime/services/romfs_virtual.c), switched on/off and ordered like
+// the launcher's Mods tab (xcde.ini mod_<name>, mod_order). The game's files are built into one image at boot and the
+// game keeps what it loaded, so changes apply at the next start; "Restart game" saves and starts it again.
+struct MenuMod { std::string name; bool on; };
+static std::vector<MenuMod> menu_mods;
+static bool menu_mods_scanned;
+static std::vector<XcdeModConflict> menu_mod_conflicts;  // (enabled mods, current order: what the next start applies)
+static bool menu_conflicts_dirty = true;
+static bool menu_is_icon_mod(const char *name) { return !strncmp(name, "icons_", 6); }  // (the launcher's prompt packs)
+static void menu_mods_scan_conflicts() {
+    char base_buf[1100];
+    const std::string base = rvfs_mods_dir(base_buf, sizeof base_buf);
+    std::vector<std::pair<std::string, std::string>> on;
+    for (const MenuMod &m : menu_mods) if (m.on) on.emplace_back(m.name, base + "/" + m.name);
+    menu_mod_conflicts = xcde_mod_conflicts(on);
+    menu_conflicts_dirty = false;
+}
+static void menu_mods_scan() {
+    static char names[RVFS_MODS_MAX][RVFS_MOD_NAME];
+    const int n = rvfs_mod_folders(names, RVFS_MODS_MAX);
+    menu_mods.clear();
+    for (int i = 0; i < n; i++)
+        if (!menu_is_icon_mod(names[i])) menu_mods.push_back(MenuMod{names[i], settings_mod_enabled(names[i])});
+    menu_mods_scanned = true;
+    menu_conflicts_dirty = true;
+}
+// The mods this run applied, in order, vs. the ones the settings would apply now.
+static bool menu_mods_restart_needed() {
+    const RvfsMod *boot;
+    const int nb = rvfs_boot_mods(&boot);
+    size_t k = 0;
+    for (int i = 0; i < nb; i++) {
+        if (!boot[i].on || menu_is_icon_mod(boot[i].name)) continue;
+        while (k < menu_mods.size() && !menu_mods[k].on) k++;
+        if (k == menu_mods.size() || menu_mods[k].name != boot[i].name) return true;
+        k++;
+    }
+    while (k < menu_mods.size() && !menu_mods[k].on) k++;
+    return k != menu_mods.size();
+}
+static const RvfsMod *menu_boot_mod(const std::string &name) {
+    const RvfsMod *boot;
+    const int nb = rvfs_boot_mods(&boot);
+    for (int i = 0; i < nb; i++) if (name == boot[i].name) return &boot[i];
+    return nullptr;
+}
+static bool mods_section(bool en) {  // true: a setting changed
+    if (!menu_mods_scanned) menu_mods_scan();
+    if (menu_conflicts_dirty) menu_mods_scan_conflicts();
+    bool changed = false;
+    ImGui::TextWrapped("%s", en
+        ? "Mods in mods/(name)/romfs/... (the Ryujinx / yuzu layout). They load from top to bottom: when two mods change the same file, the lower one wins. Changes apply when the game starts again."
+        : "Mods en mods/(nombre)/romfs/... (la estructura de Ryujinx / yuzu). Se aplican de arriba a abajo: si dos mods cambian el mismo archivo, gana el de más abajo. Los cambios se aplican al volver a iniciar el juego.");
+    ImGui::TextWrapped("%s", en
+        ? "BDAT patches (mods/(name)/bdat/(file).json) change single table values instead of whole .bdat files, so several of them combine."
+        : "Los parches BDAT (mods/(nombre)/bdat/(archivo).json) cambian valores sueltos de las tablas en vez del .bdat entero, así que varios se combinan.");
+    if (overlay_button(en ? "Refresh list" : "Actualizar lista")) menu_mods_scan();
+    ImGui::SetItemTooltip("%s", en ? "Looks for mod folders added or removed since the game started."
+                                   : "Busca carpetas de mods añadidas o quitadas desde que se inició el juego.");
+    if (!menu_mod_conflicts.empty()) {
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f), en ? "%zu file conflict(s)" : "%zu conflicto(s) de archivos",
+                           menu_mod_conflicts.size());
+        if (ImGui::IsItemHovered()) {
+            ImGui::BeginTooltip();
+            ImGui::TextUnformatted(en ? "Files more than one enabled mod changes (the lowest mod wins):"
+                                      : "Archivos que cambia más de un mod activo (gana el mod más abajo):");
+            for (size_t i = 0; i < menu_mod_conflicts.size() && i < 12; i++) {
+                const XcdeModConflict &c = menu_mod_conflicts[i];
+                ImGui::BulletText("%s -> %s", c.file.c_str(), c.mods.back().c_str());
+            }
+            if (menu_mod_conflicts.size() > 12) ImGui::TextDisabled("... (+%zu)", menu_mod_conflicts.size() - 12);
+            ImGui::EndTooltip();
+        }
+    }
+    ImGui::SeparatorText(en ? "Installed mods" : "Mods instalados");
+    if (menu_mods.empty()) ImGui::TextDisabled("%s", en ? "No mods installed." : "No hay mods instalados.");
+    const char *up = en ? "Up" : "Subir", *down = en ? "Down" : "Bajar";
+    const float move_w = ImMax(ImGui::CalcTextSize(up).x, ImGui::CalcTextSize(down).x) + ImGui::GetStyle().FramePadding.x * 4;
+    int move_from = -1, move_to = -1;
+    for (int i = 0; i < (int)menu_mods.size(); i++) {
+        MenuMod &m = menu_mods[i];
+        ImGui::PushID(i);
+        ImGui::BeginDisabled(i == 0);
+        if (overlay_button(up, ImVec2(move_w, 0))) move_from = i, move_to = i - 1;
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(i + 1 == (int)menu_mods.size());
+        if (overlay_button(down, ImVec2(move_w, 0))) move_from = i, move_to = i + 1;
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (overlay_checkbox(m.name.c_str(), &m.on)) { settings_mod_set(m.name.c_str(), m.on); changed = true; menu_conflicts_dirty = true; }
+        const RvfsMod *b = menu_boot_mod(m.name);
+        ImGui::SameLine();
+        if (!b) ImGui::TextDisabled("%s", en ? "(new: restart to load)" : "(nuevo: reinicia para cargarlo)");
+        else if (b->on) {
+            ImGui::TextDisabled(en ? "(loaded: %d replaced, %d added)" : "(cargado: %d reemplazados, %d añadidos)",
+                                b->replaced, b->added);
+            if (b->bdat_cells) {  // [XCDE] BDAT patches (runtime/services/bdat_patch.h)
+                ImGui::SameLine();
+                ImGui::TextDisabled(en ? "(%d BDAT values)" : "(%d valores BDAT)", b->bdat_cells);
+            }
+        }
+        else ImGui::TextDisabled("%s", en ? "(not loaded)" : "(no cargado)");
+        int nconf = 0, lost = 0;
+        if (m.on) xcde_mod_conflict_counts(menu_mod_conflicts, m.name, &nconf, &lost);
+        if (nconf > 0) {
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f), en ? "[%d conflict%s]" : "[%d conflicto%s]",
+                               nconf, nconf == 1 ? "" : "s");
+            ImGui::SetItemTooltip(en ? "%d of these files are replaced by a mod lower in the list; this mod wins the other %d."
+                                     : "%d de estos archivos los reemplaza un mod más abajo; este mod gana los otros %d.",
+                                  lost, nconf - lost);
+        }
+        ImGui::PopID();
+    }
+    if (move_from >= 0) {
+        std::swap(menu_mods[move_from], menu_mods[move_to]);
+        std::vector<const char *> order;
+        for (const MenuMod &m : menu_mods) order.push_back(m.name.c_str());
+        settings_mod_order_set(order.data(), (int)order.size());
+        changed = true;
+        menu_conflicts_dirty = true;
+    }
+    ImGui::Spacing();
+    const bool pending = menu_mods_restart_needed();
+    if (pending)
+        ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.28f, 1.0f), "%s", en ? "Restart the game to apply the mod changes."
+                                                                       : "Reinicia el juego para aplicar los cambios de mods.");
+    {   // (a confirm, as Exit: press again within 2 s)
+        static Uint32 asked_at;
+        static bool sure;
+        static bool failed;
+        if (overlay_button(en ? "Restart game" : "Reiniciar juego")) {
+            if (sure) { settings_save(); plat_restart(); failed = true; sure = false; }
+            else { asked_at = SDL_GetTicks(); sure = true; failed = false; }
+        }
+        ImGui::SetItemTooltip("%s", en
+            ? "Saves the settings and starts the game again (back to the title screen). Progress since your last in-game save is lost."
+            : "Guarda los ajustes y vuelve a iniciar el juego (a la pantalla de título). Se pierde el progreso desde tu último guardado.");
+        if (sure && SDL_GetTicks() - asked_at > 2000) sure = false;
+        if (sure) { ImGui::SameLine(); ImGui::TextDisabled(en ? "Sure? press again." : "\xC2\xBFSeguro? pulsa otra vez."); }
+        else if (failed) { ImGui::SameLine(); ImGui::TextDisabled(en ? "Could not restart: start the game again yourself." : "No se pudo reiniciar: vuelve a iniciar el juego."); }
+    }
+    return changed;
+}
+
 static void ui(void) {
     static bool saved_note, dirty;
     overlay_preview_hot = false;
@@ -664,7 +815,7 @@ static void ui(void) {
         menu_script_tab = -1;
     }
     compact_selector_id = 0;
-    const char *sections[] = {T("Gráficos"), T("Audio"), "HUD", T("Controles"), T("Trucos"),
+    const char *sections[] = {T("Gráficos"), T("Audio"), "HUD", T("Controles"), T("Trucos"), "Mods",
                               g_settings.ui_lang ? "Advanced" : "Avanzado"};
     const ImGuiWindowFlags fixed = ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoMove |
         ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings;
@@ -968,8 +1119,16 @@ static void ui(void) {
             }
             // [XCDE] One place per option, grouped as in the launcher: anti-aliasing, shadows, detail, effects, indicators.
             ImGui::SeparatorText("Antialiasing");
-            bool smaa = g_settings.antialias == AA_SMAA;
-            if (overlay_checkbox(T("Antialiasing SMAA"), &smaa)) g_settings.antialias = smaa ? AA_SMAA : AA_OFF;
+            {
+                static const char *aa_es[] = {"Desactivado", "SMAA", "SSAA 1,5x (2,25x p\xC3\xADxeles)", "SSAA 2x (4x p\xC3\xADxeles)"};
+                static const char *aa_en[] = {"Off", "SMAA", "SSAA 1.5x (2.25x pixels)", "SSAA 2x (4x pixels)"};
+                int aa = xcde_aa_valid(g_settings.antialias);
+                if (overlay_choices(en ? "Anti-aliasing" : "Antialiasing", &aa, en ? aa_en : aa_es, AA_COUNT))
+                    g_settings.antialias = aa;
+                ImGui::SetItemTooltip("%s", en
+                    ? "SMAA: lightweight edge smoothing.\nSSAA 1.5x / 2x: renders above display resolution and downsamples with Lanczos-2\n(sharpest image, no temporal blur, high GPU cost; overrides FSR 3 / FSR 4 / DLSS)."
+                    : "SMAA: suavizado ligero de bordes.\nSSAA 1,5x / 2x: renderiza por encima de la resoluci\xC3\xB3n de pantalla y reduce con Lanczos-2\n(imagen m\xC3\xA1s n\xC3\xADtida, sin emborronado temporal, alto coste de GPU; sustituye a FSR 3 / FSR 4 / DLSS).");
+            }
             overlay_checkbox(T("Antialiasing y desenfoque de movimiento del juego (al reiniciar)"), &g_settings.game_blur);
             {   // [XCDE] live (runtime/hle/graphics.c xcde_game_taa_off); a temporal upscaler replaces it
                 bool by_upscaler = tmp_jitter_active();
@@ -996,19 +1155,25 @@ static void ui(void) {
                 if (overlay_field_combo(g_settings.ui_lang ? "Grass distance" : "Distancia de la hierba",
                                       grass_choice < 0 ? custom_grass : labels[grass_choice])) {
                     for (int i = 0; i < GRASS_PRESET_COUNT; ++i) {
+                        if (grass_lod_retired(i)) continue;
                         if (ImGui::Selectable(labels[i], i == grass_choice)) { g_settings.grass_lod = i; xcde_foliage_set_preset(i); }
                         if (i == grass_choice) ImGui::SetItemDefaultFocus();
                     }
                     ImGui::EndCombo();
                 }
                 ImGui::SetItemTooltip("%s", g_settings.ui_lang
-                    ? "Applies while playing, without restarting. Higher settings keep grass visible farther away and cost FPS.\n"
-                      "Original keeps High's nearby detail at the game's original distance. Low halves grass reach.\n"
-                      "Ultra (3x) draws much more grass and is the maximum."
-                    : "Se aplica mientras juegas, sin reiniciar. Los valores altos mantienen la hierba visible más lejos y cuestan FPS.\n"
-                      "Original conserva el detalle cercano de Alta a la distancia original del juego. Baja reduce el alcance a la mitad.\n"
-                      "Ultra (3x) dibuja mucha más hierba y es el máximo.");
+                    ? "Scales grass, flowers, and other foliage while playing. Higher settings increase rendering cost.\n"
+                      "Above 4x the CPU work grows with the covered area (10x: 100 times Original): very CPU heavy."
+                    : "Escala la distancia de la hierba, las flores y el resto de la vegetación durante el juego. Los valores más altos aumentan el coste de renderizado.\n"
+                      "Por encima de 4x el trabajo de la CPU crece con el área cubierta (10x: 100 veces Original): muy exigente para la CPU.");
             }
+            if (overlay_slider<int>(en ? "Environment Draw Distance" : "Distancia de dibujado del entorno",
+                               &g_settings.environment_draw_distance, XCDE_DRAW_DISTANCE_MIN_PERCENT,
+                               XCDE_DRAW_DISTANCE_MAX_PERCENT, "%d%%", ImGuiSliderFlags_AlwaysClamp))
+                xcde_set_prop_lod_percent(g_settings.environment_draw_distance);
+            ImGui::SetItemTooltip("%s", en
+                ? "Scales visibility and LOD transitions for environment props while playing."
+                : "Escala la visibilidad y las transiciones LOD de los objetos del entorno durante el juego.");
             if (monado_gfx_group(&g_settings.graphics, gfx_ui_detail, en)) xcde_graphics_publish(&g_settings.graphics);
             ImGui::SeparatorText(en ? "Effects" : "Efectos");
             bool dof = !g_settings.dof_off;
@@ -1019,6 +1184,8 @@ static void ui(void) {
             overlay_preview_zone = false;
             if (overlay_button(g_settings.ui_lang ? "Restore graphics" : "Restaurar gráficos")) {
                 xcde_quality_apply(&g_settings,QUALITY_BALANCED);
+                g_settings.environment_draw_distance = 100;
+                xcde_set_prop_lod_percent(g_settings.environment_draw_distance);
                 if (g_settings.upscaler_auto) g_settings.upscaler = g_upscaler_auto_choice;
                 g_settings.upscale_sharpness = -1.0f;
                 xcde_graphics_publish(&g_settings.graphics);
@@ -1092,9 +1259,29 @@ static void ui(void) {
                 ? "Full button/key remapping is in the launcher's Controls tab. The options below apply live."
                 : "La asignación completa de teclas y botones está en la pestaña Controles del launcher. Las opciones de abajo se aplican al instante.");
             ImGui::SeparatorText(en ? "Gamepad & Camera" : "Mando y cámara");
+            {
+                const char *pr_en[] = {"Auto (dynamic)", "Switch", "Xbox", "PlayStation", "Keyboard"};
+                const char *pr_es[] = {"Automático (dinámico)", "Switch", "Xbox", "PlayStation", "Teclado"};
+                overlay_choices(en ? "Button icons" : "Iconos de botones", &g_settings.prompts, en ? pr_en : pr_es, 5);
+            }
             overlay_checkbox(en ? "Gamepad vibration" : "Vibración del mando", &g_settings.input_rumble);
             overlay_checkbox(en ? "XC3-style party switch (L2 + L1/R1 or hotkey)" : "Cambio de personaje estilo XC3 (L2 + L1/R1 o atajo)", &g_party_switch);
             overlay_slider(en ? "Stick deadzone (%)" : "Zona muerta de sticks (%)", &g_settings.stick_deadzone, 0, 30, "%d", 0);
+            ImGui::SeparatorText(en ? "Exploration D-pad Shortcuts" : "Atajos de cruceta (exploración)");
+            {
+                const char *dp_labels[XCDE_DPAD_ACTION_COUNT];
+                for (int i = 0; i < XCDE_DPAD_ACTION_COUNT; i++) dp_labels[i] = xcde_dpad_action_label(i, en);
+                g_settings.dpad_left_action = xcde_dpad_action_valid(g_settings.dpad_left_action);
+                g_settings.dpad_right_action = xcde_dpad_action_valid(g_settings.dpad_right_action);
+                overlay_choices(en ? "D-pad Left (exploration)" : "Cruceta izquierda (exploración)", &g_settings.dpad_left_action, dp_labels, XCDE_DPAD_ACTION_COUNT);
+                ImGui::SetItemTooltip("%s", en
+                    ? "Action triggered by pressing D-pad Left during normal field exploration.\nBattle Arts navigation, menus, and L/R/ZL/ZR combos stay unchanged."
+                    : "Acción al pulsar Cruceta izquierda durante la exploración en el campo.\nLa navegación de artes en combate, menús y combos con L/R/ZL/ZR no cambian.");
+                overlay_choices(en ? "D-pad Right (exploration)" : "Cruceta derecha (exploración)", &g_settings.dpad_right_action, dp_labels, XCDE_DPAD_ACTION_COUNT);
+                ImGui::SetItemTooltip("%s", en
+                    ? "Action triggered by pressing D-pad Right during normal field exploration.\nBattle Arts navigation, menus, and L/R/ZL/ZR combos stay unchanged."
+                    : "Acción al pulsar Cruceta derecha durante la exploración en el campo.\nLa navegación de artes en combate, menús y combos con L/R/ZL/ZR no cambian.");
+            }
             {
                 const char *ml_en[] = {"Off", "Hold right mouse button", "Always"};
                 const char *ml_es[] = {"No", "Manteniendo el botón derecho", "Siempre"};
@@ -1123,12 +1310,85 @@ static void ui(void) {
             ImGui::SetItemTooltip("%s", g_settings.ui_lang
                 ? "Multiplies the controlled character's movement speed (in battle too). The game still resolves the ground and collisions."
                 : "Multiplica la velocidad del personaje controlado (también en combate). El juego sigue resolviendo el suelo y las colisiones.");
+            ImGui::BeginDisabled(g_settings.run_speed <= 1.0f);
+            overlay_checkbox(en ? "Default speed during combat" : "Velocidad normal en combate", &g_settings.run_speed_combat_default);
+            ImGui::SetItemTooltip("%s", en
+                ? "Uses the game's normal (x1) movement speed during combat while keeping the run speed multiplier in the field."
+                : "Usa la velocidad normal (x1) del juego durante el combate manteniendo el multiplicador de velocidad al explorar.");
+            ImGui::EndDisabled();
             bool cheats_changed = monado_cheat_exploration(&g_settings, en);
             cheats_changed |= monado_cheat_controls(&g_settings, en, overlay_slider<int>);
             if (cheats_changed) xcde_cheats_publish(&g_settings);
+            // [XCDE] GH-379: Overflow Inventory Stash viewer & management
+            const size_t stash_total = xcde_overflow_stash_total_count();
+            if (g_settings.overflow_inventory_stash || stash_total > 0) {
+                ImGui::SeparatorText(en ? "Overflow Inventory Stash" : "Almacén de inventario desbordado");
+                size_t by_type[10];
+                xcde_overflow_stash_counts(by_type);
+                ImGui::TextWrapped(en
+                    ? "Stashed: %zu total (Weapons %zu, Head %zu, Torso %zu, Arm %zu, Leg %zu, Foot %zu, Crystals %zu, Gems %zu)"
+                    : "Guardados: %zu en total (Armas %zu, Cabeza %zu, Torso %zu, Brazos %zu, Piernas %zu, Pies %zu, Cristales %zu, Gemas %zu)",
+                    stash_total, by_type[2], by_type[4], by_type[5], by_type[6],
+                    by_type[7], by_type[8], by_type[9], by_type[3]);
+                if (ImGui::Button(en ? "Refill bag now" : "Rellenar bolsa ahora"))
+                    xcde_overflow_stash_request_refill();
+                static int stash_filter = 0;
+                const char *filter_names_en[] = {"All", "Weapons", "Head", "Torso", "Arm", "Leg", "Foot", "Crystals", "Gems"};
+                const char *filter_names_es[] = {"Todos", "Armas", "Cabeza", "Torso", "Brazos", "Piernas", "Pies", "Cristales", "Gemas"};
+                const uint16_t filter_types[] = {0, 2, 4, 5, 6, 7, 8, 9, 3};
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(140.f);
+                ImGui::Combo("##stash_filter", &stash_filter, en ? filter_names_en : filter_names_es, 9);
+                if (stash_total > 0) {
+                    ImGui::SameLine();
+                    if (ImGui::Button(en ? "Clear filtered" : "Vaciar filtro"))
+                        (void)xcde_overflow_stash_clear_category(filter_types[stash_filter]);
+                    static XcdeStashItem stash_view[256];
+                    const size_t shown = xcde_overflow_stash_snapshot(stash_view, 256, filter_types[stash_filter]);
+                    if (ImGui::BeginTable("##overflow_stash_tbl", 4,
+                                          ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
+                                          ImVec2(0.f, 180.f))) {
+                        ImGui::TableSetupColumn(en ? "Category" : "Categoría", ImGuiTableColumnFlags_WidthFixed, 90.f);
+                        ImGui::TableSetupColumn(en ? "Item ID" : "ID objeto", ImGuiTableColumnFlags_WidthFixed, 90.f);
+                        ImGui::TableSetupColumn(en ? "Info" : "Info", ImGuiTableColumnFlags_WidthStretch);
+                        ImGui::TableSetupColumn(en ? "Actions" : "Acciones", ImGuiTableColumnFlags_WidthFixed, 150.f);
+                        ImGui::TableHeadersRow();
+                        for (size_t i = 0; i < shown; ++i) {
+                            const XcdeStashItem &it = stash_view[i];
+                            ImGui::PushID((int)it.seq);
+                            ImGui::TableNextRow();
+                            ImGui::TableNextColumn();
+                            int cat_idx = 0;
+                            for (int k = 1; k < 9; ++k) if (filter_types[k] == it.item_type) { cat_idx = k; break; }
+                            ImGui::TextUnformatted(en ? filter_names_en[cat_idx] : filter_names_es[cat_idx]);
+                            ImGui::TableNextColumn();
+                            ImGui::Text("#%u (0x%04X)", (unsigned)it.item_id, (unsigned)it.item_id);
+                            ImGui::TableNextColumn();
+                            if (it.item_type == 3 || it.item_type == 9)
+                                ImGui::Text(en ? "Rank %u" : "Rango %u", (unsigned)it.raw[0x16]);
+                            else
+                                ImGui::Text(en ? "Slots %u" : "Ranuras %u", (unsigned)it.raw[0x15]);
+                            ImGui::TableNextColumn();
+                            if (ImGui::SmallButton(en ? "To Bag" : "A bolsa"))
+                                xcde_overflow_stash_request_withdraw(it.seq);
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton(en ? "Discard" : "Tirar"))
+                                (void)xcde_overflow_stash_discard(it.seq);
+                            ImGui::PopID();
+                        }
+                        ImGui::EndTable();
+                    }
+                    if (shown == 256)
+                        ImGui::TextDisabled(en ? "Showing first 256 matching stashed items." : "Mostrando los primeros 256 objetos del filtro.");
+                }
+            }
             if (!skinned) ImGui::EndTabItem();
         }
         if (show_section(5)) {
+            if (mods_section(g_settings.ui_lang != 0)) { saved_note = false; dirty = true; }
+            if (!skinned) ImGui::EndTabItem();
+        }
+        if (show_section(6)) {
             const bool en = g_settings.ui_lang != 0;
             overlay_checkbox(en ? "Skip launcher on startup" : "Omitir launcher al iniciar", &g_settings.skip_launcher);
             ImGui::SetItemTooltip("%s", en
@@ -1582,7 +1842,7 @@ extern "C" void menu_render(void *cmd, uint32_t w, uint32_t h) {
             ctx->IO.AddKeyAnalogEvent(ImGuiKey_GamepadRStickDown, false, 0.f);
         }
     }
-    if (!open_ && !show_counter && hint_done && !show_toast) { perf_overlay_draw(false, 1, w, h); return; }  // (stops its GPU timing / sampling)
+    if (!open_ && !show_counter && hint_done && !show_toast) { perf_overlay_draw(false, 1, w, h, w, h); return; }  // (stops its GPU timing / sampling)
     if (!ctx) {
         ctx = ImGui::CreateContext();
         ImGui::SetCurrentContext(ctx);
@@ -1684,7 +1944,7 @@ extern "C" void menu_render(void *cmd, uint32_t w, uint32_t h) {
     want_text_input = open_ && io.WantTextInput;
     // Hidden under the Options panels, except while a picture setting (or its own size / corner) is previewed.
     const bool counter_visible = show_counter && !hud_preview_open && (!open_ || options_preview_t > 0.f);
-    perf_overlay_draw(counter_visible, font_h / 16.0f, logical.x, logical.y);  // [XCDE] GitHub #39: simple / detailed (perf_overlay.h)
+    perf_overlay_draw(counter_visible, font_h / 16.0f, logical.x, logical.y, w, h);  // [XCDE] GitHub #39: simple / detailed (perf_overlay.h)
     if (!hint_done && !open_ && !show_toast) launch_hint(font_h / 16.0f, now);
     if (show_toast) draw_toast(font_h / 16.0f, now);
     ImGui::Render();

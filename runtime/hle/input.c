@@ -139,6 +139,7 @@ static _Atomic int32_t mouse_dx, mouse_dy;  // (accumulated, 1/16 px)
 static SDL_Window *mouse_win;
 static bool mouse_looking;
 static _Atomic bool using_gamepad;
+static _Atomic bool input_seen;
 
 bool input_using_gamepad(void) {
     return atomic_load_explicit(&using_gamepad, memory_order_relaxed);
@@ -164,6 +165,9 @@ void input_cursor_event(const SDL_Event *e) {
     switch (e->type) {
     case SDL_EVENT_MOUSE_MOTION:
         if (!e->motion.xrel && !e->motion.yrel) return;
+        // Ignore tiny accidental mouse sensor jitter while actively using a gamepad so prompts do not flicker.
+        if (atomic_load_explicit(&using_gamepad, memory_order_relaxed) &&
+            fabsf(e->motion.xrel) + fabsf(e->motion.yrel) < 4.0f) return;
         break;
     case SDL_EVENT_MOUSE_WHEEL:
         if (!e->wheel.x && !e->wheel.y) return;
@@ -175,6 +179,7 @@ void input_cursor_event(const SDL_Event *e) {
         if (abs(e->gaxis.value) <= 8000) return;
         // Fall through: a deliberate stick movement also switches to gamepad.
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+        atomic_store_explicit(&input_seen, true, memory_order_relaxed);
         atomic_store_explicit(&using_gamepad, true, memory_order_relaxed);
         cursor_set_hidden(true);
         return;
@@ -184,6 +189,7 @@ void input_cursor_event(const SDL_Event *e) {
     default:
         return;
     }
+    atomic_store_explicit(&input_seen, true, memory_order_relaxed);
     atomic_store_explicit(&using_gamepad, false, memory_order_relaxed);
     cursor_set_hidden(mouse_looking);
 }
@@ -421,7 +427,13 @@ int input_pad_family(void) {
         const char *e = getenv("LARECOMP_PAD_TYPE");
         env = !e ? -1 : !strcmp(e, "xbox") ? 1 : !strcmp(e, "playstation") || !strcmp(e, "ps") ? 2 : 0;
     }
-    return env >= 0 ? env : pad_family;
+    if (env >= 0) return env;
+    int f = pad_family;
+    if (!f && !pad) {
+        const char *rp = getenv("RECOMPLAUNCHER_PAD");
+        if (rp) f = !strcmp(rp, "xbox") ? 1 : !strcmp(rp, "playstation") ? 2 : 0;
+    }
+    return f;
 }
 
 // [XCDE][RUMBLE] GitHub: controller vibration. nn::hid's vibration path reaches the hid service
@@ -471,7 +483,13 @@ void input_handle_event(const SDL_Event *e) {
         scanned = true;
         int n = 0;
         SDL_JoystickID *ids = SDL_GetGamepads(&n);
-        if (n > 0 && !pad) { pad = SDL_OpenGamepad(ids[0]); LOG("[input] gamepad: %s\n", SDL_GetGamepadName(pad)); note_family(); }
+        if (n > 0 && !pad) {
+            pad = SDL_OpenGamepad(ids[0]);
+            LOG("[input] gamepad: %s\n", SDL_GetGamepadName(pad));
+            note_family();
+            if (pad && !atomic_load_explicit(&input_seen, memory_order_relaxed))
+                atomic_store_explicit(&using_gamepad, true, memory_order_relaxed);
+        }
         SDL_free(ids);
     }
     switch (e->type) {
@@ -553,7 +571,12 @@ void input_handle_event(const SDL_Event *e) {
         if (!pad) { pad = SDL_OpenGamepad(e->gdevice.which); LOG("[input] gamepad: %s\n", SDL_GetGamepadName(pad)); note_family(); }
         break;
     case SDL_EVENT_GAMEPAD_REMOVED:
-        if (pad && SDL_GetGamepadID(pad) == e->gdevice.which) { SDL_CloseGamepad(pad); pad = NULL; note_family(); }
+        if (pad && SDL_GetGamepadID(pad) == e->gdevice.which) {
+            SDL_CloseGamepad(pad);
+            pad = NULL;
+            note_family();
+            atomic_store_explicit(&using_gamepad, false, memory_order_relaxed);
+        }
         recompute_pad();
         break;
     case SDL_EVENT_GAMEPAD_AXIS_MOTION: case SDL_EVENT_GAMEPAD_BUTTON_DOWN: case SDL_EVENT_GAMEPAD_BUTTON_UP:
@@ -811,15 +834,6 @@ static void fill_state(Cpu *c) {
     mouse_stick(&mrx, &mry);  // [XCDE] mouse camera
     if (SDL_GetTicks() < zoom_until) b |= 1ull << BTN_ZL, mry += zoom_dir * 32767;  // [XCDE] T267: wheel zoom
     int32_t rx = clamp_axis(key_rx + pad_rx + mrx + script_rx), ry = clamp_axis(key_ry + pad_ry + mry + script_ry);
-    // d-pad / arrow keys walk (setting) while the stick is at rest. "At rest" has a dead zone: a controller's stick
-    // never reads exactly 0 (a DualSense rests at a few hundred), which used to turn the d-pad off altogether.
-    if (g_settings.dpad_move && (int64_t)lx * lx + (int64_t)ly * ly < 8000ll * 8000) {
-        uint64_t d = key_buttons | pad_buttons | lt_pulse() | script_buttons;
-        int dx = (int)((d >> BTN_RIGHT) & 1) - (int)((d >> BTN_LEFT) & 1);
-        int dy = (int)((d >> BTN_UP) & 1) - (int)((d >> BTN_DOWN) & 1);
-        int32_t m = dx && dy ? 23170 : 32767;  // diagonals: same speed (32767 / sqrt 2)
-        if (dx || dy) lx = dx * m, ly = dy * m;
-    }
     // stick directions also appear as buttons (bits 16-23)
     if (lx < -16000) b |= 1ull << 16;
     if (ly > 16000) b |= 1ull << 17;
@@ -835,6 +849,11 @@ static void fill_state(Cpu *c) {
         uint64_t presented = renderer_present_count(), route = diag_route_frame(presented);
         if (route != UINT64_MAX) diag_input(route, &b, &lx, &ly, &rx, &ry);
         b |= xcde_boot_save_buttons(presented);  // logos / Press Any Button
+    }
+    {   // [XCDE] GitHub #375: customizable Left/Right D-pad bindings during exploration (before battle art macros)
+        extern void xcde_dpad_shortcut_edge(uint64_t buttons, uint64_t frame);
+        extern uint64_t renderer_present_count(void);
+        xcde_dpad_shortcut_edge(b, renderer_present_count());
     }
     if (getenv("XCDE_MOUSE_TEST")) rx = clamp_axis(rx + mrx), ry = clamp_axis(ry + mry);  // (tests: the mouse on top of a replay)
     {   // (tests: XCDE_RX_RAW=<frame>:<value>:<frames>,... - the right stick's x set to <value>, unclamped)

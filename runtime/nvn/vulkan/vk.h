@@ -12,6 +12,7 @@
 #include <vulkan/vulkan.h>
 #include "dispatch.h"
 #include "gpu_probe.h"
+#include "../../memory_policy.h"
 #if __has_include(<vma/vk_mem_alloc.h>)
 #include <vma/vk_mem_alloc.h>
 #else
@@ -47,10 +48,13 @@ typedef struct {
     bool draw_material_indexing;
     bool sampler_anisotropy;  // [XCDE] the enabled samplerAnisotropy feature (texture filtering option)
     bool dmabuf_import;  // [XCDE] T-LINUX-GTT: VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf
+    bool sparse_heap;  // [XCDE] memory plan: guest heap imported in windows bound into one sparse buffer (exec.c)
+    bool sparse_udmabuf;  // [XCDE] ... each window a udmabuf of the memfd heap (Linux), else a host-pointer import
     bool feedback_loop;  // [XCDE] VK_EXT_attachment_feedback_loop_layout (#7): colour attachments sampled by the draw that writes them
     bool feedback_local_read;  // [XCDE] #7: VK_KHR_dynamic_rendering_local_read - by-region dependency inside rendering
     bool gpl;  // [XCDE] T188: VK_EXT_graphics_pipeline_library with fast linking (exec.c build_pipeline)
     bool shader_float16;  // [XCDE] Vulkan 1.2 shaderFloat16 enabled (native f16vec2 in translated FS/CS)
+    bool vertex_stores;   // [XCDE] T228: vertexPipelineStoresAndAtomics enabled (per-object motion vector pass)
     bool push_descriptor;
     uint32_t max_push_descriptors;
     PFN_vkCmdPushDescriptorSetKHR cmd_push_descriptor_set;
@@ -67,7 +71,7 @@ typedef struct {
     VkSwapchainKHR swapchain;
     VkFormat sc_format;
     VkColorSpaceKHR sc_color_space;
-    bool hdr_requested, hdr_colorspace, hdr_output;
+    bool hdr_requested, hdr_colorspace, hdr_output, hdr_metadata;
     VkExtent2D sc_extent;
     uint32_t sc_count;
     VkImage sc_images[8];
@@ -108,6 +112,26 @@ VkSpan vk_transient(uint64_t size, uint64_t align);
 VkSpan vk_transient_copy(const void *data, uint64_t size, uint64_t align);
 VkSpan vk_readback(uint64_t size);  // host-cached GPU -> CPU staging (read right after the copy completes)
 VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout);
+
+// ---- memory plan and pressure (vkmem.inc; runtime/memory_policy.h). Allocations through vkm_* degrade instead of
+// killing the game: a cache entry is not made over the budget; anything else gets room (caches freed) or lands in
+// system memory. The result is VK_SUCCESS or the error after every fallback; the caller picks its degraded path.
+enum { VKM_ESSENTIAL, VKM_CACHE, VKM_OPTIONAL };
+void vk_mem_plan_init(void);             // once the allocator exists (device.c): probe, size the pools, log the plan
+const XcdeMemPlan *vk_mem_plan(void);
+int vk_mem_level(void);                  // XCDE_MEM_OK .. XCDE_MEM_CRITICAL
+int vk_mem_ram_level(void);              // the free-RAM part of it alone
+VkResult vkm_image(const VkImageCreateInfo *ci, const VmaAllocationCreateInfo *ai, int cls, const char *what,
+                   VkImage *img, VmaAllocation *mem, VmaAllocationInfo *info);
+VkResult vkm_buffer(const VkBufferCreateInfo *bi, const VmaAllocationCreateInfo *ai, int cls, const char *what,
+                    VkBuffer *buf, VmaAllocation *mem, VmaAllocationInfo *info);
+// The same for resources with no degraded path: FATAL with a clear out-of-memory message after every fallback.
+void vkm_image_must(const VkImageCreateInfo *ci, const VmaAllocationCreateInfo *ai, const char *what,
+                    VkImage *img, VmaAllocation *mem, VmaAllocationInfo *info);
+void vkm_buffer_must(const VkBufferCreateInfo *bi, const VmaAllocationCreateInfo *ai, const char *what,
+                     VkBuffer *buf, VmaAllocation *mem, VmaAllocationInfo *info);
+void vk_mem_relieve(void);               // free every cache and finished deferred destroy now (after a failure)
+void vk_collect_dead_all(void);          // textures.c: every deferred destroy the GPU is done with, no per-call cap
 void vk_bind_graphics_sets(VkCommandBuffer cb, VkPipelineBindPoint point, VkPipelineLayout layout,
                            uint32_t first, uint32_t count, const VkDescriptorSet *sets,
                            uint32_t dynamic_count, const uint32_t *offsets);
@@ -164,6 +188,8 @@ typedef struct TexBackend {
     uint16_t view_slots[4];       // [XCDE] Wave 14: O(1) views_forget slot tracking
     uint8_t n_view_slots, view_slot_overflow;
     uint64_t total_size;          // [XCDE] Wave 18: cached tegra_total_size(&t->layout)
+    uint16_t prompt_id;           // [XCDE] GitHub #366: 1-based dynamic button prompt entry ID (0 = none)
+    uint32_t override_id;         // [XCDE] Hash-based HD texture override entry ID (0 = none)
 } TexBackend;
 
 TexBackend *vk_tex(NvnTexture *t, bool for_render);  // backend image (uploads CPU contents unless for_render)

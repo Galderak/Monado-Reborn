@@ -2,11 +2,13 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 #include "grass_lod.h"
 #include "graphics_options.h"
 #include "fps_limiter.h"
 #include "audio_options.h"  // [XCDE] audio output channel mode (auto / stereo / 5.1)
 #include "hotkeys.h"        // [XCDE] customizable overlay / party / screenshot / HUD hotkeys
+#include "dpad_actions.h"   // [XCDE] GitHub #375: customizable Left/Right D-pad actions during exploration
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -34,9 +36,22 @@ enum { UQ_NATIVE = 0, UQ_QUALITY = 1, UQ_BALANCED = 2, UQ_PERFORMANCE = 3, UQ_UL
 #else
 #define UPSCALE_SHARP UPSCALE_FSR1
 #endif
-enum { AA_OFF = 0, AA_SMAA = 1 };
-enum { PROMPTS_AUTO = 0, PROMPTS_NINTENDO = 1, PROMPTS_XBOX = 2, PROMPTS_PLAYSTATION = 3 };
-enum { CHAOS_LETTERS_OFF = 0, CHAOS_LETTERS_EXPLORED = 1, CHAOS_LETTERS_MAP = 2 /* explored, all with the Map */ };
+enum { AA_OFF = 0, AA_SMAA = 1, AA_SSAA_1_5X = 2, AA_SSAA_2X = 3, AA_COUNT = 4 };
+static inline int xcde_aa_valid(int aa) { return aa >= AA_OFF && aa < AA_COUNT ? aa : AA_OFF; }
+static inline bool xcde_ssaa_active(int aa) { return aa == AA_SSAA_1_5X || aa == AA_SSAA_2X; }
+static inline double xcde_ssaa_factor(int aa) { return aa == AA_SSAA_2X ? 2.0 : aa == AA_SSAA_1_5X ? 1.5 : 1.0; }
+static inline const char *xcde_aa_ini_name(int aa) {
+    static const char *const names[AA_COUNT] = {"off", "smaa", "ssaa1.5", "ssaa2"};
+    return names[xcde_aa_valid(aa)];
+}
+static inline int xcde_aa_parse(const char *v) {
+    if (!v) return AA_OFF;
+    if (!strcmp(v, "smaa")) return AA_SMAA;
+    if (!strcmp(v, "ssaa1.5") || !strcmp(v, "ssaa_1.5") || !strcmp(v, "ssaa1.5x")) return AA_SSAA_1_5X;
+    if (!strcmp(v, "ssaa2") || !strcmp(v, "ssaa_2") || !strcmp(v, "ssaa2x") || !strcmp(v, "ssaa")) return AA_SSAA_2X;
+    return AA_OFF;
+}
+enum { PROMPTS_AUTO = 0, PROMPTS_NINTENDO = 1, PROMPTS_XBOX = 2, PROMPTS_PLAYSTATION = 3, PROMPTS_KEYBOARD = 4 };
 // System language served to the game (runtime/services/am.c GetDesiredLanguage, services/hid_set.c GetLanguageCode):
 // the game picks its text language from it, as it would from the Switch's own system setting. LANG_AUTO follows the
 // host locale ($LC_ALL / $LC_MESSAGES / $LANG); the rest are the codes of the languages the game has text for.
@@ -67,6 +82,8 @@ typedef struct {
     int hotkey_screenshot; // [XCDE] screenshot key (default XCDE_KEY_F12)
     int hotkey_hud_config; // [XCDE] HUD Scaling menu key (default XCDE_KEY_F3)
     int hotkey_hud;      // [XCDE] toggle field HUD visibility key (default XCDE_KEY_F4)
+    int dpad_left_action;  // [XCDE] GitHub #375: XCDE_DPAD_ACTION_* for D-pad Left during exploration
+    int dpad_right_action; // [XCDE] GitHub #375: XCDE_DPAD_ACTION_* for D-pad Right during exploration
     bool hide_hud;       // [XCDE] live runtime toggle (not saved): hide field/battle HUD for screenshots
     bool reverb;         // room reverb effect
     bool movie_audio;
@@ -79,35 +96,13 @@ typedef struct {
     int vulkan_api;       // T256: 0 automatic, 12/13/14 requested backend route (restart)
     int fps;  // [XCDE] frame rate target: 30 (the game's own), 60, 120, 144..., custom 15..1000, 0 = unlimited (runtime/hle/framepace.c)
     int fps_limiter;  // [XCDE] FPS_LIMITER_*: default (game limiter) or early (RTSS / MangoHud style host cap)
-    bool dpad_move;      // the d-pad (and arrow keys) move Link like the stick
-    bool move_360;       // analog movement in any direction (the game snaps the stick to 8): runtime/hle/qol.c
     float run_speed;     // [XCDE] GitHub #100: player movement multiplier (1.0 original, 1.5, 2.0): runtime/hle/party.c
-    bool blur_removal;   // no tilt-shift blur at the top / bottom of the screen
-    bool hide_hero_icon; // no Hero Mode icon on the HUD
+    bool run_speed_combat_default; // [XCDE] GitHub #365: keep default 1x movement speed during combat
     uint32_t hud_scale_disabled; // HUD scaling overrides relative to each group’s default.
+    bool hud_screen_edges; // Move side HUD groups to the screen edges on ultrawide (default: centered).
     int ui_scale;        // [XCDE] GitHub #121: HUD size in % of the game's (50..100; xcde.ini ui_scale): runtime/ui_scale.h
-    bool mirror_mode;    // the world mirrored left to right (Gameplay tab): renderers + runtime/hle/input.c
     int language;        // LANG_AUTO or an index into g_language_codes: the game's text language
-    int prompts;         // PROMPTS_*: button glyphs (auto = follow the controller SDL reports): runtime/nvn/texpatch.c
-    bool inv_keys;       // randomizer: show every dungeon's keys on the pause menu's Items page
-    bool tracker;        // randomizer: check tracker on the pause menu's Map page
-    int chaos_letters;   // CHAOS_LETTERS_*: room-shuffle doorway letters on the dungeon map
-    bool aspect_asked;   // the start screen's one-time "authentic 16:9 or unlocked?" question was answered
-    bool menu_tip_seen;  // the start screen's one-time "how to open the menu" note was shown (first PLAY ever)
-    // cheats (runtime/ui/cheats.mm), applied every frame while a save is loaded
-    bool cheat_hearts;   // health kept full
-    bool cheat_ammo;     // bombs / arrows / magic powder kept full (for the bags Link owns)
-    bool cheat_rupees;   // rupees kept at 999
-    bool cheat_hookshot; // hookshot latches onto any surface (Gameplay tab; runtime/hle/hookshot.c; seeds made with it: always)
-    bool no_buff_drops;  // no Guardian Acorns / Pieces of Power (Gameplay tab; runtime/hle/qol.c; seeds made with it: always)
-    // difficulty (runtime/ui/difficulty.mm)
-    float diff_damage;   // damage taken multiplier (1 = normal)
-    bool diff_ohko;      // any hit kills
-    bool diff_hero;      // Hero Mode flag forced on in the loaded save (2x damage, no recovery hearts)
-    // cosmetics (runtime/ui/cosmetics.mm; applied live by runtime/nvn/texpatch.c), never part of a seed
-    int tunic;           // index into g_tunic_colours (0 = Default: the game's / the seed's own)
-    int hearts;          // index into g_heart_colours (0 = Default red)
-    char rando_seed[128];  // active randomizer seed (rando/<name>/), empty = vanilla
+    int prompts;         // PROMPTS_*: button glyphs (auto = dynamic by active input device): runtime/nvn/vulkan/prompt_swap.c
     bool dof_off;        // [XCDE] T183: skip the game's depth of field (xcde.ini depth_of_field = 0)
     bool vsync;          // [XCDE] FIFO presentation at 30 / 60 fps (xcde.ini vsync = 0/1, default 1)
     bool game_blur;      // [XCDE] the game's own AA / temporal AA / motion blur (lib_nx.ini; xcde.ini game_blur = 0/1)
@@ -120,7 +115,7 @@ typedef struct {
     bool cutscene_grass_same; // [XCDE] grass distance in cutscenes: false = capped at Original (a camera cut re-selects every grass
                               // patch in one frame: ~70 ms at Ultra), true = the grass_lod setting (xcde.ini cutscene_grass = original|same)
     bool cutscene_enemy_range_same; // [XCDE] enemy draw distance in cutscenes: false = Original (Ultra's extra enemies cost
-                                    // game-thread CPU), true = the enemy_range setting (xcde.ini cutscene_enemy_range = original|same)
+                                    // game-thread CPU), true = the actor_distance setting (xcde.ini cutscene_enemy_range = original|same)
     int gpu_index;       // Vulkan enumerated physical-device index; -1 = automatic (restart required)
     char gpu_uuid[33];   // [XCDE] T248: stable device UUID, empty = automatic/legacy index
     bool gpu_performance; // [XCDE] T251: opt-in lightweight preset
@@ -131,6 +126,7 @@ typedef struct {
     int gpu_gpl;         // GPU_GPL_*; explicit graphics-pipeline-library override, restart required
     int occlusion;       // OCCL_*; occlusion-culling override (restart): auto = on, GitHub #14
     int grass_lod;       // [XCDE] GRASS_*: grass draw distance, applied on the next guest foliage pass (no restart)
+    int environment_draw_distance;  // Percent. Published separately for the guest renderer.
     GraphicsOptions graphics;  // [XCDE] T-GRAPHICS-SCALABILITY: 0 = original everywhere; most apply live
     bool gpu_memory_budget; // use VK_EXT_memory_budget when exposed; informational allocator support
     bool input_rumble;   // [XCDE] hand rumble through to SDL when the game vibrates (hid cmds 201+hid_set.c)
@@ -144,20 +140,22 @@ typedef struct {
     int hdr_saturation_percent;
     int hdr_gamma_percent;
     // [XCDE] Optional gameplay cheats (ported from Monado II; runtime/cheats_options.h): each off by default, live from F1.
-    bool cheat_damage_dealt, cheat_damage_received, cheat_exp, cheat_ap, cheat_sp, cheat_gold, cheat_enemy_health;
+    bool cheat_damage_dealt, cheat_damage_received, cheat_exp, cheat_ap, cheat_sp, cheat_gold, cheat_enemy_health, cheat_party_affinity;
     int cheat_damage_dealt_percent, cheat_damage_received_percent, cheat_exp_percent, cheat_ap_percent,
         cheat_sp_percent, cheat_gold_percent, cheat_enemy_health_percent;  // 100 = 1.00x (0..2000; enemy health 10..2000)
+    bool cheat_quest_material_drops;
+    int cheat_quest_material_drops_percent;  // 100..2000, increase only
+    int cheat_party_affinity_percent;  // 100..2000, increase only
     bool cheat_no_fall_damage;
     bool cheat_high_jump; // [XCDE] T276: 8x jump height through the native jump impulse (runtime/hle/cheats_combat.c)
     bool camera_follow_jump; // [XCDE] T276: the field camera rises with the controlled character's jump (runtime/hle/party.c)
+    bool auto_loot_enemy_drops; // [XCDE] GH-368: automatically collect defeated enemies' drops without spawning 3D chests
+    bool suppress_loot_notifications; // [XCDE] GH-368: silently collect enemy chest drops without blocking popup (falls back when bag full)
+    bool overflow_inventory_stash; // [XCDE] GH-379: store overflow crystals, gems, and equipment in a per-save stash with auto-refill
     bool quickstep_slot; // [XCDE] dedicated character-owned Quick Step gem slot (Monado II port, runtime/hle/quickstep_*.c), opt-in
     bool save_slots_99;  // [XCDE] 99 manual save slots (Monado II port, runtime/hle/expanded_saves.c): false = the native three + autosave
     bool skip_launcher;  // [XCDE] Launch the game directly instead of the launcher (xcde.ini skip_launcher)
 } Settings;
-
-enum { N_TUNIC_COLOURS = 13, N_HEART_COLOURS = 9 };
-extern const char *const g_tunic_colours[N_TUNIC_COLOURS];
-extern const char *const g_heart_colours[N_HEART_COLOURS];
 
 extern Settings g_settings;
 // [XCDE] What "Automatic" resolved to on this GPU (runtime/upscaler_policy.h, set once the Vulkan device exists;
@@ -169,6 +167,9 @@ void settings_load(void);
 void settings_save(void);
 bool settings_read_game_dump(char *out, size_t cap);  // [XCDE] remembered dump folder/package from xcde.ini (game_dump)
 int settings_mod_priority(const char *name);  // [XCDE] lower index = applied earlier; later wins on conflict
+bool settings_mod_enabled(const char *name);  // [XCDE] xcde.ini mod_<name> (a folder not listed is on)
+void settings_mod_set(const char *name, bool on);                // [XCDE] F1 Mods tab; applies at the next start
+void settings_mod_order_set(const char *const *names, int n);   // [XCDE] replaces mod_order (load order)
 // The language code to serve the game ("es", "en-US", ...): the setting, or the host locale for LANG_AUTO
 const char *settings_language(void);
 // That code's name for the menu ("Spanish")

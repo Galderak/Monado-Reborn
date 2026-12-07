@@ -165,7 +165,7 @@ static TexBackend *post_image_format(int i, uint32_t w, uint32_t h, VkFormat for
                                 .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-        VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, NULL));
+        vkm_image_must(&ci, &ai, "post-processing target", &d->image, &d->mem, NULL);
         d->format = format; d->width = w; d->height = h; d->depth = 1; d->layers = 1; d->levels = 1;
         d->samples = 1; d->aspect = VK_IMAGE_ASPECT_COLOR_BIT; d->base_type = VK_IMAGE_VIEW_TYPE_2D;
         vk_image_init_layout(vk_cmd(), d->image, d->aspect);
@@ -200,7 +200,7 @@ static VkImageView smaa_lut(int i) {
                                 .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
                                 .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-        VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, NULL));
+        vkm_image_must(&ci, &ai, "SMAA lookup texture", &d->image, &d->mem, NULL);
         d->format = f; d->width = w; d->height = h; d->depth = 1; d->layers = 1; d->levels = 1;
         d->samples = 1; d->aspect = VK_IMAGE_ASPECT_COLOR_BIT; d->base_type = VK_IMAGE_VIEW_TYPE_2D;
         VkCommandBuffer cb = vk_cmd();
@@ -780,7 +780,8 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
             fsr = ow > b->width + 1 || oh > b->height + 1;
         }
     }
-    if (!smaa && !fsr) {
+    bool down = !tmp_on && !fsr && (b->width > ow + 1 || b->height > oh + 1);
+    if (!smaa && !fsr && !down) {
         if (b->cur_layout != VK_IMAGE_LAYOUT_GENERAL) {
             vk_frame_suspend();
             vk_tex_transition(cb, b, VK_IMAGE_LAYOUT_GENERAL);
@@ -790,6 +791,26 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
     }
     vk_frame_suspend();
     vk_tex_transition(cb, b, VK_IMAGE_LAYOUT_GENERAL);
+    if (down) {  // [XCDE] SSAA / supersampled downsample: separable Lanczos-2 with anti-ringing
+        uint32_t cw = b->width, ch = b->height;
+        bool hpq = pq && vk_hdr_precision_supported();
+        vk_gp_mark(cb, "post: ssaa_down %ux%u -> %ux%u", cw, ch, ow, oh);
+        if (cw > ow + 1) {
+            TexBackend *h = post_pq_image(3, ow, ch, hpq);
+            float ph[8] = {1.0f, 0.0f, (float)cw / (float)ow, 0.0f, (float)cw, (float)ch, (float)ow, (float)ch};
+            post_pass(cb, "ssaa_down.frag", &v, 1, h, ph, false);
+            v = post_view(h);
+            cw = ow;
+        }
+        if (ch > oh + 1) {
+            TexBackend *vd = post_pq_image(4, cw, oh, hpq);
+            float pv[8] = {0.0f, 1.0f, (float)ch / (float)oh, 0.0f, (float)cw, (float)ch, (float)cw, (float)oh};
+            post_pass(cb, "ssaa_down.frag", &v, 1, vd, pv, false);
+            v = post_view(vd);
+            ch = oh;
+        }
+        upscaled = true;
+    }
     if (fsr) {
         vk_gp_mark(cb, "post: fsr1_easu %ux%u -> %ux%u", b->width, b->height, ow, oh);
         float iw = (float)b->width, ih = (float)b->height;
@@ -830,11 +851,11 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
     vk_frame_resume();
     {
         static uint32_t piw, pih, pow_, poh;
-        static int psm = -1, pfs = -1, pup = -1;
-        if (b->width != piw || b->height != pih || ow != pow_ || oh != poh || smaa != psm || fsr != pfs || (upscaled ? 1 : 0) != pup)
-            LOG("[post] %ux%u -> %s%s%ux%u\n", b->width, b->height, fsr ? "fsr1 " : upscaled ? "upscaled " : "",
-                smaa ? "smaa " : "", ow, oh);  // [XCDE] v12 #29: the order is the chain: upscaler first, SMAA after it
-        piw = b->width; pih = b->height; pow_ = ow; poh = oh; psm = smaa; pfs = fsr; pup = upscaled ? 1 : 0;
+        static int psm = -1, pfs = -1, pdn = -1, pup = -1;
+        if (b->width != piw || b->height != pih || ow != pow_ || oh != poh || smaa != psm || fsr != pfs || down != pdn || (upscaled ? 1 : 0) != pup)
+            LOG("[post] %ux%u -> %s%s%ux%u\n", b->width, b->height, fsr ? "fsr1 " : down ? "ssaa " : upscaled ? "upscaled " : "",
+                smaa ? "smaa " : "", ow, oh);  // [XCDE] v12 #29: the order is the chain: upscaler/downsample first, SMAA after it
+        piw = b->width; pih = b->height; pow_ = ow; poh = oh; psm = smaa; pfs = fsr; pdn = down; pup = upscaled ? 1 : 0;
     }
     return v;
 }
@@ -1022,7 +1043,7 @@ void renderer_save_texture_tex(TexBackend *b, const char *path) {
                             .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
                             .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-    VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &img, &mem, NULL));
+    vkm_image_must(&ci, &ai, "screenshot target", &img, &mem, NULL);
     VkCommandBuffer cb = vk_cmd();
     vk_full_barrier(cb);
     vk_image_init_layout(cb, img, VK_IMAGE_ASPECT_COLOR_BIT);

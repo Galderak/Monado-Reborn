@@ -29,6 +29,7 @@
 #include "../../runtime/ui/theme.h"
 #include "../../runtime/ui/quality_controls.h"
 #include "../../runtime/ui/cheats_controls.h"  // [XCDE] cheats: the same controls as the F1 menu
+#include "../../runtime/ui/mod_conflicts.h"   // [XCDE] files two enabled mods both ship (also the F1 Mods tab)
 #include "../../runtime/cheats_options.h"      // [XCDE] cheats: shared xcde.ini parsing (xcde_cheat_enabled...)
 #include "../../runtime/ui_scale.h"  // GitHub #121
 #include "../../runtime/window_size.h"  // [XCDE] window size presets, shared with the F1 menu
@@ -37,6 +38,7 @@
 #include "../../runtime/graphics_options.h"
 #include "../../runtime/audio_options.h"  // [XCDE] audio output channel policy (auto / stereo / 5.1)
 #include "../../runtime/hotkeys.h"        // [XCDE] customizable overlay / party / screenshot / HUD hotkeys
+#include "../../runtime/dpad_actions.h"   // [XCDE] GitHub #375: customizable Left/Right D-pad actions during exploration
 #include "../../runtime/key_names.h"      // [XCDE] RecompLauncher's key names (bind_keys_ lines)
 #include "update_check.h"  // GitHub #119
 
@@ -262,6 +264,7 @@ struct Cfg {
     int gpu_profile = 0, gpu_gpl = -1;
     int occlusion = -1;     // [XCDE] -1 automatic (on), 0 off, 1 on (xcde.ini occlusion)
     int grass_lod = GRASS_DEFAULT;  // [XCDE] grass draw distance preset (xcde.ini grass_lod)
+    int environment_draw_distance = 100;
     GraphicsOptions graphics = gfx_defaults();  // [XCDE] graphics options (xcde.ini keys in graphics_options.h)
     bool gpu_memory_budget = true, gpu_performance = false;
     bool fullscreen = false;
@@ -269,13 +272,14 @@ struct Cfg {
     int display_index = -1;
     int aspect = ASPECT_UNLOCKED;
     int ui_scale = 100;     // GitHub #121: HUD size in % (50..100), runtime/ui_scale.h
+    bool hud_screen_edges = false;  // Placement is edited in the in-game HUD Scaling menu.
     int win_w = 1280, win_h = 720;  // window size (xcde.ini "window = WxH"); preserves custom sizes
     int res = 0;            // index into k_res
     int upscaler = 1;       // 0 bilinear, 1 FSR 1, 2 FSR 3.1, 3 DLSS
     float sharpness = -1.0f;  // [XCDE] RCAS strength 0..1; < 0: each upscaler's default (xcde.ini upscale_sharpness)
     int uquality = 1;       // FSR 3 / DLSS: 0 native AA, 1 quality, 2 balanced, 3 performance, 4 ultra performance
     bool frame_gen = false;
-    bool smaa = false;
+    int antialias = AA_OFF;
     bool dof = true;        // the game's depth of field (T183)
     bool game_blur = false; // the game's own AA / temporal AA / motion blur (lib_nx.ini); off by default
     bool taa = false;       // the game's temporal AA alone (lib_nx.ini tmaa; false removes only it); off by default
@@ -290,9 +294,12 @@ struct Cfg {
     int cutscenes = 0;      // T224: 0 at the FPS setting, 1 at 30 (xcde.ini cutscenes = same | 30)
     bool cut_fg = false;    // T224: cutscenes at 30 + frame generation, gameplay without it (xcde.ini cutscenes = 30fg)
     bool party_switch = false;  // party mod: switch the controlled character (F2 / L2 + L1 / R1), runtime/hle/party.c
+    int dpad_left_action = XCDE_DPAD_ACTION_NONE;   // [XCDE] GitHub #375: D-pad Left during exploration
+    int dpad_right_action = XCDE_DPAD_ACTION_NONE;  // [XCDE] GitHub #375: D-pad Right during exploration
     bool quickstep_slot = false; // dedicated Quick Step gem slot (Monado II port), runtime/hle/quickstep_*.c
     bool save_slots_99 = true;   // 99 manual save slots (Monado II port), runtime/hle/expanded_saves.c; false = native
     float run_speed = 1.0f;     // GitHub #100: player movement multiplier (1, 1.5, 2), runtime/hle/party.c
+    bool run_speed_combat_default = false; // GitHub #365: keep 1x movement speed during combat
     Settings cheats = {};       // [XCDE] Monado II cheats: only the cheat_* fields are used; the controls, keys and
                                 // validation are the game's (runtime/cheats_options.h)
     bool show_fps = false;
@@ -484,14 +491,14 @@ static const char *const k_en[][2] = {
      "Se guarda con cada partida (en una carpeta oculta junto a la partida). Actívalo antes de jugar.",
      "Each character gets an extra slot just for a Quick Step gem you already own.\n"
      "It is saved with each save file (in a hidden folder beside it). Turn it on before playing."},
-    {"Automático (el mando conectado; sin mando, teclado)", "Automatic (the connected controller; without one, keyboard)"},
+    {"Automático (dinámico: mando / teclado)", "Automatic (dynamic: controller / keyboard)"},
     {"Teclado (las teclas asignadas)", "Keyboard (the bound keys)"}, {"Iconos de botones", "Button icons"},
     {"Falta el pack: descarga \"%s\" de GameBanana y pon su carpeta romfs en mods\\%s",
      "Pack missing: download \"%s\" from GameBanana and put its romfs folder in mods\\%s"},
-    {"Xbox / PlayStation: packs de iconos de CompC (GameBanana). Teclado: el juego dibuja en cada\n"
-     "icono la tecla asignada a ese botón (también ratón). Se aplica al iniciar el juego.",
-     "Xbox / PlayStation: CompC's icon packs (GameBanana). Keyboard: the game draws on each icon\n"
-     "the key bound to that button (mouse too). Applied when the game starts."},
+    {"Automático cambia los iconos al instante al alternar entre mando y teclado/ratón.\n"
+     "Switch, Xbox, PlayStation y Teclado se generan integrados (los packs en mods/icons_* siguen teniendo prioridad).",
+     "Automatic switches icons live whenever you alternate between controller and keyboard/mouse.\n"
+     "Switch, Xbox, PlayStation and Keyboard prompts are built in (custom packs in mods/icons_* still take priority)."},
     {"Manteniendo el botón derecho", "Holding the right button"}, {"Siempre", "Always"},
     {"Cámara con el ratón", "Mouse camera"},
     {"Siempre: el ratón mueve la cámara directamente y el cursor queda oculto dentro del juego.\n"
@@ -789,7 +796,8 @@ static void load() {
     g.cheats = {};
     g.cheats.cheat_damage_dealt_percent = g.cheats.cheat_damage_received_percent = g.cheats.cheat_exp_percent =
         g.cheats.cheat_ap_percent = g.cheats.cheat_sp_percent = g.cheats.cheat_gold_percent =
-        g.cheats.cheat_enemy_health_percent = 100;
+        g.cheats.cheat_enemy_health_percent = g.cheats.cheat_quest_material_drops_percent =
+        g.cheats.cheat_party_affinity_percent = 100;
     for (int i = 0; i < NPAD; i++) g.pad[i] = k_def_pad[i];
     for (int i = 0; i < NACT; i++) g.key[i] = k_def_key[i], g.key2[i] = k_def_key2[i];
     FILE *f = xcde_utf8_fopen(path("xcde.ini").c_str(), "r");
@@ -812,6 +820,7 @@ static void load() {
         else if (!strcmp(k, "fullscreen_mode")) g.fullscreen_mode = !strcmp(v, "exclusive") ? FULLSCREEN_EXCLUSIVE : FULLSCREEN_BORDERLESS;
         else if (!strcmp(k, "display_index")) g.display_index = std::clamp(atoi(v), -1, 15);
         else if (!strcmp(k, "aspect")) g.aspect = !strcmp(v, "original") ? ASPECT_ORIGINAL : ASPECT_UNLOCKED;
+        else if (!strcmp(k, "hud_screen_edges")) g.hud_screen_edges = !strcmp(v, "1");
         else if (!strcmp(k, "ui_scale")) g.ui_scale = ui_scale_percent(atoi(v));
         else if (!strcmp(k, "window")) {
             int w, h;
@@ -828,7 +837,7 @@ static void load() {
             g.sharpness = x < 0.0f ? -1.0f : x > 1.0f ? 1.0f : x;
         }
         else if (!strcmp(k, "frame_gen")) g.frame_gen = atoi(v) != 0;
-        else if (!strcmp(k, "antialias")) g.smaa = !strcmp(v, "smaa");
+        else if (!strcmp(k, "antialias")) g.antialias = xcde_aa_parse(v);
         else if (!strcmp(k, "depth_of_field")) g.dof = atoi(v) != 0;
         else if (!strcmp(k, "game_blur")) g.game_blur = atoi(v) != 0;
         else if (!strcmp(k, "taa")) g.taa = atoi(v) != 0;
@@ -842,9 +851,12 @@ static void load() {
         else if (!strcmp(k, "vsync")) g.vsync = atoi(v) != 0;
         else if (!strcmp(k, "cutscenes")) { g.cutscenes = !strcmp(v, "30") || !strcmp(v, "30fg") ? 1 : 0; g.cut_fg = !strcmp(v, "30fg"); }
         else if (!strcmp(k, "party_switch")) g.party_switch = atoi(v) != 0;
+        else if (!strcmp(k, "dpad_left_action")) g.dpad_left_action = xcde_dpad_action_parse(v);    // [XCDE] GitHub #375
+        else if (!strcmp(k, "dpad_right_action")) g.dpad_right_action = xcde_dpad_action_parse(v);  // [XCDE] GitHub #375
         else if (!strcmp(k, "quickstep_slot")) g.quickstep_slot = !strcmp(v, "1") || !strcmp(v, "true");
         else if (!strcmp(k, "save_slots_99")) g.save_slots_99 = !strcmp(v, "1") || !strcmp(v, "true");
         else if (!strcmp(k, "run_speed")) { float x = (float)atof(v); g.run_speed = x < 1.0f ? 1.0f : x > 2.0f ? 2.0f : x; }
+        else if (!strcmp(k, "run_speed_combat_default")) g.run_speed_combat_default = xcde_cheat_enabled(v);  // [XCDE] GitHub #365
         // [XCDE] Monado II cheats: the same keys and value rules as the game (runtime/host/settings_ini.c)
 #define LOAD_CHEAT(name, minimum) \
         else if (!strcmp(k, "cheat_" #name)) g.cheats.cheat_##name = xcde_cheat_enabled(v); \
@@ -854,6 +866,9 @@ static void load() {
         else if (!strcmp(k, "cheat_no_fall_damage")) g.cheats.cheat_no_fall_damage = xcde_cheat_enabled(v);
         else if (!strcmp(k, "cheat_high_jump")) g.cheats.cheat_high_jump = xcde_cheat_enabled(v);  // [XCDE] T276
         else if (!strcmp(k, "camera_follow_jump")) g.cheats.camera_follow_jump = xcde_cheat_enabled(v);  // [XCDE] T276: camera follows jumps
+        else if (!strcmp(k, "auto_loot_enemy_drops")) g.cheats.auto_loot_enemy_drops = xcde_cheat_enabled(v);  // [XCDE] GH-368
+        else if (!strcmp(k, "suppress_loot_notifications")) g.cheats.suppress_loot_notifications = xcde_cheat_enabled(v);  // [XCDE] GH-368
+        else if (!strcmp(k, "overflow_inventory_stash")) g.cheats.overflow_inventory_stash = xcde_cheat_enabled(v);  // [XCDE] GH-379
         else if (!strcmp(k, "show_fps")) g.show_fps = atoi(v) != 0;
         else if (!strcmp(k, "vulkan_api")) g.vulkan_api = !strcmp(v, "1.2") ? 12 : !strcmp(v, "1.3") ? 13 : !strcmp(v, "1.4") ? 14 : 0;
         else if (!strcmp(k, "fps_overlay")) g.fps_overlay = atoi(v) != 0;
@@ -866,6 +881,7 @@ static void load() {
         else if (!strcmp(k, "gpu_gpl")) g.gpu_gpl = !strcmp(v, "on") ? 1 : !strcmp(v, "off") ? 0 : -1;
         else if (!strcmp(k, "gpu_memory_budget")) g.gpu_memory_budget = atoi(v) != 0;
         else if (!strcmp(k, "occlusion")) g.occlusion = !strcmp(v, "on") ? 1 : !strcmp(v, "off") ? 0 : -1;
+        else if (!strcmp(k, "environment_draw_distance")) g.environment_draw_distance = xcde_environment_distance_parse(v);
         else if (!strcmp(k, "grass_lod")) g.grass_lod = grass_lod_parse(v);
         else if (!strcmp(k, "rumble")) g.rumble = atoi(v) != 0;
         else if (gfx_load_key(&g.graphics, k, v)) {}  // [XCDE]
@@ -942,14 +958,16 @@ static bool save() {
         g.gpu_uuid, g.gpu_index, g.gpu_profile ? "compatibility" : "auto", g.gpu_gpl < 0 ? "auto" : g.gpu_gpl ? "on" : "off",
         g.gpu_memory_budget, xcde_quality_name(g.quality_preset));
     fprintf(f, "occlusion = %s\n", g.occlusion == 1 ? "on" : g.occlusion == 0 ? "off" : "auto");
+    fprintf(f, "environment_draw_distance = %d\n", g.environment_draw_distance);
     fprintf(f, "grass_lod = %s\n", grass_lod_ini[grass_lod_valid(g.grass_lod)]);
     gfx_save(f, &g.graphics);  // [XCDE]
     fprintf(f,"low_memory = %d\ndynamic_min_height = %d\ndynamic_max_height = %d\neffects_off = %u\n",g.gpu_performance,g.dynamic_min_height,g.dynamic_max_height,g.effects_off);
     fprintf(f, "fullscreen = %d\nfullscreen_mode = %s\ndisplay_index = %d\nwindow = %dx%d\nresolution = %s\nupscaler = %s\nantialias = %s\nshow_fps = %d\n",
             g.fullscreen, g.fullscreen_mode == FULLSCREEN_EXCLUSIVE ? "exclusive" : "borderless", g.display_index,
-            g.win_w, g.win_h, k_res_ini[g.res], g.upscaler_auto ? "auto" : k_ups_ini[g.upscaler], g.smaa ? "smaa" : "off", g.show_fps);
+            g.win_w, g.win_h, k_res_ini[g.res], g.upscaler_auto ? "auto" : k_ups_ini[g.upscaler], xcde_aa_ini_name(g.antialias), g.show_fps);
     fprintf(f, "aspect = %s\n", g.aspect == ASPECT_ORIGINAL ? "original" : "auto");
     fprintf(f, "ui_scale = %d\n", ui_scale_percent(g.ui_scale));
+    fprintf(f, "hud_screen_edges = %d\n", g.hud_screen_edges);
     fprintf(f, "vulkan_api = %s\nfps_overlay = %d\n", g.vulkan_api == 12 ? "1.2" : g.vulkan_api == 13 ? "1.3" : g.vulkan_api == 14 ? "1.4" : "auto", g.fps_overlay);
     fprintf(f, "fps_overlay_style = %s\n", g.fps_overlay_style == 1 ? "simple" : "detailed");
     fprintf(f, "fps_overlay_scale = %d\nfps_overlay_position = %s\n", perf_overlay_scale_percent(g.fps_overlay_scale),
@@ -967,10 +985,14 @@ static bool save() {
     fprintf(f, "vsync = %d\n", g.vsync);
     fprintf(f, "cutscenes = %s\n", g.cut_fg ? "30fg" : g.cutscenes ? "30" : "same");
     fprintf(f, "party_switch = %d\n", g.party_switch);
+    fprintf(f, "dpad_left_action = %s\ndpad_right_action = %s\n",
+            xcde_dpad_action_ini_name(g.dpad_left_action),
+            xcde_dpad_action_ini_name(g.dpad_right_action));  // [XCDE] GitHub #375
     fprintf(f, "quickstep_slot = %d\n", g.quickstep_slot);
     fprintf(f, "save_slots_99 = %d\n", g.save_slots_99);
     fprintf(f, "skip_launcher = %d\n", g.skip_launcher);
     fprintf(f, "run_speed = %.2f\n", g.run_speed);
+    fprintf(f, "run_speed_combat_default = %d\n", g.run_speed_combat_default);  // [XCDE] GitHub #365
     // [XCDE] Monado II cheats: out-of-range multipliers are written as 1.00x, as the game does (settings_ini.c)
 #define SAVE_CHEAT(name, minimum) fprintf(f, "cheat_" #name " = %d\ncheat_" #name "_percent = %d\n", \
         g.cheats.cheat_##name, xcde_cheat_percent_bound(g.cheats.cheat_##name##_percent, minimum));
@@ -979,6 +1001,9 @@ static bool save() {
     fprintf(f, "cheat_no_fall_damage = %d\n", g.cheats.cheat_no_fall_damage);
     fprintf(f, "cheat_high_jump = %d\n", g.cheats.cheat_high_jump);  // [XCDE] T276: jump height x8
     fprintf(f, "camera_follow_jump = %d\n", g.cheats.camera_follow_jump);  // [XCDE] T276: camera follows jumps
+    fprintf(f, "auto_loot_enemy_drops = %d\n", g.cheats.auto_loot_enemy_drops);  // [XCDE] GH-368
+    fprintf(f, "suppress_loot_notifications = %d\n", g.cheats.suppress_loot_notifications);  // [XCDE] GH-368
+    fprintf(f, "overflow_inventory_stash = %d\n", g.cheats.overflow_inventory_stash);  // [XCDE] GH-379
     fprintf(f, "volume = %d\naudio_channels = %s\naudio_device = %s\nmute_unfocused = %d\nbg_fps = %d\nmovie_audio = %d\nlanguage = %s\n",
             g.volume, audio_out_ini[audio_out_valid(g.audio_channels)], g.audio_device, g.mute_unfocused, g.bg_fps, g.movie_audio, k_lang_ini[g.lang]);
     fprintf(f, "hotkey_menu = %s\nmenu_pad_combo = %d\nhotkey_party = %s\nhotkey_screenshot = %s\nhotkey_hud_config = %s\nhotkey_hud = %s\n",
@@ -1881,7 +1906,7 @@ static Settings quality_settings() {
     static const int upscalers[]={UPSCALE_BILINEAR,UPSCALE_FSR1,UPSCALE_FSR3,UPSCALE_DLSS,UPSCALE_FSR4_LITE};
     v.quality_preset=g.quality_preset; v.gpu_performance=g.gpu_performance;
     v.res_mode=resolutions[std::clamp(g.res,0,7)]; v.upscaler=upscalers[std::clamp(g.upscaler,0,4)];
-    v.upscaler_auto=g.upscaler_auto; v.antialias=g.smaa ? AA_SMAA : AA_OFF;
+    v.upscaler_auto=g.upscaler_auto; v.antialias=xcde_aa_valid(g.antialias);
     v.upscale_quality=g.uquality;
     v.dof_off=!g.dof; v.game_blur=g.game_blur; v.taa_off=!g.taa; v.frame_gen=g.frame_gen;
     v.dynamic_min_height=g.dynamic_min_height; v.dynamic_max_height=g.dynamic_max_height;
@@ -1896,7 +1921,7 @@ static void quality_from_settings(const Settings &v) {
     for (int i=0;i<5;i++) if (upscalers[i]==v.upscaler) g.upscaler=i;
     g.fps=xcde_fps_clamp(v.fps); g.fps_limiter=xcde_fps_limiter_valid(v.fps_limiter);
     g.quality_preset=v.quality_preset; g.gpu_performance=v.gpu_performance;
-    g.upscaler_auto=v.upscaler_auto; g.smaa=v.antialias==AA_SMAA;
+    g.upscaler_auto=v.upscaler_auto; g.antialias=xcde_aa_valid(v.antialias);
     g.uquality=v.upscale_quality;
     g.dof=!v.dof_off; g.game_blur=v.game_blur; g.taa=!v.taa_off; g.frame_gen=v.frame_gen;
     g.dynamic_min_height=v.dynamic_min_height; g.dynamic_max_height=v.dynamic_max_height; g.effects_off=v.effects_off;
@@ -2324,6 +2349,9 @@ static void tab_diagnostics() {
     ImGui::SeparatorText(T("Variables de entorno"));
     ImGui::TextWrapped("%s", T("Se pasan al juego al iniciar. Ejemplo: XCDE_RSC_PIXEL=1 (se aplica la próxima vez que pulses JUGAR)."));
     ImGui::TextDisabled("%s", T("Se guardan en xcde_env.ini (también puedes editarlas ahí). El juego también las lee al iniciarse sin el lanzador (un acceso directo de Steam)."));
+    ImGui::TextWrapped("%s", en
+        ? "Grass optimizations are enabled by default. Set XCDE_FOLIAGE_BLOCK_REUSE, XCDE_FOLIAGE_CELL_BULK, or XCDE_FOLIAGE_BATCH to 0 to disable the corresponding optimization."
+        : "Las optimizaciones de la hierba están activadas por defecto. Pon XCDE_FOLIAGE_BLOCK_REUSE, XCDE_FOLIAGE_CELL_BULK o XCDE_FOLIAGE_BATCH a 0 para desactivar la optimización correspondiente.");
     int focus_row = -1;  // (an existing blank row is reused instead of adding another one)
     bool env_changed = false;
     ImGui::BeginDisabled(g.nenv >= NENV);
@@ -2608,7 +2636,16 @@ static void tab_graphics() {
     // [XCDE] One place per option, grouped as in Monado-Reborn: anti-aliasing, shadows, detail, effects, indicators.
     const bool en = g.ui_lang != 0;
     ImGui::SeparatorText("Antialiasing");
-    ImGui::Checkbox(T("Antialiasing SMAA"), &g.smaa);
+    {
+        static const char *aa_es[] = {"Desactivado", "SMAA", "SSAA 1,5x (2,25x p\xC3\xADxeles)", "SSAA 2x (4x p\xC3\xADxeles)"};
+        static const char *aa_en[] = {"Off", "SMAA", "SSAA 1.5x (2.25x pixels)", "SSAA 2x (4x pixels)"};
+        g.antialias = xcde_aa_valid(g.antialias);
+        ImGui::SetNextItemWidth(320 * g_scale);
+        monado_combo(en ? "Anti-aliasing" : "Antialiasing", &g.antialias, en ? aa_en : aa_es, AA_COUNT);
+        ImGui::SetItemTooltip("%s", en
+            ? "SMAA: lightweight edge smoothing.\nSSAA 1.5x / 2x: renders above display resolution and downsamples with Lanczos-2\n(sharpest image, no temporal blur, high GPU cost; overrides FSR 3 / FSR 4 / DLSS)."
+            : "SMAA: suavizado ligero de bordes.\nSSAA 1,5x / 2x: renderiza por encima de la resoluci\xC3\xB3n de pantalla y reduce con Lanczos-2\n(imagen m\xC3\xA1s n\xC3\xADtida, sin emborronado temporal, alto coste de GPU; sustituye a FSR 3 / FSR 4 / DLSS).");
+    }
     ImGui::Checkbox(T("Antialiasing y desenfoque de movimiento del juego"), &g.game_blur);
     ImGui::SetItemTooltip("%s", T("El antialiasing temporal (TMAA), el desenfoque de movimiento y el del pelo que el juego\n"
                           "aplica para los 720p de la Switch: a 1080p o más suavizan toda la imagen.\n"
@@ -2618,12 +2655,29 @@ static void tab_graphics() {
     ImGui::SeparatorText(en ? "Shadows" : "Sombras");
     monado_gfx_group(&g.graphics, gfx_ui_shadows, en, 260 * g_scale);
     ImGui::SeparatorText(en ? "Detail" : "Detalle");
-    g.grass_lod = grass_lod_valid(g.grass_lod);  // [XCDE] grass draw distance (also live in F1)
-    monado_combo(g.ui_lang ? "Grass distance" : "Distancia de la hierba", &g.grass_lod,
-                 g.ui_lang ? grass_lod_labels : grass_lod_labels_es, GRASS_PRESET_COUNT);
-    ImGui::SetItemTooltip("%s", g.ui_lang
-        ? "Keeps grass visible farther away. Higher settings cost FPS. Original keeps High's nearby detail at the original distance; Low halves reach. Ultra (3x) draws much more grass and is the maximum. Also live in F1."
-        : "Mantiene la hierba visible más lejos. Los valores altos cuestan FPS. Original conserva el detalle cercano de Alta a la distancia original; Baja reduce el alcance a la mitad. Ultra (3x) dibuja mucha más hierba y es el máximo. También en vivo en F1.");
+    g.grass_lod = grass_lod_valid(g.grass_lod);
+    const char *const *grass_labels = en ? grass_lod_labels : grass_lod_labels_es;
+    ImGui::SetNextItemWidth(260 * g_scale);
+    if (monado_begin_combo(en ? "Grass distance" : "Distancia de la hierba", grass_labels[g.grass_lod])) {
+        for (int i = 0; i < GRASS_PRESET_COUNT; ++i) {
+            if (grass_lod_retired(i)) continue;
+            if (ImGui::Selectable(grass_labels[i], i == g.grass_lod)) g.grass_lod = i;
+            if (i == g.grass_lod) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::SetItemTooltip("%s", en
+        ? "Scales grass, flowers, and other foliage. Higher settings increase rendering cost.\n"
+          "Above 4x the CPU work grows with the covered area (10x: 100 times Original): very CPU heavy."
+        : "Escala la distancia de la hierba, las flores y el resto de la vegetación. Los valores más altos aumentan el coste de renderizado.\n"
+          "Por encima de 4x el trabajo de la CPU crece con el área cubierta (10x: 100 veces Original): muy exigente para la CPU.");
+    ImGui::SetNextItemWidth(260 * g_scale);
+    ImGui::SliderInt(en ? "Environment Draw Distance" : "Distancia de dibujado del entorno",
+                     &g.environment_draw_distance, XCDE_DRAW_DISTANCE_MIN_PERCENT,
+                     XCDE_DRAW_DISTANCE_MAX_PERCENT, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+    ImGui::SetItemTooltip("%s", en
+        ? "Scales visibility and LOD transitions for environment props."
+        : "Escala la visibilidad y las transiciones LOD de los objetos del entorno.");
     monado_gfx_group(&g.graphics, gfx_ui_detail, en, 260 * g_scale);
     ImGui::SeparatorText(en ? "Effects" : "Efectos");
     ImGui::Checkbox(T("Profundidad de campo (desenfoque del juego)"), &g.dof);
@@ -2679,6 +2733,7 @@ static void tab_graphics() {
     if (g.quality_preset==preset_before && !xcde_quality_equal(before,xcde_quality_current(&editable))) g.quality_preset=QUALITY_CUSTOM;
     if (ImGui::Button(g.ui_lang ? "Restore graphics" : "Restaurar gráficos")) {
         xcde_quality_apply(&editable,QUALITY_BALANCED); quality_from_settings(editable);
+        g.environment_draw_distance = 100;
         g.sharpness = -1.0f;
     }
 
@@ -2716,16 +2771,12 @@ static void tab_controls() {
     ImGui::SetItemTooltip("%s", T("Activa el motor del mando cuando el juego manda vibración (por ejemplo en combate).\n"
                             "También se puede cambiar dentro del juego, en el menú, pestaña Controles."));
     {
-        static const char *ic_ui[] = {"Automático (el mando conectado; sin mando, teclado)", "Switch", "Xbox", "PlayStation",
+        static const char *ic_ui[] = {"Automático (dinámico: mando / teclado)", "Switch", "Xbox", "PlayStation",
                                       "Teclado (las teclas asignadas)"};
         ImGui::SetNextItemWidth(340 * g_scale);
         monado_combo(T("Iconos de botones"), &g.icons, TL(ic_ui, 5).p, 5);
-        int ic = icons_effective(g.icons);
-        if ((ic == 2 || ic == 3) && !exists((std::string("mods/") + k_icon_mod[ic - 2] + "/romfs").c_str()))  // (4: keyboard, no pack)
-            ImGui::TextColored(ImVec4(1, 0.6f, 0.2f, 1), T("Falta el pack: descarga \"%s\" de GameBanana y pon su carpeta romfs en mods\\%s"),
-                               ic == 2 ? "Xbox control layout" : "PS5 DualSense control layout", k_icon_mod[ic - 2]);
-        ImGui::SetItemTooltip("%s", T("Xbox / PlayStation: packs de iconos de CompC (GameBanana). Teclado: el juego dibuja en cada\n"
-                              "icono la tecla asignada a ese botón (también ratón). Se aplica al iniciar el juego."));
+        ImGui::SetItemTooltip("%s", T("Automático cambia los iconos al instante al alternar entre mando y teclado/ratón.\n"
+                              "Switch, Xbox, PlayStation y Teclado se generan integrados (los packs en mods/icons_* siguen teniendo prioridad)."));
     }
     {
         static const char *ml_ui[] = {"No", "Manteniendo el botón derecho", "Siempre"};
@@ -2745,6 +2796,24 @@ static void tab_controls() {
     ImGui::SliderInt(T("Zona muerta de los sticks (%)"), &g.stick_deadzone, 0, 30);
     ImGui::SetItemTooltip("%s", T("Para un mando con drift (el personaje o la cámara se mueven solos): esa parte del recorrido\n"
                           "del stick cuenta como centrada. 0 = sin cambios (el juego ya tiene la suya)."));
+    {
+        const bool en = g.ui_lang != 0;
+        const char *dp_labels[XCDE_DPAD_ACTION_COUNT];
+        for (int i = 0; i < XCDE_DPAD_ACTION_COUNT; i++) dp_labels[i] = xcde_dpad_action_label(i, en);
+        g.dpad_left_action = xcde_dpad_action_valid(g.dpad_left_action);
+        g.dpad_right_action = xcde_dpad_action_valid(g.dpad_right_action);
+        ImGui::SetNextItemWidth(240 * g_scale);
+        monado_combo(en ? "Exploration D-pad Left" : "Cruceta izquierda (exploración)", &g.dpad_left_action, dp_labels, XCDE_DPAD_ACTION_COUNT);
+        ImGui::SetItemTooltip("%s", en
+            ? "Action triggered by pressing D-pad Left during normal field exploration (e.g. Change Time).\nBattle Arts navigation, menus, and L/R/ZL/ZR combos stay unchanged."
+            : "Acción al pulsar Cruceta izquierda durante la exploración en el campo (p. ej. Cambiar hora).\nLa navegación de artes en combate, menús y combos con L/R/ZL/ZR no cambian.");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(240 * g_scale);
+        monado_combo(en ? "Exploration D-pad Right" : "Cruceta derecha (exploración)", &g.dpad_right_action, dp_labels, XCDE_DPAD_ACTION_COUNT);
+        ImGui::SetItemTooltip("%s", en
+            ? "Action triggered by pressing D-pad Right during normal field exploration (e.g. Change Time).\nBattle Arts navigation, menus, and L/R/ZL/ZR combos stay unchanged."
+            : "Acción al pulsar Cruceta derecha durante la exploración en el campo (p. ej. Cambiar hora).\nLa navegación de artes en combate, menús y combos con L/R/ZL/ZR no cambian.");
+    }
     if (ImGui::CollapsingHeader(g.ui_lang ? "Overlay, Party Switch, Screenshot & HUD Hotkeys" : "Atajos de menú, cambio de personaje, captura y HUD")) {
         auto hk_combo = [](const char *label, int *sc, int fb, bool allow_none, bool en) {
             ImGui::SetNextItemWidth(180 * g_scale);
@@ -2830,6 +2899,12 @@ static void tab_cheats() {
     ImGui::SetItemTooltip("%s", T("Multiplica la velocidad del personaje controlado (también en combate). El juego sigue\n"
                             "resolviendo el suelo y las colisiones; las animaciones mantienen su ritmo original.\n"
                             "También se puede cambiar dentro del juego, en el menú, pestaña Trucos."));
+    ImGui::BeginDisabled(g.run_speed <= 1.0f);
+    ImGui::Checkbox(g.ui_lang ? "Default speed during combat" : "Velocidad normal en combate", &g.run_speed_combat_default);
+    ImGui::SetItemTooltip("%s", g.ui_lang
+        ? "Uses the game's normal (x1) movement speed during combat while keeping the run speed multiplier in the field."
+        : "Usa la velocidad normal (x1) del juego durante el combate manteniendo el multiplicador de velocidad al explorar.");
+    ImGui::EndDisabled();
     // [XCDE] Monado II cheats, with the F1 menu's own controls (runtime/ui/cheats_controls.h): Combat, Rewards and
     // Exploration. live = false: the game is not running, so they apply at the next launch.
     monado_cheat_controls(&g.cheats, g.ui_lang != 0);
@@ -2855,9 +2930,10 @@ static void scan_mods() {
     std::vector<Mod> found;
 #ifndef _WIN32
     for (const std::string &name : list_dir("mods", "*")) {
-        SDL_PathInfo pi;
-        if (name[0] == '.' || !SDL_GetPathInfo(path(("mods/" + name + "/romfs").c_str()).c_str(), &pi) ||
-            pi.type != SDL_PATHTYPE_DIRECTORY) continue;
+        SDL_PathInfo pi, pb;  // [XCDE] romfs/ files and/or bdat/ patches (runtime/services/bdat_patch.h)
+        const bool has_romfs = SDL_GetPathInfo(path(("mods/" + name + "/romfs").c_str()).c_str(), &pi) && pi.type == SDL_PATHTYPE_DIRECTORY;
+        const bool has_bdat = SDL_GetPathInfo(path(("mods/" + name + "/bdat").c_str()).c_str(), &pb) && pb.type == SDL_PATHTYPE_DIRECTORY;
+        if (name[0] == '.' || (!has_romfs && !has_bdat)) continue;
         Mod m{name, true};
         for (const Mod &o : g_mods) if (o.name == m.name) m.on = o.on;
         found.push_back(m);
@@ -2869,9 +2945,11 @@ static void scan_mods() {
         do {
             if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == L'.') continue;
             std::string name = U8(fd.cFileName);
-            std::string rf = path(("mods\\" + name + "\\romfs").c_str());
-            DWORD a = GetFileAttributesW(WPath(rf).c_str());
-            if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) continue;
+            std::string rf = path(("mods\\" + name + "\\romfs").c_str()), bf = path(("mods\\" + name + "\\bdat").c_str());
+            DWORD a = GetFileAttributesW(WPath(rf).c_str()), b = GetFileAttributesW(WPath(bf).c_str());
+            const bool dir_a = a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+            const bool dir_b = b != INVALID_FILE_ATTRIBUTES && (b & FILE_ATTRIBUTE_DIRECTORY);  // [XCDE] bdat/ patches
+            if (!dir_a && !dir_b) continue;
             Mod m{name, true};
             for (const Mod &o : g_mods) if (o.name == m.name) m.on = o.on;
             found.push_back(m);
@@ -2989,41 +3067,15 @@ static void make_report() {
 #endif
 }
 
-struct ModConflict { std::string file; std::vector<std::string> mods; };
-static std::vector<ModConflict> g_mod_conflicts;
+// [XCDE] files two enabled mods both ship (runtime/ui/mod_conflicts.h, shared with the F1 Mods tab)
+static std::vector<XcdeModConflict> g_mod_conflicts;
 static bool g_conflicts_dirty = true;
 
-static void collect_mod_files(const std::string &base, const std::string &rel, const std::string &mod_name,
-                              std::map<std::string, std::vector<std::string>> &owners) {
-    struct Ctx {
-        const std::string *base, *rel, *mod_name;
-        std::map<std::string, std::vector<std::string>> *owners;
-    };
-    std::string dir = rel.empty() ? base : base + "/" + rel;
-    Ctx ctx{&base, &rel, &mod_name, &owners};
-    SDL_EnumerateDirectory(dir.c_str(), [](void *ud, const char *dirname, const char *fname) -> SDL_EnumerationResult {
-        if (!fname || fname[0] == '.') return SDL_ENUM_CONTINUE;
-        Ctx *c = static_cast<Ctx *>(ud);
-        std::string full = std::string(dirname) + fname;
-        std::string r = c->rel->empty() ? std::string(fname) : (*c->rel + "/" + fname);
-        SDL_PathInfo pi;
-        if (SDL_GetPathInfo(full.c_str(), &pi)) {
-            if (pi.type == SDL_PATHTYPE_FILE) (*c->owners)[r].push_back(*c->mod_name);
-            else if (pi.type == SDL_PATHTYPE_DIRECTORY) collect_mod_files(*c->base, r, *c->mod_name, *c->owners);
-        }
-        return SDL_ENUM_CONTINUE;
-    }, &ctx);
-}
-
 static void scan_mod_conflicts() {
-    g_mod_conflicts.clear();
-    std::map<std::string, std::vector<std::string>> owners;
-    for (const Mod &m : g_mods) {
-        if (!m.present || !m.on || is_icon_mod(m.name)) continue;
-        collect_mod_files(path(("mods/" + m.name + "/romfs").c_str()), "", m.name, owners);
-    }
-    for (auto &kv : owners)
-        if (kv.second.size() > 1) g_mod_conflicts.push_back(ModConflict{kv.first, std::move(kv.second)});
+    std::vector<std::pair<std::string, std::string>> on;
+    for (const Mod &m : g_mods)
+        if (m.present && m.on && !is_icon_mod(m.name)) on.emplace_back(m.name, path(("mods/" + m.name).c_str()));
+    g_mod_conflicts = xcde_mod_conflicts(on);
     g_conflicts_dirty = false;
 }
 
@@ -3042,6 +3094,9 @@ static void tab_mods() {
     ImGui::TextWrapped("%s", en
         ? "Place each mod in mods/<name>/romfs/... (same layout as Ryujinx / yuzu). Mods load from top to bottom: if two mods change the same file, the lower one wins. Code mods (exefs, .pchtxt / IPS) do not apply."
         : "Pon cada mod en mods/<nombre>/romfs/... (misma estructura que Ryujinx / yuzu). Los mods se aplican de arriba a abajo: si dos mods cambian el mismo archivo, gana el de más abajo. Los mods de código (exefs, .pchtxt / IPS) no funcionan.");
+    ImGui::TextWrapped("%s", en
+        ? "BDAT patches (mods/<name>/bdat/<file>.json) change single table values instead of whole .bdat files, so several of them combine."
+        : "Los parches BDAT (mods/<nombre>/bdat/<archivo>.json) cambian valores sueltos de las tablas en vez del .bdat entero, así que varios se combinan.");
     if (ImGui::Button(T("Abrir carpeta de mods"))) open_or_create_folder("mods");
     ImGui::SameLine();
     if (ImGui::Button(T("Actualizar lista"))) { scan_mods(); g_conflicts_dirty = true; }
@@ -3082,13 +3137,16 @@ static void tab_mods() {
         ImGui::SameLine();
         if (ImGui::Checkbox(m.name.c_str(), &m.on)) { g_mod_dirty = true; g_conflicts_dirty = true; }
         if (m.on) {
-            int nconf = 0;
-            for (const auto &c : g_mod_conflicts)
-                for (const auto &mn : c.mods) if (mn == m.name) { nconf++; break; }
+            int nconf = 0, lost = 0;
+            xcde_mod_conflict_counts(g_mod_conflicts, m.name, &nconf, &lost);
             if (nconf > 0) {
                 ImGui::SameLine();
                 ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f), en ? "[%d conflict%s]" : "[%d conflicto%s]",
                                    nconf, nconf == 1 ? "" : "s");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip(en ? "%d of these files are replaced by a mod lower in the list; this mod wins the other %d."
+                                         : "%d de estos archivos los reemplaza un mod más abajo; este mod gana los otros %d.",
+                                      lost, nconf - lost);
             }
         }
         ImGui::PopID();

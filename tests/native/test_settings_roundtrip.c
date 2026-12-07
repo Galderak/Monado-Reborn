@@ -25,7 +25,28 @@ static void set_env(const char *name, const char *value) {
     assert(value ? !setenv(name, value, 1) : !unsetenv(name));
 #endif
 }
+static void check_party_affinity(void) {
+    xcde_cheats_publish(NULL);
+    assert(xcde_cheats_party_affinity(20) == 20 && g_cheats_reported == 0);
+    Settings opts = {.cheat_party_affinity_percent = 1500};
+    xcde_cheats_publish(&opts);
+    assert(xcde_cheats_party_affinity(20) == 20 && g_cheats_reported == 0);
+    opts.cheat_party_affinity = true;
+    xcde_cheats_publish(&opts);
+    assert(xcde_cheats_party_affinity(20) == 300 && g_cheats_reported == 1);
+    assert(xcde_cheats_party_affinity(0) == 0);
+    assert(xcde_cheats_party_affinity((uint32_t)-20) == (uint32_t)-20);
+    assert(xcde_cheats_party_affinity(INT32_MAX) == 5000);
+    assert(xcde_cheats_party_affinity(499) == 5000);
+    opts.cheat_party_affinity_percent = 99;
+    xcde_cheats_publish(&opts);
+    assert(xcde_cheats_party_affinity(20) == 20 && g_cheats_reported == 0);
+    opts.cheat_party_affinity_percent = 100;
+    xcde_cheats_publish(&opts);
+    assert(xcde_cheats_party_affinity(20) == 20 && g_cheats_reported == 0);
+}
 int main(int argc, char **argv) {
+    check_party_affinity();
     assert(argc == 2);
 #ifdef _WIN32
     assert(!_putenv_s("XCDE_INI", argv[1]));
@@ -37,14 +58,17 @@ int main(int argc, char **argv) {
           "gpu_gpl = off\ngpu_memory_budget = 0\ngpu_preset = performance\n"
           "occlusion = on\n"
           "vulkan_api = 1.2\nfps_overlay = 0\nfps_overlay_style = simple\nupscaler = auto\n"
-          "stick_deadzone = 20\neffects_off = 1\nrun_speed = 1.5\nui_scale = 30\nfps_overlay_scale = 300\nfps_overlay_position = bottom-right\n"
+          "stick_deadzone = 20\neffects_off = 1\nrun_speed = 1.5\nrun_speed_combat_default = 1\nui_scale = 30\nfps_overlay_scale = 300\nfps_overlay_position = bottom-right\n"
           "window = 1920x1080\n"
           "cheat_damage_dealt = 1\ncheat_damage_dealt_percent = 250\ncheat_exp = 2\ncheat_exp_percent = 1o0\n"
           "cheat_enemy_health = true\ncheat_enemy_health_percent = 5\ncheat_high_jump = true\ncamera_follow_jump = true\n"
+          "cheat_party_affinity = true\ncheat_party_affinity_percent = 1500\n"
           "grass_lod = extreme\n"
           "audio_channels = 5.1\n"
           "future_plugin = preserve this\n", f); fclose(f);
+    g_settings.hud_screen_edges = true;
     settings_load();
+    assert(!g_settings.hud_screen_edges);  // Missing key keeps the original placement.
     assert(g_cheats_reported == 1);  // [XCDE] damage dealt at 250 %: the achievements session goes Casual
     // [XCDE] RecompLauncher: button_icons is auto (not in the file), so RECOMPLAUNCHER_PAD picks the prompt pack; other
     // mods keep their default (on) and nothing is remembered once the variable is gone.
@@ -58,26 +82,31 @@ int main(int argc, char **argv) {
     assert(!settings_mod_enabled("icons_xbox") && !settings_mod_enabled("icons_playstation"));
     assert(g_settings.audio_channels == AUDIO_OUT_SURROUND_51);
     assert(g_settings.grass_lod == GRASS_ULTRA);
-    // [XCDE] GitHub #171: the enlarged MPF block supports Ultra (3x), legacy
-    // `extreme` / index 5 maps to Ultra (3x), and the diagnostic override caps at 3x.
+    // Legacy Extreme still loads as Ultra. Extended presets round-trip by name.
     assert(grass_lod_parse("ultra") == GRASS_ULTRA);
     assert(grass_lod_parse("extreme") == GRASS_ULTRA);
     assert(grass_lod_valid(4) == GRASS_ULTRA && grass_lod_valid(5) == GRASS_ULTRA);
-    assert(grass_lod_valid(-1) == GRASS_DEFAULT && grass_lod_valid(6) == GRASS_DEFAULT);
+    assert(grass_lod_valid(-1) == GRASS_DEFAULT && grass_lod_valid(GRASS_PRESET_COUNT) == GRASS_DEFAULT);
     assert(grass_lod_scale(GRASS_ULTRA) == 3.f);
+    for (int preset = GRASS_4X; preset < GRASS_PRESET_COUNT; ++preset)
+        if (!grass_lod_retired(preset)) assert(grass_lod_parse(grass_lod_ini[preset]) == preset);
+    assert(grass_lod_scale(GRASS_RETIRED_20X) == 10.f);
+    assert(grass_lod_parse("20x") == GRASS_10X);  // retired: an old ini's 20x loads as 10x
+    assert(grass_lod_retired(GRASS_RETIRED_20X) && grass_lod_retired(GRASS_RETIRED_EXTREME) && !grass_lod_retired(GRASS_10X));
 #ifdef _WIN32
     assert(!_putenv_s("XCDE_GRASS_DISTANCE", "5"));
 #else
     assert(!setenv("XCDE_GRASS_DISTANCE", "5", 1));
 #endif
     xcde_foliage_configure(GRASS_ULTRA);
-    assert(xcde_foliage_requested_scale() == 3.f);
+    assert(xcde_foliage_requested_scale() == 5.f);
 #ifdef _WIN32
     assert(!_putenv_s("XCDE_GRASS_DISTANCE", ""));
 #else
     assert(!unsetenv("XCDE_GRASS_DISTANCE"));
 #endif
     assert(g_settings.run_speed == 1.5f);  // [XCDE] GitHub #100
+    assert(g_settings.run_speed_combat_default);  // [XCDE] GitHub #365
     assert(g_settings.ui_scale == 50);  // [XCDE] GitHub #121: below the minimum, clamped
     assert(g_settings.res_mode == RES_1_5);
     assert(g_window_w == 1920 && g_window_h == 1080);  // [XCDE] window size chosen in the launcher / F1 menu
@@ -101,6 +130,8 @@ int main(int argc, char **argv) {
     xcde_quality_apply(&g_settings,QUALITY_POTATO); g_settings.effects_off=EFFECT_SSR;
     g_settings.cheat_sp = true; g_settings.cheat_sp_percent = 2500;  // [XCDE] out of range: saved as 1x
     g_settings.cheat_no_fall_damage = true;
+    g_settings.environment_draw_distance = 530;
+    xcde_set_prop_lod_percent(530);
     g_settings.stick_deadzone = 0; settings_save();
     g_settings.gpu_uuid[0] = 0; g_settings.gpu_index = -1; g_settings.fps_overlay_style = FPS_OVERLAY_DETAILED;
     g_settings.cheat_damage_dealt = false; g_settings.cheat_damage_dealt_percent = 100; g_settings.cheat_enemy_health = false;
@@ -108,6 +139,7 @@ int main(int argc, char **argv) {
     g_settings.cheat_high_jump = false; g_settings.camera_follow_jump = false; settings_load();
     assert(g_settings.fps_overlay_style == FPS_OVERLAY_SIMPLE);  // [XCDE] GitHub #39
     assert(g_settings.gpu_uuid[0] && g_settings.gpu_index == 1 && g_settings.stick_deadzone == 0);
+    assert(xcde_prop_lod_percent() == 530);
     assert(g_settings.grass_lod == GRASS_LOW);  // [XCDE] Potato sets Low grass
     assert(g_settings.vulkan_api == 12 && !g_settings.fps_overlay && !g_settings.upscaler_auto);
     assert(g_settings.quality_preset==QUALITY_POTATO && g_settings.gpu_performance && g_settings.taa_off);
@@ -133,10 +165,23 @@ int main(int argc, char **argv) {
     char data[8192] = {0}; f = fopen(argv[1], "r"); assert(f);
     assert(fread(data, 1, sizeof data - 1, f)); fclose(f);
     assert(strstr(data, "future_plugin = preserve this"));
-    g_settings.res_mode = RES_1_5; g_settings.run_speed = 2.0f; g_settings.ui_scale = 75; g_settings.fps_overlay_scale = 80; g_settings.fps_overlay_pos = PERF_POS_TOP_RIGHT; settings_save();
-    g_settings.res_mode = RES_MATCH; g_settings.run_speed = 1.0f; g_settings.ui_scale = 100; g_settings.fps_overlay_scale = 0; g_settings.fps_overlay_pos = 0; settings_load();
-    assert(g_settings.res_mode == RES_1_5 && g_settings.run_speed == 2.0f);  // [XCDE] GitHub #100
+    // Recognized cheat settings serialize canonically, rather than passing through as unknown INI keys.
+    assert(strstr(data, "cheat_party_affinity = 1\n"));
+    assert(strstr(data, "cheat_party_affinity_percent = 1500\n"));
+    g_settings.res_mode = RES_1_5; g_settings.run_speed = 2.0f; g_settings.run_speed_combat_default = false; g_settings.ui_scale = 75; g_settings.fps_overlay_scale = 80; g_settings.fps_overlay_pos = PERF_POS_TOP_RIGHT; settings_save();
+    g_settings.res_mode = RES_MATCH; g_settings.run_speed = 1.0f; g_settings.run_speed_combat_default = true; g_settings.ui_scale = 100; g_settings.fps_overlay_scale = 0; g_settings.fps_overlay_pos = 0; settings_load();
+    assert(g_settings.res_mode == RES_1_5 && g_settings.run_speed == 2.0f && !g_settings.run_speed_combat_default);  // [XCDE] GitHub #100, #365
     assert(g_settings.ui_scale == 75);  // [XCDE] GitHub #121
+    g_settings.hud_screen_edges = true;
+    settings_save();
+    g_settings.hud_screen_edges = false;
+    settings_load();
+    assert(g_settings.hud_screen_edges);
+    g_settings.hud_screen_edges = false;
+    settings_save();
+    g_settings.hud_screen_edges = true;
+    settings_load();
+    assert(!g_settings.hud_screen_edges);
     assert(g_settings.fps_overlay_scale == 80 && g_settings.fps_overlay_pos == PERF_POS_TOP_RIGHT);  // GitHub #147
     // [XCDE] RCAS strength: unset stays "default" (FSR 1 0.9 / FSR 3 0.3); an explicit value round-trips, 0 = off
     assert(strstr(data, "upscale_sharpness = default") && g_settings.upscale_sharpness < 0.0f);
@@ -213,6 +258,138 @@ int main(int argc, char **argv) {
         settings_load();
         assert(settings_mod_priority("mod_z") == 0 && settings_mod_priority("mod_a") == 1);
         assert(settings_mod_priority("unlisted") > settings_mod_priority("mod_a"));
+        // [XCDE] F1 Mods tab: a new order keeps the entries it doesn't name (a mod folder moved away) after it, and
+        // both the order and a switched-off mod survive a save + load.
+        const char *order[] = {"mod_a", "mod_new"};
+        settings_mod_order_set(order, 2);
+        assert(settings_mod_priority("mod_a") == 0 && settings_mod_priority("mod_new") == 1 && settings_mod_priority("mod_z") == 2);
+        settings_mod_set("mod_new", false);
+        assert(!settings_mod_enabled("mod_new") && settings_mod_enabled("mod_a"));
+        settings_save();
+        settings_load();
+        assert(settings_mod_priority("mod_a") == 0 && settings_mod_priority("mod_new") == 1 && settings_mod_priority("mod_z") == 2);
+        assert(!settings_mod_enabled("mod_new"));
+        settings_mod_set("mod_new", true);
+        assert(settings_mod_enabled("mod_new"));
     }
+    // Quest drops alone must round-trip and mark unlocks Casual only at >1x.
+    g_settings = (Settings){0};
+    f = fopen(argv[1], "w"); assert(f);
+    fputs("cheat_quest_material_drops = 1\ncheat_quest_material_drops_percent = 500\n", f); fclose(f);
+    settings_load();
+    assert(g_cheats_reported == 1);
+    settings_save();
+    f = fopen(argv[1], "r"); assert(f);
+    memset(data, 0, sizeof data);
+    assert(fread(data, 1, sizeof data - 1, f)); fclose(f);
+    assert(strstr(data, "cheat_quest_material_drops = 1\n"));
+    assert(strstr(data, "cheat_quest_material_drops_percent = 500\n"));
+    f = fopen(argv[1], "w"); assert(f);
+    fputs("cheat_quest_material_drops = 1\ncheat_quest_material_drops_percent = 99\n", f); fclose(f);
+    settings_load();
+    assert(g_cheats_reported == 0);
+    f = fopen(argv[1], "w"); assert(f);
+    fputs("cheat_quest_material_drops = 0\ncheat_quest_material_drops_percent = 500\n", f); fclose(f);
+    settings_load();
+    assert(g_cheats_reported == 0);
+    // SSAA 1.5x and 2x round-trip through xcde.ini and parse legacy/alias tokens.
+    assert(xcde_aa_parse("ssaa1.5") == AA_SSAA_1_5X && xcde_aa_parse("ssaa1.5x") == AA_SSAA_1_5X);
+    assert(xcde_aa_parse("ssaa2") == AA_SSAA_2X && xcde_aa_parse("ssaa2x") == AA_SSAA_2X && xcde_aa_parse("ssaa") == AA_SSAA_2X);
+    assert(xcde_aa_parse("smaa") == AA_SMAA && xcde_aa_parse("off") == AA_OFF && xcde_aa_parse("bogus") == AA_OFF);
+    g_settings.antialias = AA_SSAA_1_5X; settings_save();
+    g_settings.antialias = AA_OFF; settings_load();
+    assert(g_settings.antialias == AA_SSAA_1_5X);
+    g_settings.antialias = AA_SSAA_2X; settings_save();
+    g_settings.antialias = AA_OFF; settings_load();
+    assert(g_settings.antialias == AA_SSAA_2X);
+    // [XCDE] GitHub #366: button_icons round-trips into g_settings.prompts (auto / switch / xbox / playstation / keyboard).
+    assert(g_settings.prompts == PROMPTS_AUTO);
+    g_settings.prompts = PROMPTS_KEYBOARD;
+    settings_save();
+    g_settings.prompts = PROMPTS_AUTO;
+    settings_load();
+    assert(g_settings.prompts == PROMPTS_KEYBOARD);
+    g_settings.prompts = PROMPTS_XBOX;
+    settings_save();
+    settings_load();
+    assert(g_settings.prompts == PROMPTS_XBOX);
+    g_settings.prompts = PROMPTS_AUTO;
+    settings_save();
+    settings_load();
+    assert(g_settings.prompts == PROMPTS_AUTO);
+    // GH-368: auto-loot and loot notification suppression round-trip independently and are QoL (not Casual cheats).
+    g_settings = (Settings){0};
+    f = fopen(argv[1], "w"); assert(f);
+    fputs("auto_loot_enemy_drops = 1\nsuppress_loot_notifications = 0\n", f); fclose(f);
+    settings_load();
+    assert(g_settings.auto_loot_enemy_drops && !g_settings.suppress_loot_notifications);
+    assert(xcde_auto_loot_enabled() && !xcde_suppress_loot_popup_enabled());
+    assert(g_cheats_reported == 0);
+    settings_save();
+    f = fopen(argv[1], "r"); assert(f);
+    memset(data, 0, sizeof data);
+    assert(fread(data, 1, sizeof data - 1, f)); fclose(f);
+    assert(strstr(data, "auto_loot_enemy_drops = 1\n"));
+    assert(strstr(data, "suppress_loot_notifications = 0\n"));
+    f = fopen(argv[1], "w"); assert(f);
+    fputs("auto_loot_enemy_drops = 0\nsuppress_loot_notifications = 1\n", f); fclose(f);
+    settings_load();
+    assert(!g_settings.auto_loot_enemy_drops && g_settings.suppress_loot_notifications);
+    assert(!xcde_auto_loot_enabled() && xcde_suppress_loot_popup_enabled());
+    assert(g_cheats_reported == 0);
+    // [XCDE] GitHub #375: customizable exploration D-pad Left/Right bindings round-trip and reject invalid values.
+    assert(xcde_dpad_action_parse("change_time") == XCDE_DPAD_ACTION_CHANGE_TIME);
+    assert(xcde_dpad_action_parse("area_maps") == XCDE_DPAD_ACTION_AREA_MAPS);
+    assert(xcde_dpad_action_parse("quest_log") == XCDE_DPAD_ACTION_QUEST_LOG);
+    assert(xcde_dpad_action_parse("items") == XCDE_DPAD_ACTION_ITEMS);
+    assert(xcde_dpad_action_parse("equipment") == XCDE_DPAD_ACTION_EQUIPMENT);
+    assert(xcde_dpad_action_parse("arts") == XCDE_DPAD_ACTION_ARTS);
+    assert(xcde_dpad_action_parse("skill_trees") == XCDE_DPAD_ACTION_SKILL_TREES);
+    assert(xcde_dpad_action_parse("affinity_chart") == XCDE_DPAD_ACTION_AFFINITY_CHART);
+    assert(xcde_dpad_action_parse("collectopaedia") == XCDE_DPAD_ACTION_COLLECTOPAEDIA);
+    assert(xcde_dpad_action_parse("heart_to_hearts") == XCDE_DPAD_ACTION_HEART_TO_HEARTS);
+    assert(xcde_dpad_action_parse("achievements") == XCDE_DPAD_ACTION_ACHIEVEMENTS);
+    assert(xcde_dpad_action_parse("main_menu") == XCDE_DPAD_ACTION_MAIN_MENU);
+    assert(xcde_dpad_action_parse("system_menu") == XCDE_DPAD_ACTION_SYSTEM_MENU);
+    assert(xcde_dpad_action_parse("party_prev") == XCDE_DPAD_ACTION_PARTY_PREV);
+    assert(xcde_dpad_action_parse("party_next") == XCDE_DPAD_ACTION_PARTY_NEXT);
+    assert(xcde_dpad_action_parse("bogus") == XCDE_DPAD_ACTION_NONE);
+    assert(xcde_dpad_action_valid(-1) == XCDE_DPAD_ACTION_NONE && xcde_dpad_action_valid(99) == XCDE_DPAD_ACTION_NONE);
+    for (int a = XCDE_DPAD_ACTION_NONE; a < XCDE_DPAD_ACTION_COUNT; a++) {
+        assert(xcde_dpad_action_parse(xcde_dpad_action_ini_name(a)) == a);
+        assert(xcde_dpad_action_label(a, true)[0] && xcde_dpad_action_label(a, false)[0]);
+    }
+    g_settings = (Settings){0};
+    f = fopen(argv[1], "w"); assert(f);
+    fputs("dpad_left_action = change_time\ndpad_right_action = collectopaedia\n", f); fclose(f);
+    settings_load();
+    assert(g_settings.dpad_left_action == XCDE_DPAD_ACTION_CHANGE_TIME);
+    assert(g_settings.dpad_right_action == XCDE_DPAD_ACTION_COLLECTOPAEDIA);
+    settings_save();
+    f = fopen(argv[1], "r"); assert(f);
+    memset(data, 0, sizeof data);
+    assert(fread(data, 1, sizeof data - 1, f)); fclose(f);
+    assert(strstr(data, "dpad_left_action = change_time\n"));
+    assert(strstr(data, "dpad_right_action = collectopaedia\n"));
+    g_settings.dpad_left_action = XCDE_DPAD_ACTION_HEART_TO_HEARTS;
+    g_settings.dpad_right_action = XCDE_DPAD_ACTION_SKILL_TREES;
+    settings_save();
+    g_settings.dpad_left_action = XCDE_DPAD_ACTION_NONE;
+    g_settings.dpad_right_action = XCDE_DPAD_ACTION_NONE;
+    settings_load();
+    assert(g_settings.dpad_left_action == XCDE_DPAD_ACTION_HEART_TO_HEARTS);
+    assert(g_settings.dpad_right_action == XCDE_DPAD_ACTION_SKILL_TREES);
+    // GH-379: overflow inventory stash round-trips and is QoL (not a Casual cheat).
+    g_settings = (Settings){0};
+    f = fopen(argv[1], "w"); assert(f);
+    fputs("overflow_inventory_stash = 1\n", f); fclose(f);
+    settings_load();
+    assert(g_settings.overflow_inventory_stash && xcde_overflow_stash_enabled());
+    assert(g_cheats_reported == 0);
+    settings_save();
+    f = fopen(argv[1], "r"); assert(f);
+    memset(data, 0, sizeof data);
+    assert(fread(data, 1, sizeof data - 1, f)); fclose(f);
+    assert(strstr(data, "overflow_inventory_stash = 1\n"));
     assert(!remove(argv[1])); puts("settings round-trip: stable GPU ID, policies, 1.5x, window size, unknown keys and default reset OK"); return 0;
 }

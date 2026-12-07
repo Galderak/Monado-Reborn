@@ -1,6 +1,6 @@
-# Cheats and mods ported from Monado II
+# Cheats and mods
 
-These features come from [Monado II](https://github.com/brendonbusker/Monado-II) (MIT, commit `69e593a`). It forked
+Most of these features come from [Monado II](https://github.com/brendonbusker/Monado-II) (MIT, commit `69e593a`). It forked
 from the same Monado code base and targets the same Xenoblade Chronicles: Definitive Edition 2.0.0 executable, so its
 hook sites apply unchanged. Every hook in `games/xcde/patches.py` still names the original instruction word it
 expects, and code generation stops if one differs. The Monado II task tags (LINUX-033, -035/036, -039/040/044, -072,
@@ -19,12 +19,14 @@ Each one starts off. Changes apply at once during play; **Apply** writes them to
 | Enemy health | `cheat_enemy_health`, `cheat_enemy_health_percent` | Scales enemies' maximum HP (10–2000 %). Live changes keep the remaining HP fraction. Small health bars keep a safety minimum of 100 HP for scripted phases. |
 | EXP / AP / SP gained | `cheat_exp`, `cheat_ap`, `cheat_sp` (+ `_percent`) | Scales new awards. Native eligibility, level-ups and caps still apply. Expert Mode's EXP transfer is not scaled again. |
 | Gold gained | `cheat_gold`, `cheat_gold_percent` | Scales new positive gold gains. Spending is unchanged. |
+| Quest material drop rate | `cheat_quest_material_drops`, `cheat_quest_material_drops_percent` | Boosts existing enemy chest material rolls while an active quest still needs the item. Rates cap at 100%; chest rarity, field collectibles and scripted rewards are unchanged. |
+| Party affinity gained | `cheat_party_affinity`, `cheat_party_affinity_percent` | Boosts new affinity gains between party members (1x–20x). Native caps, affinity losses and regional affinity are unchanged. |
 | No fall damage | `cheat_no_fall_damage` | Ordinary landing damage for party characters is skipped. Forced or scripted deaths still happen. |
 | High jump | `cheat_high_jump` | Jump height x8, the community "jump x8" code adapted to the 2.0.0 main. The game still computes the impulse, resolves collisions and lands the character. |
 | Camera follows jumps | `camera_follow_jump` | Raises the field camera's vertical look target with the controlled character's jump, so an 8x jump stays in view. The game still computes the camera position, pitch, collisions and cutscenes. |
 
-Multipliers are percentages: 100 = 1.00x, from 0 to 2000 (enemy health from 10). Anything malformed reads as 1x.
-EXP, AP, SP and gold already earned stay in the save after a cheat is turned off. Damage over time and separate
+Multipliers are percentages: 100 = 1.00x, from 0 to 2000 (enemy health from 10; quest material drops and party affinity from 100). Anything malformed reads as 1x.
+EXP, AP, SP, gold and party affinity already earned stay in the save after a cheat is turned off. Damage over time and separate
 status-effect paths are not covered.
 
 The high jump is the XCDE community code for 1.1.2 (`040B0000 004E2F08 1E241000`, jump height x8). The 2.0.0 main
@@ -37,8 +39,10 @@ character leaves the frame. **Camera follows jumps** raises that target with the
 alone. It is independent of the high jump option and off by default. `XCDE_CAM_TRACE=1` logs the followed values as
 `[camera]` lines.
 
-`XCDE_CHEAT_TRACE=1` logs each scaled hit, landing, jump-height scale, award, gold gain and enemy maximum HP as a
+`XCDE_CHEAT_TRACE=1` logs each scaled hit, landing, jump-height scale, award, gold gain, party affinity gain and enemy maximum HP as a
 `[cheats]` line, with native and scaled values. With the cheats off it still logs native hits and landings at 1x.
+For quest materials it logs only rolls in the range where the multiplier could change the result, with the item ID,
+slot, original and effective rates, and the game's `needed` result.
 
 Monado II's movement-speed cheat was not ported: this recomp already has its own run speed (T270, F1 → Cheats).
 
@@ -58,10 +62,12 @@ were ever cut short.
 A *Monado Options* row, just above *Exit to desktop*, opens the same overlay as F1 (or Start + Select). The menu
 stays open underneath and is still there when the overlay closes.
 
-* **Title menu:** between the game's Options and *Exit to desktop*, when the title controller has a second spare row
-  (`runtime/hle/title_exit_model.h`). Without one, only *Exit to desktop* is added, as before.
-* **System menu (+):** the unused seventh row, with *Exit to desktop* moved to the eighth (`rect_bar_08_mc`). If the
-  resource lacks a usable eighth row, *Exit to desktop* keeps the seventh row and *Monado Options* is left out
+* **Title menu:** always inserted between the game's Options and *Exit to desktop*
+  (`runtime/hle/title_exit_model.h`). When game progression unlocks all 6 native rows (8 items total across 7
+  slots), the upper 6 slots scroll smoothly while keeping the bottom mode switch pinned to its divider slot.
+* **System menu (+):** always present right below *Options* and above *Title Screen* (with *Exit to desktop*
+  below *Title Screen*). Uses `rect_bar_08_mc` when present or an independent cloned 8th row so all 8 rows show
+  at once without scrolling, falling back to native `ListCursor` scrolling if cloning is unavailable
   (`runtime/hle/system_exit.c`).
 
 ## 99 manual save slots
@@ -87,3 +93,66 @@ and Future Connected. The gem must not also be in ordinary equipment. *See Gem E
 Assignments are stored per save file in a hidden `.monado-quickstep` folder inside the save mount
 (`save/save_0/`). Back up the whole save folder, hidden files included, to keep them. Saves without that metadata
 load normally with an empty slot.
+
+## Mods (launcher → Mods, F1 → Mods)
+
+Put each mod in `mods/<name>/romfs/...` (the Ryujinx / yuzu layout). Mods load from top to bottom, so when two mods
+change the same file, the lower one wins. Code mods (exefs, `.pchtxt` / IPS) do not apply to recompiled code.
+
+The F1 Mods tab lists the same folders as the launcher's Mods tab, with on/off and Up/Down (`mod_<name>` and
+`mod_order` in `xcde.ini`), plus what each mod changed in this run. The game's files are built into one image at
+boot and the game keeps what it has loaded, so changes apply at the next start. **Restart game** (press twice)
+saves the settings and starts the game again, back to the title screen; progress since the last in-game save is
+lost. *Refresh list* picks up mod folders added or removed while the game runs.
+
+Both tabs flag **conflicts**: files that more than one enabled mod ships, and BDAT values that more than one enabled
+patch sets (below). Hover the count for the list and which mod wins each one.
+
+### BDAT patches (stackable table edits)
+
+Two mods that each replace the same `.bdat` file overwrite each other. A BDAT patch changes single values instead,
+and the patches of every enabled mod are merged into the game's file at boot. Put them in `mods/<name>/bdat/`, named
+after the table file they edit (`bdat/bdat_common.json` edits `romfs/bdat/bdat_common.bdat`, `bdat/gb/bdat_common_ms.json`
+edits `romfs/bdat/gb/bdat_common_ms.bdat`). A mod can have a `bdat/` folder, a `romfs/` folder, or both.
+
+`mods/<name>/bdat/bdat_ma0101.json` (Colony 9's enemies; row 101 is a new row copying row 12):
+
+```json
+{
+  "_about": "keys starting with _ are ignored",
+  "BTL_enelist0101": {
+    "12": { "lv": 50, "hp": 9000 },
+    "101": { "_from": 12, "lv": 60 }
+  }
+}
+```
+
+`mods/<name>/bdat/bdat_common.json` (an array column) and `mods/<name>/bdat/gb/bdat_common_ms.json` (English text):
+
+```json
+{ "ITM_equiplist": { "3": { "pc": [1, null, 1] } } }
+```
+
+```json
+{ "MNU_title_ms": { "4": { "name": "New Journey" } } }
+```
+
+- Table → row ID (as the game numbers its rows) → column → new value. Names are case-sensitive, as the game spells
+  them. When a table repeats a column name, `name#2` is the second one (`JNL_PCrelatelist` has two `on_pain6`).
+- Numbers are checked against the column's type (u8, s16, …; decimals go to float columns). An array column takes
+  `[...]`, where `null` keeps that element. Text columns take `"text"` (UTF-8, JSON escapes such as `\n` work); the
+  game's text lives in the `_ms` tables of each language folder (`bdat/gb/` is English).
+- **New rows** use the IDs right after a table's last row, in order (a gap stops them, and the rest are logged as
+  unknown rows). A new row starts as zeros with empty text, or as a copy of another row with `"_from": <row ID>` (that
+  row as it was before this file's values). Rows and tables cannot be removed, and a new row only does something
+  when other tables (or the game) refer to its ID.
+- Patches apply in the load order, on top of whichever copy of the file won (the game's or a mod's whole file). When
+  two mods set the same value, or add the same new row ID, the lower one wins and the log says so (`[bdat] … b
+  overrides a`). Every problem (an unknown table, row or column, a value out of range, bad text) is logged with
+  `[bdat]` and skipped; the rest of the patch still applies.
+
+To turn an existing whole-file mod into patches, `python tools/mods/bdat_make_patch.py --game targets/romfs --mod
+mods/<name>` writes `mods/<name>/bdat/*.json` from its edited `.bdat` files (then remove `romfs/bdat` from the mod).
+`python tools/mods/bdat_make_patch.py <original.bdat> <edited.bdat>` does one file. Numbers, text and rows added at
+the end convert; what a patch cannot express (removed rows, added tables, a changed table layout) is listed, and that
+file should stay a whole-file mod.

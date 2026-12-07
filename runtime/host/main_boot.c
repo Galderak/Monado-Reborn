@@ -127,7 +127,7 @@ static void rtld_init_sdk(Cpu *c) { module_init(c, &g_modules[1]); }
 static void rtld_init_main(Cpu *c) { module_init(c, &g_modules[0]); }
 
 __attribute__((constructor(101))) static void reserve_guest_space(void) {
-    bool reserved = plat_reserve_guest(GUEST_LO, GUEST_HI);
+    bool reserved = plat_reserve_guest(GUEST_LO, GUEST_RESERVE_HI);
 #ifdef _WIN32
     // [XCDE] T278 test hook: force the first start into the relaunch path (the ASLR collision is random, ~1 in 5).
     if (reserved && getenv("XCDE_TEST_RESERVE_FAIL") && atoi(getenv("XCDE_TEST_RESERVE_FAIL")) > 0 && !getenv("XCDE_RELAUNCH"))
@@ -141,7 +141,7 @@ __attribute__((constructor(101))) static void reserve_guest_space(void) {
         GetEnvironmentVariableW(L"XCDE_RELAUNCH", n, 16);
         int tries = _wtoi(n);
         rt_logf("[boot] guest address range %llx-%llx is not free (try %d)%s\n", (unsigned long long)GUEST_LO,
-                (unsigned long long)GUEST_HI, tries + 1, tries < 8 ? ": starting again" : "");
+                (unsigned long long)GUEST_RESERVE_HI, tries + 1, tries < 8 ? ": starting again" : "");
         if (tries < 8) {
             _snwprintf(n, 16, L"%d", tries + 1);
             SetEnvironmentVariableW(L"XCDE_RELAUNCH", n);
@@ -154,7 +154,8 @@ __attribute__((constructor(101))) static void reserve_guest_space(void) {
             // the new process dies with this one (a test's timeout or a closed console must not leave it running)
             HANDLE job = CreateJobObjectW(NULL, NULL);
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION jl = {0};
-            jl.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            jl.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
+                                                  JOB_OBJECT_LIMIT_BREAKAWAY_OK;  // (the F1 restart: plat_restart)
             if (job) SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jl, sizeof jl);
             if (exe_len && exe_len < XCDE_PATH_W &&
                 CreateProcessW(exe, GetCommandLineW(), NULL, NULL, TRUE, CREATE_SUSPENDED, NULL, NULL, &si, &pi)) {
@@ -179,7 +180,7 @@ __attribute__((constructor(101))) static void reserve_guest_space(void) {
         }
 #endif
         rt_logf("FATAL: guest address range %llx-%llx is not free\n", (unsigned long long)GUEST_LO,
-                (unsigned long long)GUEST_HI);
+                (unsigned long long)GUEST_RESERVE_HI);
         exit(1);
     }
 }

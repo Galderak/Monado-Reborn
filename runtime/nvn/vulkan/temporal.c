@@ -13,6 +13,7 @@
 #include <SDL3/SDL_timer.h>
 #include <float.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -125,6 +126,7 @@ bool tmp_fsr3_available(void) { return g_vk.api_version >= VK_API_VERSION_1_3 &&
 bool tmp_enabled(void) {
     // T250: vendor temporal SDKs use additional 1.3 features. The legacy backend uses spatial scaling.
     if (g_vk.api_version < VK_API_VERSION_1_3) return false;
+    if (xcde_ssaa_active(g_settings.antialias)) return false;
     static int on = -1, for_upscaler = -1;
     if (for_upscaler != g_settings.upscaler) { on = -1; for_upscaler = g_settings.upscaler; }  // (changed in the F1 menu)
     if (on < 0) {
@@ -174,23 +176,14 @@ bool tmp_uses_linear_fp16(void) {
 static bool temporal_upscaler(void) {
     return g_settings.upscaler == UPSCALE_FSR3 || g_settings.upscaler == UPSCALE_FSR4_LITE || g_settings.upscaler == UPSCALE_DLSS;
 }
-bool tmp_jitter_active(void) { return env_int("XCDE_TMP_JIT_FORCE") != 0 || (temporal_upscaler() && !env_int("XCDE_TMP_NOJITTER")); }
+bool tmp_jitter_active(void) {
+    static int env_force = -1, env_no = -1;
+    if (env_force < 0) { env_force = env_int("XCDE_TMP_JIT_FORCE") != 0; env_no = env_int("XCDE_TMP_NOJITTER") != 0; }
+    if (env_force) return true;
+    return !xcde_ssaa_active(g_settings.antialias) && temporal_upscaler() && !env_no;
+}
 void tmp_jitter(float j[2]) {
-    static int decide = -1;  // 1 = produce a Halton jitter, 0 = images are drawn unjittered
-    if (decide < 0) {
-        const char *e = getenv("XCDE_TMP_NOJITTER");
-        // [XCDE][FSR3] GitHub #14, all GPUs (user's machine: Ryzen 5 Pro 5650U, Vega iGPU): with our Halton jitter the
-        // FSR 3 / DLSS accumulation flickers the whole image and none of the declared-jitterOffset sign flips helped
-        // (XCDE_TMP_JIT_SIGN 1/2/3: every one of them brought the flicker back), while both at zero are steady
-        // (XCDE_TMP_NOJITTER=1, the diagnostics bat's option 11) - and it also took the right-edge vertical line with
-        // it. The scene never cancels the declared offset underneath us, so the mismatch is in what the upscaler undoes
-        // vs what the draws did; until that convention is found, no jitter is the only stable configuration. The
-        // AntiAliasing cost is a little more edge aliasing; XCDE_TMP_JIT_FORCE=1 brings the Halton jitter back on any
-        // GPU to compare. (GitHub #7: with the jitter off, the game's own temporal AA may stay on - romfs_virtual.c)
-        (void)e;
-        decide = tmp_jitter_active();
-    }
-    if (!decide) { j[0] = j[1] = 0; return; }
+    if (!tmp_jitter_active()) { j[0] = j[1] = 0; return; }
     jit_index = jit_index % jit_phases + 1;
     j[0] = halton(jit_index, 2) - 0.5f;
     j[1] = halton(jit_index, 3) - 0.5f;
@@ -225,7 +218,7 @@ static void img_make(Img *d, VkFormat f, uint32_t w, uint32_t h, VkImageUsageFla
                             .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
                             .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = usage};
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-    VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &d->b.image, &d->b.mem, NULL));
+    vkm_image_must(&ci, &ai, "upscaler image", &d->b.image, &d->b.mem, NULL);
     d->b.format = f; d->b.width = w; d->b.height = h; d->b.depth = 1; d->b.layers = 1; d->b.levels = 1;
     d->b.samples = 1; d->b.aspect = VK_IMAGE_ASPECT_COLOR_BIT; d->b.base_type = VK_IMAGE_VIEW_TYPE_2D;
     d->usage = usage;
@@ -264,6 +257,15 @@ uint64_t renderer_present_count(void);
 static TexBackend *game_vel;
 static uint64_t game_vel_frame = ~0ull;
 void tmp_set_velocity(TexBackend *v) { game_vel = v; game_vel_frame = renderer_present_count(); }
+// [XCDE] GitHub #359 (audit): game_vel outlived its texture. When the game frees the velocity buffer, tmp_upscale
+// still read the freed TexBackend (a layout barrier from its stale VkImage, cur_layout written into freed memory).
+void tmp_texture_gone(const TexBackend *b) {
+    if (!b || b != game_vel) return;
+    game_vel = NULL;
+    game_vel_frame = ~0ull;
+    static int nl;
+    if (nl++ < 4) LOG("[tmp] game velocity buffer released: no longer tracked\n");
+}
 // [XCDE] T228: the readers run only with the game's own AA / motion blur on (launcher "Antialiasing y desenfoque de
 // movimiento del juego"); with it off (the user's setting) the buffer is still written by the G-buffer pass but was
 // never found, and DLSS / FSR got camera-only motion for characters and grass (MV captures, meadow frame 3500:
@@ -789,6 +791,7 @@ VkImageView tmp_upscale(VkCommandBuffer cb, TexBackend *color, VkImageView color
     } else {
         prep(cb, scene ? scene : color_view, VK_NULL_HANDLE, depth, reproj, have_prev, jitter, dm1, rw, rh, lin, pq);
     }
+    vk_tmp_obj_mv_pass(cb, img[1].v, depth, rw, rh, have_prev, reset);  // [XCDE] T228: per-object motion vectors
     vel_fit(cb, rw, rh);  // [XCDE] T215 (research)
     mv_shot(cb, rw, rh, reproj, have_prev);  // [XCDE] T228 (research)
     uint64_t now = SDL_GetTicksNS();

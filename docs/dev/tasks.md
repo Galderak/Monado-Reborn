@@ -2142,7 +2142,7 @@ Detalle: `docs/PERFORMANCE_UI.md`. Evidencia: `docs/evidence/2026-11-04-performa
 - [ ] T284 **Enemy draw distance (F1 "Enemy draw distance": Original / High / Ultra).** Enemies pop in at each map's
   `FLD_maplist` `ene_disp_r` (80-120 in field maps, 255 in every Future Connected map). Two enemy managers keep it as
   floats from their map setup; `patches.py` T284 hooks both setups and `runtime/hle/graphics.c` scales the radius
-  (`runtime/enemy_range.h`: High 1.6x capped at 255, Ultra 255), live from F1 too. Goal: Ultra at 120 fps. Progress,
+  (runtime/enemy_range.h (removed): High 1.6x capped at 255, Ultra 255), live from F1 too. Goal: Ultra at 120 fps. Progress,
   addresses and run results: `docs/dev/enemy-draw-distance.md`. Branch `feat/enemy-draw-distance` (off `custom`).
 
 ## HDR10 output (T285)

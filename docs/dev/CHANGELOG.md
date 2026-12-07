@@ -729,3 +729,18 @@ Review follow-ups on the two commits above (the Windows runtime is still not exe
   their evidence, and the rest are grouped in the new "Release review" section: what must close before 1.0, what is
   fixed and waiting for confirmation, known bugs, and the backlog after 1.0.
 - Draft release notes: [`RELEASE_NOTES_v21.0.0.md`](../../RELEASE_NOTES_v21.0.0.md).
+
+## 2026-12-07 — custom: merge of upstream v21.0.0-pre2
+
+- **Enemy draw distance:** custom's T284 option (`enemy_range`: Original / High / Ultra 255) is retired for upstream's
+  Monster draw distance (`actor_distance`: 0.5x-3x), which scales the same enemy-manager radii at their reads; both
+  on would have multiplied. The talk-scene cap (`cutscene_enemy_range`) now holds `actor_distance` at 1x in talk
+  scenes. Findings stay in [`enemy-draw-distance.md`](enemy-draw-distance.md).
+- **Effects resolution:** custom's "High" choice is gone (upstream keeps one choice; its 2x half-res cap default
+  already gives what High did).
+- **HUD edges:** upstream's ultrawide screen-edge HUD (`hud_screen_edges`, sideways on frames wider than 16:9) and
+  custom's 16:10 edges (up / down on taller frames) are combined in `exec.c`; upstream's menu clipping skips the
+  draws the 16:10 edges move or stretch.
+- **T-STG-RENAME:** its scratch ring now has to end below upstream's world instance banks
+  (`XCDE_WORLD_UPLOAD_OFFSET`); with the game's heap there is no room, so it turns itself off (it was opt-in and
+  already off while the skin hoist runs).

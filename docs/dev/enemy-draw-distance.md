@@ -1,5 +1,12 @@
 # Enemy draw distance (T284): handoff
 
+> **Retired 2026-12-07** (merge of upstream v21.0.0-pre2 into `custom`). Upstream's own "Monster draw distance"
+> (`actor_distance`: 0.5x / 1x / 2x / 3x, T-ENEMY-DISTANCE) scales the same manager fields (+0xc8/+0xcc,
+> +0xb8/+0xbc) at their reads; with both on the scales would multiply, so T284's option, its two map-setup patches,
+> runtime/enemy_range.h and its test were removed. The talk-scene cap (`cutscene_enemy_range`) now holds
+> `actor_distance` at 1x while a talk scene plays (`runtime/hle/graphics.c` `xcde_live_enemy_radius`). The notes
+> below stay for the findings (where the game keeps the radii, the Ultra = 255 Future Connected radius, the perf runs).
+
 Branch `feat/enemy-draw-distance` (off `custom`). Goal: an F1 / launcher option "Enemy draw distance" with Original,
 High and Ultra, where Ultra still holds 120 fps in the field. Test save: the user's "save 2" = `XCDE_BOOT_SAVE=1`
 (`bfsgame00`, Gaur Plain looking out over the open field).
@@ -9,7 +16,7 @@ High and Ultra, where Ultra still holds 120 fps in the field. Test save: the use
 | Step | State |
 |---|---|
 | 1. Find where the game keeps the enemy radius | done (below) |
-| 2. Hook both managers, tiers, live F1 change | done in code, unit test `tests/native/test_enemy_range.c` passes |
+| 2. Hook both managers, tiers, live F1 change | done in code, unit test tests/native/test_enemy_range.c (removed) passes |
 | 3. Build release runtime + lasgame.dll | done (id `060c15f967dc0048`) |
 | 4. Trace run: radii logged at map setup and on a live change | done |
 | 5. Screenshots Original vs Ultra (same spot) | done: Ultra shows far enemies |
@@ -54,7 +61,7 @@ Where to start:
 
 - `games/xcde/patches.py` T284: hooks at both setups' single epilogue (`ldr d8,[sp,#0x10]`, word `0xfd400be8`,
   `0x7000101d00` and `0x7000136428`), x19 = manager -> `xcde_enemy_range_setup(manager, kind)`.
-- `runtime/enemy_range.h`: tiers (High 1.6x capped at 255, never below the map; Ultra 255), manager layouts.
+- runtime/enemy_range.h (removed): tiers (High 1.6x capped at 255, never below the map; Ultra 255), manager layouts.
   Margin and height stay as authored.
 - `runtime/hle/graphics.c`: records each manager's game values, writes the tier's. Live F1 change: rewritten from
   `xcde_graphics_finish` (game thread, per view per frame), only where the floats still hold what we wrote. The

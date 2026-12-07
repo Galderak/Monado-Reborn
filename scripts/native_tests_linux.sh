@@ -35,17 +35,22 @@ run_test test_shader_analysis -std=c11 -Wall -Wextra -Werror tests/native/test_s
 run_test test_display_options -std=c11 -Wall -Wextra -Werror tests/native/test_display_options.c
 run_test test_foliage_distance -std=c11 -Wall -Wextra -Werror tests/native/test_foliage_distance.c runtime/hle/foliage_distance.c -lm
 run_test test_footstep_repeat -std=gnu11 -D_GNU_SOURCE -w -ffunction-sections -fdata-sections -Wl,--gc-sections tests/native/test_footstep_repeat.c -lpthread -lm
+run_test test_party_hud_rebind -std=gnu11 -D_GNU_SOURCE -w -ffunction-sections -fdata-sections -Wl,--gc-sections tests/native/test_party_hud_rebind.c -lpthread -lm
 run_test test_gpu_probe -std=c11 -Wall -Wextra -Werror tests/native/test_gpu_probe.c
-run_test test_graphics_options -std=c11 -Wall -Wextra -Werror tests/native/test_graphics_options.c runtime/hle/graphics.c -lm
+run_test test_bdat_patch -std=c11 -Wall -Wextra -Werror tests/native/test_bdat_patch.c  # [XCDE] BDAT delta patches
+run_test test_graphics_options -std=c11 -Wall -Wextra -Werror tests/native/test_graphics_options.c runtime/hle/graphics.c runtime/hle/foliage_distance.c -lm
 run_test test_host_fma -std=gnu11 -w -fno-strict-aliasing tests/native/test_host_fma.c -lm
 run_test test_log_timestamp -std=gnu11 -Wall -Wextra -Werror tests/native/test_log_timestamp.c runtime/log.c
 run_test test_movie_buf -std=gnu11 -Wall -Wextra -Werror tests/native/test_movie_buf.c
 run_test test_output_scale -std=c11 -Wall -Wextra -Werror tests/native/test_output_scale.c runtime/nvn/output_scale.c -lm
 run_test test_code_copy -std=c11 -Wall -Wextra -Werror tests/native/test_code_copy.c
 run_test test_port_core -std=c11 -Wall -Wextra -Werror tests/native/test_port_core.c -lm
-run_test test_prop_lod -std=c11 -Wall -Wextra -Werror tests/native/test_prop_lod.c runtime/hle/graphics.c -lm
+run_test test_prop_lod -std=c11 -Wall -Wextra -Werror tests/native/test_prop_lod.c runtime/hle/graphics.c runtime/hle/foliage_distance.c -lm
 run_test test_render_policy -std=c11 -Wall -Wextra -Werror tests/native/test_render_policy.c
+run_test test_quest_material_drops -std=gnu11 -Wall -Wextra -Werror tests/native/test_quest_material_drops.c runtime/hle/cheats_rewards.c
+run_test test_overflow_stash -std=gnu11 -Wall -Wextra -Werror tests/native/test_overflow_stash.c runtime/hle/overflow_stash.c -lpthread
 run_test test_upscaler_policy -std=c11 -Wall -Wextra -Werror tests/native/test_upscaler_policy.c
+run_test test_memory_policy -std=c11 -Wall -Wextra -Werror tests/native/test_memory_policy.c
 run_test test_settings_roundtrip -std=gnu11 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200112L tests/native/test_settings_roundtrip.c runtime/host/settings_ini.c runtime/hle/cheats_options.c runtime/hle/graphics.c runtime/hle/foliage_distance.c -lpthread -lm
 run_test test_stick_click -std=c11 -Wall -Wextra -Werror tests/native/test_stick_click.c
 run_test test_tegra_block_height -std=gnu11 -w tests/native/test_tegra_block_height.c runtime/nvn/tegra.c runtime/nvn/formats.c -lpthread
@@ -62,6 +67,7 @@ run_test test_translate_tex -std=gnu11 -w tests/native/test_translate_tex.c runt
 run_test test_translate_threads -std=gnu11 -w tests/native/test_translate_threads.c runtime/nvn/maxwell/translate.c -lpthread -lm
 run_test test_translate_xfb -std=gnu11 -w tests/native/test_translate_xfb.c runtime/nvn/maxwell/translate.c -lm
 run_test test_translate_vstore -std=gnu11 -w tests/native/test_translate_vstore.c runtime/nvn/maxwell/translate.c -lm
+run_test test_translate_mv -std=gnu11 -w tests/native/test_translate_mv.c runtime/nvn/maxwell/translate.c -lm
 run_test test_ui_scale -std=c11 -Wall -Wextra -Werror tests/native/test_ui_scale.c -lm
 run_test test_title_exit_model -std=c11 -Wall -Wextra -Werror tests/native/test_title_exit_model.c
 run_test test_window_size -std=c11 -Wall -Wextra -Werror tests/native/test_window_size.c
@@ -97,6 +103,8 @@ if pkg-config --exists sdl3 2>/dev/null; then
   SDL_LIBS="$(pkg-config --libs sdl3)"
   run_test test_linux_write_watch -std=gnu11 -Wall -Wextra -Werror $SDL_CFLAGS tests/native/test_linux_write_watch.c runtime/platform/linux.c $SDL_LIBS -lpthread -ldl -lm
   run_test test_condvar -std=gnu11 -D_GNU_SOURCE -w $SDL_CFLAGS tests/native/test_condvar.c runtime/platform/linux.c runtime/log.c runtime/diag/diag.c runtime/diag/sampler.c $SDL_LIBS -lpthread -ldl -lm
+  # [XCDE] the Mods tabs' conflict indicator (runtime/ui/mod_conflicts.h, C++: launcher + F1 menu)
+  CC="${CXX:-clang++}" run_test test_mod_conflicts -std=c++17 -Wall -Wextra -Werror $SDL_CFLAGS tests/native/test_mod_conflicts.cpp $SDL_LIBS
 else
-  echo "=== test_linux_write_watch / test_condvar: SKIPPED (sdl3 missing) ==="
+  echo "=== test_linux_write_watch / test_condvar / test_mod_conflicts: SKIPPED (sdl3 missing) ==="
 fi

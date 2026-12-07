@@ -23,6 +23,8 @@ $Z -O1 -w -Iruntime/nvn/maxwell -o build/test/test_translate_xfb.exe tests/nativ
 build/test/test_translate_xfb.exe
 $Z -O1 -w -Iruntime/nvn/maxwell -o build/test/test_translate_vstore.exe tests/native/test_translate_vstore.c runtime/nvn/maxwell/translate.c
 build/test/test_translate_vstore.exe
+$Z -O1 -w -Iruntime/nvn/maxwell -o build/test/test_translate_mv.exe tests/native/test_translate_mv.c runtime/nvn/maxwell/translate.c
+build/test/test_translate_mv.exe
 $Z -O1 -w -Iruntime/nvn -o build/test/test_tegra_block_height.exe tests/native/test_tegra_block_height.c runtime/nvn/tegra.c runtime/nvn/formats.c $M/lib/libwinpthread.dll.a
 build/test/test_tegra_block_height.exe
 $Z -O1 -w -Iruntime/nvn -o build/test/test_tegra_copy.exe tests/native/test_tegra_copy.c runtime/nvn/tegra.c runtime/nvn/formats.c $M/lib/libwinpthread.dll.a
@@ -51,12 +53,10 @@ build/test/test_fps_limiter.exe
 # [XCDE] T277: GitHub #218 - a non-ASCII folder through the UTF-8 path wrappers (utf8_path.h).
 $Z -std=c11 -Wall -Wextra -Werror -o build/test/test_utf8_paths.exe tests/native/test_utf8_paths.c
 build/test/test_utf8_paths.exe build/test
-$Z -std=c11 -O1 -w -Iruntime -o build/test/test_graphics_options.exe tests/native/test_graphics_options.c runtime/hle/graphics.c  # [XCDE]
+$Z -std=c11 -O1 -w -Iruntime -o build/test/test_graphics_options.exe tests/native/test_graphics_options.c runtime/hle/graphics.c runtime/hle/foliage_distance.c  # [XCDE]
 build/test/test_graphics_options.exe
-$Z -std=c11 -O1 -w -Iruntime -o build/test/test_prop_lod.exe tests/native/test_prop_lod.c runtime/hle/graphics.c
+$Z -std=c11 -O1 -w -Iruntime -o build/test/test_prop_lod.exe tests/native/test_prop_lod.c runtime/hle/graphics.c runtime/hle/foliage_distance.c
 build/test/test_prop_lod.exe
-$Z -std=c11 -Wall -Wextra -Werror -o build/test/test_enemy_range.exe tests/native/test_enemy_range.c  # [XCDE] T284
-build/test/test_enemy_range.exe
 $Z -std=c11 -Wall -Wextra -Werror -o build/test/test_display_options.exe tests/native/test_display_options.c
 build/test/test_display_options.exe
 
@@ -65,6 +65,8 @@ $Z -std=c11 -Wall -Wextra -Werror -o build/test/test_render_policy.exe tests/nat
 build/test/test_render_policy.exe
 $Z -std=c11 -Wall -Wextra -Werror -o build/test/test_upscaler_policy.exe tests/native/test_upscaler_policy.c
 build/test/test_upscaler_policy.exe
+$Z -std=c11 -Wall -Wextra -Werror -o build/test/test_memory_policy.exe tests/native/test_memory_policy.c
+build/test/test_memory_policy.exe
 $Z -std=c11 -Iruntime -o build/test/test_output_scale.exe tests/native/test_output_scale.c runtime/nvn/output_scale.c
 build/test/test_output_scale.exe
 $Z -std=c11 -Wall -Wextra -Werror -o build/test/test_code_copy.exe tests/native/test_code_copy.c
