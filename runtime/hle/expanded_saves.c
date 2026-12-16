@@ -7,8 +7,7 @@
 #include "quickstep_save.h"
 #include "../ui/menu.h"
 #include "../input_bind.h"
-
-extern bool xcde_delete_manual_save(unsigned story, unsigned file);
+#include "textswap.h"
 
 enum { UI_STATE = 0x90, UI_VISIBLE = 0x88, UI_MODE = 0x8c,
        UI_TOTAL = 0x9c, UI_SELECTED = 0xa8, SEQUENCE_UI = 0x130 };
@@ -141,8 +140,16 @@ void xcde_save_tick(Cpu *c) {
     // The manager owns a holder. Its +8 field references the playing context,
     // as in the native eligibility check at 0x70005373f0.
     uint32_t story = xcde_expanded_saves_story(c, LD64(manager + 8) + 8);
-    timed_file = xcde_save_history(story).next;
-    if (!timed_file) return;
+    int limit = __atomic_load_n(&g_settings.monado_autosave_count, __ATOMIC_RELAXED);
+    if (!xcde_poll_autosave_target(story, limit, generation, &timed_file)) {
+        retry_at = 0; // Recheck eligibility next frame, without waiting for I/O.
+        return;
+    }
+    if (!timed_file) {
+        LOG("[save] no writable Monado autosave slot, retrying in 30 seconds\n");
+        retry_at = now + 30000000000ull;
+        return;
+    }
     // Request kind zero. Ignore the game's event cooldown for this independent
     // timer. The guest still checks its save restrictions before each stage.
     uint64_t request = c->sp - 0x20;
@@ -565,6 +572,40 @@ static uint64_t call3(Cpu *c, uint64_t fn, uint64_t a, uint64_t b, uint64_t d) {
     return result;
 }
 
+// These labels appear inside the game, including Korean (which has no
+// launcher locale). Match the game's text folders and the live swap target.
+typedef struct {
+    const char *code, *timed, *game, *manual, *empty, *create, *cycle, *failed, *remove, *confirm;
+} SaveText;
+
+static const SaveText *save_text(void) {
+    static const SaveText labels[] = {
+        {"en-US", "Monado autosave", "Game autosave", "Manual Save %u", "No data", "New save",
+         "Switch autosave", "Delete failed", "Delete", "Delete Manual Save %u?"},
+        {"ja", "モナドオートセーブ", "ゲームオートセーブ", "手動セーブ %u", "データなし", "新規セーブ",
+         "オートセーブ切替", "削除失敗", "削除", "手動セーブ %u を削除しますか？"},
+        {"fr", "Sauvegarde auto Monado", "Sauvegarde auto du jeu", "Sauvegarde manuelle %u", "Aucune donnée", "Nouvelle sauvegarde",
+         "Changer de sauvegarde auto", "Échec de la suppression", "Supprimer", "Supprimer la sauvegarde manuelle %u ?"},
+        {"de", "Monado-Autosave", "Spiel-Autosave", "Spielstand %u", "Keine Daten", "Neuer Spielstand",
+         "Autosave wechseln", "Löschen fehlgeschlagen", "Löschen", "Spielstand %u löschen?"},
+        {"it", "Autosalvataggio Monado", "Autosalvataggio di gioco", "Salvataggio manuale %u", "Nessun dato", "Nuovo salvataggio",
+         "Cambia autosalvataggio", "Eliminazione fallita", "Elimina", "Eliminare il salvataggio manuale %u?"},
+        {"es", "Autoguardado de Monado", "Autoguardado del juego", "Guardado manual %u", "Sin datos", "Nueva partida guardada",
+         "Cambiar autoguardado", "Error al borrar", "Borrar", "¿Borrar el guardado manual %u?"},
+        {"ko", "모나도 자동 저장", "게임 자동 저장", "수동 저장 %u", "데이터 없음", "새 저장",
+         "자동 저장 전환", "삭제 실패", "삭제", "수동 저장 %u을(를) 삭제하시겠습니까?"},
+        {"zh-Hans", "蒙纳多自动存档", "游戏自动存档", "手动存档 %u", "无数据", "新存档",
+         "切换自动存档", "删除失败", "删除", "要删除手动存档 %u 吗？"},
+        {"zh-Hant", "蒙納多自動存檔", "遊戲自動存檔", "手動存檔 %u", "無資料", "新存檔",
+         "切換自動存檔", "刪除失敗", "刪除", "要刪除手動存檔 %u 嗎？"},
+    };
+    const char *code = textswap_enabled() ? textswap_target_language() : settings_language();
+    if (!strcmp(code, "zh-CN")) code = "zh-Hans";
+    for (unsigned i = 0; i < sizeof labels / sizeof labels[0]; ++i)
+        if (!strcmp(labels[i].code, code)) return &labels[i];
+    return &labels[0];
+}
+
 // Use the card's own text widgets. The four physical cards are rebound
 // as the player scrolls, so both full and empty labels follow the file ID.
 static uint64_t card_node(Cpu *c, uint64_t layout, unsigned card, const char *path) {
@@ -595,20 +636,21 @@ void xcde_save_card(Cpu *c) {
     unsigned file = LD16(record + 0x44);
     bool automatic = LD8(record + 0x46);
     bool full = LD32(record + 0x3c) & 1;
+    const SaveText *text = save_text();
     char label[80];
     if (automatic && file) {
         AutosaveHistory history = menu_history(state);
-        snprintf(label, sizeof label, "Monado autosave");
+        snprintf(label, sizeof label, "%s", text->timed);
         if (history.count > 1 && LD32(ui + UI_MODE) == 1)
             for (unsigned i = 0; i < history.count; ++i)
                 if (history.ids[i] == file)
-                    snprintf(label, sizeof label, "Monado autosave %u/%u", i + 1, history.count);
-    } else if (automatic) snprintf(label, sizeof label, "Game autosave");
-    else snprintf(label, sizeof label, "Manual Save %u", file + 1);
+                    snprintf(label, sizeof label, "%s %u/%u", text->timed, i + 1, history.count);
+    } else if (automatic) snprintf(label, sizeof label, "%s", text->game);
+    else snprintf(label, sizeof label, text->manual, file + 1);
     if (!full) {
         char empty[96];
         snprintf(empty, sizeof empty, "%s  -  %s", label,
-                 automatic || LD32(ui + UI_MODE) ? "No data" : "New save");
+                 automatic || LD32(ui + UI_MODE) ? text->empty : text->create);
         card_text(c, layout, card, "SubBase_mc/rect_text20_mc", empty);
         card_text(c, layout, card, "SubBase_mc/rect_text21_mc", empty);
         return;
@@ -703,10 +745,11 @@ void xcde_save_footer_label(Cpu *c) {
     footer.frame = 0;
     if (!c->x[0]) { footer.shown = 0; return; }
     unsigned action = footer.shown & ~DELETE_KEYBOARD;
-    const char *label = action == SWITCH_AUTOSAVE ? "Switch autosave" :
-                        action == DELETE_FAILED ? "Delete failed" : "Delete";
+    const SaveText *text = save_text();
+    const char *label = action == SWITCH_AUTOSAVE ? text->cycle :
+                        action == DELETE_FAILED ? text->failed : text->remove;
     uint64_t scratch = c->sp - 0x80;
-    strcpy((char *)(uintptr_t)scratch, label);
+    snprintf((char *)(uintptr_t)scratch, 96, "%s", label);
     native_call(c, 0x700057c210ull, c->x[0], scratch);
 }
 
@@ -723,7 +766,7 @@ void xcde_save_delete_dialog(Cpu *c) {
         FATAL("[expanded-saves] unexpected overwrite dialog layout\n");
 
     uint64_t message = c->sp - 0x80;
-    snprintf((char *)(uintptr_t)message, 96, "Delete Manual Save %u?", deletion.file + 1);
+    snprintf((char *)(uintptr_t)message, 96, save_text()->confirm, deletion.file + 1);
     native_call(c, 0x7000591d90ull, descriptor + 0x28, 0);
     native_call(c, 0x7000591c10ull, descriptor + 0x28, message);
     ST8(descriptor + 0x70, 1); // Start on No. Back also returns No.
@@ -821,7 +864,7 @@ void xcde_save_menu_input(Cpu *c) {
     bool down = input_save_delete_down();
     unsigned commands = LD32(sequence + 0x260);
     bool allowed = __atomic_load_n(&g_settings.manual_save_delete, __ATOMIC_RELAXED)
-        && !menu_is_open() && !LD8(record + 0x46) && file < xcde_save_manual_count()
+        && xcde_manual_delete_available() && !menu_is_open() && !LD8(record + 0x46) && file < xcde_save_manual_count()
         && row == file + 2 && (LD32(record + 0x3c) & 1) && LD32(record + 0x40) == 4;
     bool same = sequence == deletion.sequence && state == deletion.state && mode == deletion.mode
         && story == deletion.story && row == deletion.row && file == deletion.file;

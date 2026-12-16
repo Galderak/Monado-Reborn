@@ -414,6 +414,59 @@ static void test_autosave_history(void) {
     }
     h = xcde_autosave_history(0, 100);
     CHECK(h.count == MONADO_AUTOSAVE_MAX && h.ids[0] == MONADO_AUTOSAVE_MAX && h.next == 1);
+    save_header("bfsgame10a.sav", 0);
+    h = xcde_autosave_history(0, 10);
+    CHECK(h.count == 9 && h.next == 1);
+    char path[1200];
+    path_join(path, sizeof path, root, "bfsgame01a.sav");
+    CHECK(write_text(path, "short") == 0);
+    h = xcde_autosave_history(0, 10);
+    CHECK(h.count == 8 && h.next == 3);
+
+    // Polling on the game thread must return even with the journal busy.
+    uint16_t file = 0;
+    pthread_mutex_lock(&g_journal_lock);
+    CHECK(!xcde_poll_autosave_target(0, 10, 1, &file));
+    CHECK(!xcde_poll_autosave_target(0, 10, 1, &file));
+    pthread_mutex_unlock(&g_journal_lock);
+    // Change story and load generation while the first result is pending.
+    for (int i = 0; i < 2000; ++i) {
+        if (xcde_poll_autosave_target(1, 1, 2, &file)) break;
+        usleep(1000);
+    }
+    CHECK(file == 1);
+    g_save_dir = old;
+}
+
+static void test_manual_delete(void) {
+    reset_tree();
+    const char *old = g_save_dir;
+    g_save_dir = base;
+    g_njournals = 0;
+    char paths[7][1200], dir[1200], got[32];
+    const char *names[] = {"bfsgame00.sav", "bfsgame00.tmb", ".monado-quickstep/bfsgame00.sav",
+                           ".monado-stash/bfsgame00.sav.bin", "bfsgame00a.sav", "bfsgame01a.sav", "bfsmeria00.sav"};
+    path_join(dir, sizeof dir, root, ".monado-quickstep");
+    CHECK(xcde_utf8_mkdir(dir) == 0);
+    path_join(dir, sizeof dir, root, ".monado-stash");
+    CHECK(xcde_utf8_mkdir(dir) == 0);
+    for (int i = 0; i < 7; ++i) {
+        path_join(paths[i], sizeof paths[i], root, names[i]);
+        CHECK(write_text(paths[i], "original") == 0);
+    }
+    CHECK(!xcde_delete_manual_save(0, 0)); // no journal
+    CHECK(journal_mount(root) == 0);
+    CHECK(!xcde_delete_manual_save(2, 0));
+    CHECK(!xcde_delete_manual_save(0, 99));
+    qs_flush_fail = 1;
+    CHECK(!xcde_delete_manual_save(0, 0));
+    qs_flush_fail = 0;
+    for (int i = 0; i < 7; ++i)
+        CHECK(read_text(paths[i], got, sizeof got) == 0 && !strcmp(got, "original"));
+    CHECK(journal_commit(0) == 0);
+    CHECK(xcde_delete_manual_save(0, 0));
+    for (int i = 0; i < 7; ++i) CHECK(exists(paths[i]) == (i >= 4));
+    CHECK(!exists(journal));
     g_save_dir = old;
 }
 
@@ -424,6 +477,7 @@ int main(void) {
     test_journal_commit();
     test_save_write_and_unjournaled_commit();
     test_autosave_history();
+    test_manual_delete();
     rm_rf(base, false);
     printf(fails ? "FAILED (%d)\n" : "OK\n", fails);
     return fails ? 1 : 0;

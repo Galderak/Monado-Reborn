@@ -98,8 +98,10 @@ Open **Quality of life → Save** in the launcher or F1 menu. Monado autosave is
 * **Autosaves to keep** sets the number of Monado saves per story from 1 to 10. The default is 1.
   When the history fills up, the next timed save replaces its oldest entry. Reducing the limit hides
   older entries without deleting them. Reopen **Load** after changing the limit to refresh the list.
-  Turning the timer off leaves the saved history available.
+  Turning the timer off leaves the saved history available. If damaged files occupy the remaining slots,
+  Monado rotates the readable entries and leaves the damaged files untouched.
 * **Allow manual save deletion** is on by default. Both autosaves are protected.
+  The Delete command requires save journaling and is hidden when `XCDE_SAVE_JOURNAL_OFF` is set.
 
 In **Load**, highlight **Monado autosave**. Green arrows appear when more than one save is available.
 Press **Left** or **Right** on the D-pad,

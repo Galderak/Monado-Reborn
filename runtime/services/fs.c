@@ -31,6 +31,11 @@
 
 const char *g_save_dir = "save";
 static int romfs_fd = -1;
+static bool user_journal_mounted;
+
+bool xcde_manual_delete_available(void) {
+    return __atomic_load_n(&user_journal_mounted, __ATOMIC_RELAXED);
+}
 
 // ------------------------------------------------------------------ RomFS file index (offset -> path)
 typedef struct { uint64_t start, size; char *path; int fd; const uint8_t *mem; } Overlay;
@@ -64,6 +69,7 @@ RT_ON_RESET(fs_reset) {
     if (romfs_fd >= 0) close(romfs_fd);
     romfs_fd = -1;
     g_save_dir = "save";
+    __atomic_store_n(&user_journal_mounted, false, __ATOMIC_RELAXED);
 }
 
 static int rom_cmp(const void *a, const void *b) {
@@ -866,7 +872,7 @@ static int journal_commit(int j) {
 // import or journal recovery). Only the header is needed to choose a file.
 // The guest still validates full payloads and writes each save and its own
 // thumbnail and metadata through the normal journal.
-AutosaveHistory xcde_autosave_history(unsigned story, int limit) {
+static AutosaveHistory scan_history(const char *dir, unsigned story, int limit) {
     AutosaveHistory history = {0};
     uint64_t stamps[MONADO_AUTOSAVE_MAX];
     if (story > 1) return history;
@@ -874,7 +880,7 @@ AutosaveHistory xcde_autosave_history(unsigned story, int limit) {
     pthread_mutex_lock(&g_journal_lock);
     for (unsigned id = 1; id <= MONADO_AUTOSAVE_MAX; ++id) {
         char path[1200];
-        int n = snprintf(path, sizeof path, "%s/save_0/%s%02ua.sav", g_save_dir,
+        int n = snprintf(path, sizeof path, "%s/save_0/%s%02ua.sav", dir,
                          story ? "bfsmeria" : "bfsgame", id);
         if (n < 0 || n >= (int)sizeof path) break;
         struct stat sb;
@@ -899,11 +905,63 @@ AutosaveHistory xcde_autosave_history(unsigned story, int limit) {
         history.ids[i] = id;
     }
     pthread_mutex_unlock(&g_journal_lock);
-    if (history.count >= keep) {
-        history.count = keep;
-        history.next = history.ids[keep - 1];
+    // If damaged or unreadable files occupy the remaining names, rotate
+    // the valid subset. Never overwrite an unknown file or the game save.
+    if (history.count >= keep || (!history.next && history.count)) {
+        if (history.count > keep) history.count = keep;
+        history.next = history.ids[history.count - 1];
     }
     return history;
+}
+
+AutosaveHistory xcde_autosave_history(unsigned story, int limit) {
+    return scan_history(g_save_dir, story, limit);
+}
+
+// One producer (the save manager), one short-lived reader. Only the reader
+// waits on the journal or disk. The copied directory survives a guest reset.
+enum { TARGET_IDLE, TARGET_READING, TARGET_READY };
+static struct {
+    int state, limit;
+    unsigned story;
+    uint64_t generation;
+    char dir[1100];
+    uint16_t file;
+} target;
+
+static void *read_target(void *unused) {
+    (void)unused;
+    target.file = scan_history(target.dir, target.story, target.limit).next;
+    __atomic_store_n(&target.state, TARGET_READY, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+bool xcde_poll_autosave_target(unsigned story, int limit, uint64_t generation, uint16_t *file) {
+    int state = __atomic_load_n(&target.state, __ATOMIC_ACQUIRE);
+    if (state == TARGET_READING) return false;
+    if (state == TARGET_READY && target.generation == generation && target.story == story
+            && target.limit == limit && !strcmp(target.dir, g_save_dir)) {
+        *file = target.file;
+        __atomic_store_n(&target.state, TARGET_IDLE, __ATOMIC_RELAXED);
+        return true;
+    }
+    target.generation = generation;
+    target.story = story;
+    target.limit = limit;
+    *file = 0;
+    if (strlen(g_save_dir) >= sizeof target.dir) {
+        __atomic_store_n(&target.state, TARGET_IDLE, __ATOMIC_RELAXED);
+        return true;
+    }
+    strcpy(target.dir, g_save_dir);
+    pthread_t thread;
+    __atomic_store_n(&target.state, TARGET_READING, __ATOMIC_RELAXED);
+    if (pthread_create(&thread, NULL, read_target, NULL)) {
+        __atomic_store_n(&target.state, TARGET_IDLE, __ATOMIC_RELAXED);
+        return true; // No destination. Let the timer back off before retrying.
+    }
+    pthread_detach(thread);
+    return false;
 }
 
 // Save/Load owns the selection. Accept only numeric manual IDs and operate
@@ -1084,6 +1142,8 @@ static Service *open_host_fs(const char *sub) {
     xcde_utf8_mkdir(cmd);
     LOG("[fs] mounted host directory %s\n", fs->root);
     if (fs->save && !getenv("XCDE_SAVE_JOURNAL_OFF")) fs->journal = journal_mount(fs->root);
+    if (!strcmp(sub, "save_0"))
+        __atomic_store_n(&user_journal_mounted, fs->journal >= 0, __ATOMIC_RELAXED);
     return service_new("IFileSystem", filesystem, fs);
 }
 
