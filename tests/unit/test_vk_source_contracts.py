@@ -446,6 +446,25 @@ class VulkanSourceContracts(unittest.TestCase):
         self.assertIn("Cannot have undefined format", sl_log)
         self.assertIn("if (++undef_count > 1) return;", sl_log)
 
+    def test_precompile_and_unused_fsr4_extensions_are_gated(self):
+        """#472: --precompile skips FG and HDR/FSR4 extensions; FP8 extensions stay restricted to discrete AMD."""
+        fg = (ROOT / "runtime/nvn/vulkan/temporal_fg.inc").read_text(encoding="utf-8")
+        wanted = fg.split("bool tmp_frame_gen_wanted(void) {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn('!getenv("XCDE_PRECOMPILING")', wanted)
+        self.assertLess(wanted.index('!getenv("XCDE_PRECOMPILING")'), wanted.index("ffx_load()"))
+
+        inst = DEVICE.split("static void create_instance(void) {", 1)[1].split("static void pick_device(void) {", 1)[0]
+        self.assertIn('L"RTSSVkLayer64.dll"', inst)
+        self.assertIn('L"RTSSHooks64.dll"', inst)
+        self.assertIn("!precompiling && instance_has_ext(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME)", inst)
+
+        dev = DEVICE.split("static void create_device(void) {", 1)[1].split("static void create_swapchain(void) {", 1)[0]
+        self.assertIn("bool fsr4_wanted = !legacy && !precompiling", dev)
+        self.assertIn("bool fsr4_fp8_wanted = fsr4_wanted && g_vk.props.vendorID == 0x1002", dev)
+        self.assertIn("if (fsr4_fp8_wanted && has_ext(ep, ne, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME))", dev)
+        self.assertIn("if (fsr4_fp8_wanted && has_ext(ep, ne, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME))", dev)
+        self.assertIn("bool hdr_meta_ext = !precompiling && has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME);", dev)
+
 
 if __name__ == "__main__":
     unittest.main()
