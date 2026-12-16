@@ -1697,7 +1697,7 @@ static Settings quality_settings() {
     v.upscale_quality=g.uquality;
     v.dof_off=!g.dof; v.game_blur=g.game_blur; v.taa_off=!g.taa; v.frame_gen=g.frame_gen;
     v.dynamic_min_height=g.dynamic_min_height; v.dynamic_max_height=g.dynamic_max_height;
-    v.effects_off=g.effects_off; v.grass_lod=grass_lod_valid(g.grass_lod); v.graphics=g.graphics;
+    v.effects_off=g.effects_off; v.grass_lod=grass_lod_valid(g.grass_lod); v.environment_draw_distance=g.environment_draw_distance; v.graphics=g.graphics;
     v.fps=xcde_fps_clamp(g.fps); v.fps_limiter=xcde_fps_limiter_valid(g.fps_limiter);
     v.cutscene_mode=g.cut_fg ? 2 : g.cutscenes ? 1 : 0; return v;
 }
@@ -1712,7 +1712,7 @@ static void quality_from_settings(const Settings &v) {
     g.uquality=v.upscale_quality;
     g.dof=!v.dof_off; g.game_blur=v.game_blur; g.taa=!v.taa_off; g.frame_gen=v.frame_gen;
     g.dynamic_min_height=v.dynamic_min_height; g.dynamic_max_height=v.dynamic_max_height; g.effects_off=v.effects_off;
-    g.grass_lod=grass_lod_valid(v.grass_lod); g.graphics=v.graphics;
+    g.grass_lod=grass_lod_valid(v.grass_lod); g.environment_draw_distance=v.environment_draw_distance > 0 ? v.environment_draw_distance : 100; g.graphics=v.graphics;
     g.cut_fg=v.cutscene_mode==2; g.cutscenes=v.cutscene_mode ? 1 : 0;
 }
 // ------------------------------------------------------------------ GitHub #119: update check

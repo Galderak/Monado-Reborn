@@ -37,7 +37,8 @@ static void mem_plan_compute(void) {
     uint64_t total = 0, avail = 0, commit = 0;
     plat_mem_status(&total, &avail, &commit);
     XcdeMemHw hw = {.ram_total_mb = total ? (uint32_t)(total >> 20) : (uint32_t)SDL_GetSystemRAM(),
-                    .ram_avail_mb = (uint32_t)((commit && commit < avail ? commit : avail) >> 20)};
+                    .ram_avail_mb = (uint32_t)((commit && commit < avail ? commit : avail) >> 20),
+                    .low_memory = g_settings.gpu_performance};
     if (g_vk.vma) {
         uint32_t h = mem_vram_heap();
         hw.vram_mb = (uint32_t)(g_vk.memory_props.memoryHeaps[h].size >> 20);
@@ -49,9 +50,10 @@ static void mem_plan_compute(void) {
     mem_plan = xcde_memory_plan(&hw);
     mem_plan_done = g_vk.vma != NULL;  // (before the device: RAM-only, done again once it exists)
     if (!mem_plan_done) return;
-    LOG("[mem] plan: RAM %u MB (%u free), VRAM heap %u MB (budget %u MB%s) -> tier %d; pipelines %u, libraries %u, "
+    LOG("[mem] plan: RAM %u MB (%u free), VRAM heap %u MB (budget %u MB%s%s) -> tier %d; pipelines %u, libraries %u, "
         "vertex cache %llu MB, transient ring %u x 64 MB%s\n",
-        hw.ram_total_mb, hw.ram_avail_mb, hw.vram_mb, hw.budget_mb, hw.integrated ? ", shared memory" : "", mem_plan.tier,
+        hw.ram_total_mb, hw.ram_avail_mb, hw.vram_mb, hw.budget_mb, hw.integrated ? ", shared memory" : "",
+        hw.low_memory ? ", low-memory" : "", mem_plan.tier,
         mem_plan.pipe_budget, mem_plan.lib_budget, (unsigned long long)(mem_plan.vcache_bytes >> 20), mem_plan.ring_chunks,
         mem_plan.low_ram_boot ? "; little free RAM at start: caches start trimmed" : "");
     if (mem_plan.low_ram_boot) atomic_store(&mem_level, XCDE_MEM_SOFT);

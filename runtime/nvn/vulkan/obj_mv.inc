@@ -15,8 +15,10 @@
 //       the dynamic object is visible (depth EQUAL rejects both occluded geometry and alpha-discarded hair/grass).
 
 #define MV_MAX_DRAWS 512
-#define MV_POS_CAP (1u << 20)        // 1,048,576 vec4 vertices = 16 MiB per buffer (x2 double-buffered)
-#define MV_UBO_ARENA_SZ (4u << 20)   // 4 MiB per-frame CPU snapshot of dynamic draws' vertex UBOs
+#define MV_POS_CAP_DEFAULT (512u << 10)  // 524,288 vec4 vertices = 8 MiB per buffer (x2 double-buffered)
+#define MV_POS_CAP_LOW (256u << 10)      // 262,144 vec4 vertices = 4 MiB per buffer (x2 on low-memory / 8 GB)
+#define MV_UBO_ARENA_SZ (2u << 20)       // 2 MiB per-frame CPU snapshot of dynamic draws' vertex UBOs
+#define MV_UBO_ALIGN 256u
 #define MV_MAX_DRAW_SLOTS 65536u
 #define MV_PIPE_CACHE_SZ 256
 #define MV_VS_CACHE_SZ 128
@@ -66,6 +68,7 @@ typedef struct {
 
 static VkBuffer mv_pos_buf[2];
 static VmaAllocation mv_pos_mem[2];
+static uint32_t mv_pos_cap;
 static bool mv_pos_init_tried;
 static VkDescriptorSetLayout mv_set1_layout;
 static VkShaderModule mv_fs_mod;
@@ -145,12 +148,26 @@ static bool mv_index_bounds(uint64_t iaddr, uint32_t count, uint32_t itype, bool
 }
 
 static bool mv_obj_enabled(void) {
-    static int on = -1;
-    if (on < 0) {
+    static int env_mode = -2;  // -1: auto, 0: forced off, 1: forced on
+    static bool low_end_logged;
+    if (env_mode == -2) {
         const char *e = getenv("XCDE_TMP_OBJ_MV");
-        on = !(e && *e == '0');
+        env_mode = !e ? -1 : (*e == '0' ? 0 : 1);
     }
-    return on && g_vk.vertex_stores && tmp_enabled();
+    if (!env_mode || !g_vk.vertex_stores || !tmp_enabled()) return false;
+    if (env_mode < 0) {
+        bool potato = g_settings.quality_preset == QUALITY_POTATO;
+        bool mem_pressure = vk_mem_level() >= XCDE_MEM_CRITICAL;
+        if (potato || mem_pressure) {
+            if (!low_end_logged) {
+                low_end_logged = true;
+                LOG("[tmp] per-object motion vectors off (%s; XCDE_TMP_OBJ_MV=1 to force)\n",
+                    potato ? "Potato preset" : "critical memory pressure");
+            }
+            return false;
+        }
+    }
+    return true;
 }
 
 static uint64_t mv_mix64(uint64_t h, uint64_t v) {
@@ -205,7 +222,8 @@ static bool mv_ensure_resources(void) {
     if (vkCreateDescriptorSetLayout(g_vk.dev, &li, NULL, &mv_set1_layout) != VK_SUCCESS) return false;
     mv_fs_mod = vk_builtin_shader("tmp_obj_mv.frag");
     if (!mv_fs_mod) return false;
-    VkDeviceSize bytes = (VkDeviceSize)MV_POS_CAP * 16;
+    mv_pos_cap = (g_settings.gpu_performance || vk_mem_plan()->tier == 0) ? MV_POS_CAP_LOW : MV_POS_CAP_DEFAULT;
+    VkDeviceSize bytes = (VkDeviceSize)mv_pos_cap * 16;
     for (int i = 0; i < 2; i++) {
         VkBufferCreateInfo bi = {
             .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -223,7 +241,7 @@ static bool mv_ensure_resources(void) {
             return false;
         }
     }
-    LOG("[tmp] T228 per-object motion vectors ready (%u verts / %.0f MiB x2)\n", MV_POS_CAP, (double)bytes / (1024.0 * 1024.0));
+    LOG("[tmp] T228 per-object motion vectors ready (%u verts / %.0f MiB x2)\n", mv_pos_cap, (double)bytes / (1024.0 * 1024.0));
     return true;
 }
 
@@ -441,8 +459,11 @@ static void mv_record_scene_draw(Prog *pr, Pipe *pp, const PipeKey *kp, bool use
     if (!mv_ubo_arena) {
         mv_ubo_arena = malloc(MV_UBO_ARENA_SZ);
         if (!mv_ubo_arena) return;
+        memset(mv_ubo_arena, 0, MV_UBO_ALIGN);  // slot 0: shared zero UBO fallback
     }
+    if (mv_ubo_used < MV_UBO_ALIGN) mv_ubo_used = MV_UBO_ALIGN;
     MvDrawRec *d = &mv_draws[mv_ndraws];
+    const MvDrawRec *prev_rec = mv_ndraws > 0 ? &mv_draws[mv_ndraws - 1] : NULL;
     memset(d, 0, sizeof *d);
     d->key = key;
     d->pr = pr;
@@ -466,18 +487,27 @@ static void mv_record_scene_draw(Prog *pr, Pipe *pp, const PipeKey *kp, bool use
         }
         if (need > 16384) need = 16384;
         need = (need + 15u) & ~15u;
-        if (mv_ubo_used + need > MV_UBO_ARENA_SZ) { mv_ubo_used = ubo_mark; return; }
-        d->ubo_off[k] = mv_ubo_used;
-        d->ubo_sz[k] = need;
-        uint8_t *dst = mv_ubo_arena + mv_ubo_used;
-        mv_ubo_used += need;
         Range r = (k >= 3 && k - 3 < 14) ? st.ubuf[0][k - 3] : (Range){0};
         if (r.addr >= HEAP_BASE && r.size > 0) {
             uint32_t cp = r.size < need ? (uint32_t)r.size : need;
+            // Deduplicate identical UBOs (especially shared per-frame camera/view UBOs) against the previous draw.
+            if (prev_rec && prev_rec->ubo_sz[k] == need && cp == need &&
+                memcmp(mv_ubo_arena + prev_rec->ubo_off[k], (const void *)(uintptr_t)r.addr, cp) == 0) {
+                d->ubo_off[k] = prev_rec->ubo_off[k];
+                d->ubo_sz[k] = need;
+                continue;
+            }
+            uint32_t aligned = (need + (MV_UBO_ALIGN - 1u)) & ~(MV_UBO_ALIGN - 1u);
+            if (mv_ubo_used + aligned > MV_UBO_ARENA_SZ) { mv_ubo_used = ubo_mark; return; }
+            d->ubo_off[k] = mv_ubo_used;
+            d->ubo_sz[k] = need;
+            uint8_t *dst = mv_ubo_arena + mv_ubo_used;
+            mv_ubo_used += aligned;
             memcpy(dst, (const void *)(uintptr_t)r.addr, cp);
             if (cp < need) memset(dst + cp, 0, need - cp);
         } else {
-            memset(dst, 0, need);
+            d->ubo_off[k] = 0;  // shared zeroed slot 0
+            d->ubo_sz[k] = need <= MV_UBO_ALIGN ? need : MV_UBO_ALIGN;
         }
     }
     d->use_index = use_index;
@@ -507,7 +537,7 @@ static void mv_record_scene_draw(Prog *pr, Pipe *pp, const PipeKey *kp, bool use
     mv_ndraws++;
 }
 
-static bool mv_bind_vset(VkCommandBuffer cb, const MvDrawRec *d, VkPipelineLayout layout) {
+static bool mv_bind_vset(VkCommandBuffer cb, const MvDrawRec *d, VkPipelineLayout layout, VkSpan ubo_span) {
     Prog *pr = d->pr;
     VkDescriptorBufferInfo bi[MAX_BIND];
     VkWriteDescriptorSet wr[MAX_BIND];
@@ -518,12 +548,9 @@ static bool mv_bind_vset(VkCommandBuffer cb, const MvDrawRec *d, VkPipelineLayou
         if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && b->binding < 18) {
             uint32_t k = b->binding;
             if (d->ubo_sz[k]) {
-                VkSpan sp = vk_transient_copy(mv_ubo_arena + d->ubo_off[k], d->ubo_sz[k], 256);
-                bi[nw] = (VkDescriptorBufferInfo){sp.buf, sp.off, d->ubo_sz[k]};
+                bi[nw] = (VkDescriptorBufferInfo){ubo_span.buf, ubo_span.off + d->ubo_off[k], d->ubo_sz[k]};
             } else {
-                static const uint8_t z[256];
-                VkSpan sp = vk_transient_copy(z, sizeof z, 256);
-                bi[nw] = (VkDescriptorBufferInfo){sp.buf, sp.off, sizeof z};
+                bi[nw] = (VkDescriptorBufferInfo){ubo_span.buf, ubo_span.off, MV_UBO_ALIGN};
             }
         } else if (b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && b->binding == GMEM_BUFFER_INDEX) {
             if (!gmem_buf) return false;
@@ -596,7 +623,15 @@ void vk_tmp_obj_mv_pass(VkCommandBuffer cb, VkImageView mv_view, TexBackend *dep
 
     for (int i = 0; i < mv_ndraws; i++) {
         const MvDrawRec *d = &mv_draws[i];
-        if (pos_used + d->slots > MV_POS_CAP) break;
+        if (pos_used + d->slots > mv_pos_cap) {
+            static bool cap_logged;
+            if (!cap_logged) {
+                cap_logged = true;
+                LOG("[tmp] T228 object MV cap hit (%u + %u > %u verts at draw %d/%d)\n",
+                    pos_used, d->slots, mv_pos_cap, i, mv_ndraws);
+            }
+            break;
+        }
         MvVsEntry *ve = mv_get_vs(d->pr);
         if (!ve || !ve->vs || !ve->layout) continue;
         VkPipeline pipe = mv_get_pipe(d->pp, ve, depth->format);
@@ -675,12 +710,21 @@ void vk_tmp_obj_mv_pass(VkCommandBuffer cb, VkImageView mv_view, TexBackend *dep
         return;
     }
 
+    // Upload the entire frame's deduplicated UBO snapshot once before the render pass.
+    uint32_t ubo_bytes = mv_ubo_used >= MV_UBO_ALIGN ? mv_ubo_used : MV_UBO_ALIGN;
+    VkSpan ubo_span = vk_transient_copy(mv_ubo_arena, ubo_bytes, MV_UBO_ALIGN);
+    if (!ubo_span.buf) {
+        if (reset) mv_prev_n = 0;
+        mv_ndraws = 0;
+        return;
+    }
+
     static const VkComponentMapping id = {0};
     VkImageView dv = vk_image_view(depth, VK_IMAGE_VIEW_TYPE_2D, depth->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_DEPTH_BIT);
     VkDescriptorSet set1 = vk_alloc_set(mv_set1_layout);
     VkDescriptorBufferInfo s1bi[2] = {
-        {mv_pos_buf[prev_slot], 0, (VkDeviceSize)MV_POS_CAP * 16},
-        {mv_pos_buf[cur_slot], 0, (VkDeviceSize)MV_POS_CAP * 16},
+        {mv_pos_buf[prev_slot], 0, (VkDeviceSize)mv_pos_cap * 16},
+        {mv_pos_buf[cur_slot], 0, (VkDeviceSize)mv_pos_cap * 16},
     };
     VkWriteDescriptorSet s1wr[2] = {
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set1, .dstBinding = 0, .descriptorCount = 1,
@@ -715,11 +759,25 @@ void vk_tmp_obj_mv_pass(VkCommandBuffer cb, VkImageView mv_view, TexBackend *dep
     };
     vkCmdBeginRendering(cb, &ri);
 
+    // Track bound state across draws to avoid redundant driver calls inside the replay loop.
+    VkPipeline last_pipe = VK_NULL_HANDLE;
+    VkPipelineLayout last_layout = VK_NULL_HANDLE;
+    VkViewport last_vp = {0};
+    VkRect2D last_sc = {{0, 0}, {0, 0}};
+    VkCullModeFlags last_cull = 0;
+    VkFrontFace last_ff = 0;
+    VkPrimitiveTopology last_topo = 0;
+    VkBool32 last_pre = 0, last_dbe = 0;
+    float last_db[3] = {0};
+    VkBuffer last_vb_buf[17] = {0};
+    VkDeviceSize last_vb_off[17] = {0}, last_vb_sz[17] = {0};
+    bool state_valid = false;
+
     uint32_t cur_pos = 0;
     for (int i = 0; i < nready; i++) {
         const MvReadyDraw *rd = &mv_ready[i];
         const MvDrawRec *d = rd->d;
-        if (!mv_bind_vset(cb, d, rd->ve->layout)) continue;
+        if (!mv_bind_vset(cb, d, rd->ve->layout, ubo_span)) continue;
 
         uint32_t cur_off = cur_pos;
         cur_pos += d->slots;
@@ -739,21 +797,42 @@ void vk_tmp_obj_mv_pass(VkCommandBuffer cb, VkImageView mv_view, TexBackend *dep
             mv_next_map[next_n++] = (MvPrevSlot){d->key, cur_off, d->slots};
 
         uint32_t pc[8] = {cur_off, d->slots, prev_off, prev_count, d->base_vert, d->base_inst, d->vert_stride, flags};
-        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, rd->pipe);
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, rd->ve->layout, 1, 1, &set1, 0, NULL);
+        if (rd->pipe != last_pipe) {
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, rd->pipe);
+            last_pipe = rd->pipe;
+        }
+        if (rd->ve->layout != last_layout) {
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, rd->ve->layout, 1, 1, &set1, 0, NULL);
+            last_layout = rd->ve->layout;
+        }
         vkCmdPushConstants(cb, rd->ve->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof pc, pc);
-        vkCmdSetViewport(cb, 0, 1, &d->vp);
-        vkCmdSetScissor(cb, 0, 1, &d->sc);
-        vkCmdSetCullMode(cb, d->cull);
-        vkCmdSetFrontFace(cb, d->front_face);
-        vkCmdSetPrimitiveTopology(cb, d->topo);
-        vkCmdSetPrimitiveRestartEnable(cb, d->prim_restart);
-        vkCmdSetDepthBiasEnable(cb, d->depth_bias_on);
-        vkCmdSetDepthBias(cb, d->depth_bias[1], d->depth_bias[2], d->depth_bias[0]);
+        if (!state_valid || memcmp(&d->vp, &last_vp, sizeof last_vp) != 0) {
+            vkCmdSetViewport(cb, 0, 1, &d->vp);
+            last_vp = d->vp;
+        }
+        if (!state_valid || memcmp(&d->sc, &last_sc, sizeof last_sc) != 0) {
+            vkCmdSetScissor(cb, 0, 1, &d->sc);
+            last_sc = d->sc;
+        }
+        if (!state_valid || d->cull != last_cull) { vkCmdSetCullMode(cb, d->cull); last_cull = d->cull; }
+        if (!state_valid || d->front_face != last_ff) { vkCmdSetFrontFace(cb, d->front_face); last_ff = d->front_face; }
+        if (!state_valid || d->topo != last_topo) { vkCmdSetPrimitiveTopology(cb, d->topo); last_topo = d->topo; }
+        if (!state_valid || d->prim_restart != last_pre) { vkCmdSetPrimitiveRestartEnable(cb, d->prim_restart); last_pre = d->prim_restart; }
+        if (!state_valid || d->depth_bias_on != last_dbe) { vkCmdSetDepthBiasEnable(cb, d->depth_bias_on); last_dbe = d->depth_bias_on; }
+        if (!state_valid || memcmp(d->depth_bias, last_db, sizeof last_db) != 0) {
+            vkCmdSetDepthBias(cb, d->depth_bias[1], d->depth_bias[2], d->depth_bias[0]);
+            memcpy(last_db, d->depth_bias, sizeof last_db);
+        }
+        state_valid = true;
         for (uint32_t sm = d->used_streams & 0x1ffffu; sm; ) {
             int s = __builtin_ctz(sm);
             sm &= sm - 1u;
-            vkCmdBindVertexBuffers2(cb, (uint32_t)s, 1, &rd->vb_bufs[s], &rd->vb_offs[s], &rd->vb_szs[s], NULL);
+            if (rd->vb_bufs[s] != last_vb_buf[s] || rd->vb_offs[s] != last_vb_off[s] || rd->vb_szs[s] != last_vb_sz[s]) {
+                vkCmdBindVertexBuffers2(cb, (uint32_t)s, 1, &rd->vb_bufs[s], &rd->vb_offs[s], &rd->vb_szs[s], NULL);
+                last_vb_buf[s] = rd->vb_bufs[s];
+                last_vb_off[s] = rd->vb_offs[s];
+                last_vb_sz[s] = rd->vb_szs[s];
+            }
         }
         if (!d->use_index) {
             vkCmdDraw(cb, d->count, d->inst, d->first, d->base_inst);

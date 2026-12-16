@@ -21,6 +21,9 @@
 #include "../../native_intervals.h"
 #include "gpu_probe.h"
 #include "../../upscaler_policy.h"
+#include "../../quality_policy.h"
+#include "../../prop_lod.h"
+#include "../../hle/foliage_distance.h"
 #include "../../cache_validation.h"
 #include "../../host/atomic_file.h"
 #include "../output_scale.h"
@@ -182,9 +185,17 @@ static void pick_device(void) {
     vkGetPhysicalDeviceProperties(g_vk.phys, &g_vk.props);
     vkGetPhysicalDeviceMemoryProperties(g_vk.phys, &g_vk.memory_props);
     g_vk.driver_props = (VkPhysicalDeviceDriverProperties){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceSubgroupProperties sub_props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+                                                    .pNext = &g_vk.driver_props};
+    VkPhysicalDeviceSubgroupSizeControlProperties ssc_props = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES,
+        .pNext = &sub_props};
     VkPhysicalDeviceProperties2 props2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-                                          .pNext = &g_vk.driver_props};
+                                          .pNext = g_vk.api_version >= VK_API_VERSION_1_3 ? (void *)&ssc_props : (void *)&sub_props};
     vkGetPhysicalDeviceProperties2(g_vk.phys, &props2);
+    g_vk.min_subgroup_size = (g_vk.api_version >= VK_API_VERSION_1_3 && ssc_props.minSubgroupSize)
+                                 ? ssc_props.minSubgroupSize
+                                 : sub_props.subgroupSize;
 
     VkPhysicalDeviceMemoryProperties mp;
     vkGetPhysicalDeviceMemoryProperties(g_vk.phys, &mp);
@@ -210,8 +221,9 @@ static void pick_device(void) {
 }
 
 bool vk_amd_igpu_vendor_driver(void) {
-    return g_vk.props.vendorID == 0x1002 && g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU &&
-           g_vk.driver_props.driverID != VK_DRIVER_ID_MESA_RADV;
+    return xcde_amd_igpu_needs_vega_fix(g_vk.props.vendorID, g_vk.props.deviceType,
+                                        g_vk.driver_props.driverID == VK_DRIVER_ID_MESA_RADV,
+                                        g_vk.min_subgroup_size);
 }
 
 // [XCDE] The "Automatic" upscaler (runtime/upscaler_policy.h), once the device exists. A pick whose component does not
@@ -791,6 +803,27 @@ static void create_device(void) {
         LOG("[mem] test: device-local heaps limited to %llu MB (XCDE_VRAM_LIMIT_MB)\n", (unsigned long long)(cap >> 20));
     }
     VK_CHECK(vmaCreateAllocator(&ai, &g_vk.vma));
+    if (g_settings_first_run && !getenv("LARECOMP_HIDDEN") && !getenv("XCDE_DETERMINISTIC") && !getenv("XCDE_INPUT_REPLAY")) {
+        g_settings_first_run = false;
+        uint64_t ram_total = 0, ram_avail = 0, ram_commit = 0;
+        plat_mem_status(&ram_total, &ram_avail, &ram_commit);
+        uint32_t ram_mb = ram_total ? (uint32_t)(ram_total >> 20) : (uint32_t)SDL_GetSystemRAM();
+        VkDeviceSize vram = 0;
+        for (uint32_t i = 0; i < g_vk.memory_props.memoryHeapCount; i++)
+            if ((g_vk.memory_props.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
+                g_vk.memory_props.memoryHeaps[i].size > vram)
+                vram = g_vk.memory_props.memoryHeaps[i].size;
+        bool integrated = g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        int pick = xcde_quality_default_for_hw(integrated, ram_mb, (uint32_t)(vram >> 20));
+        if (pick != QUALITY_BALANCED) {
+            xcde_quality_apply(&g_settings, pick);
+            xcde_set_prop_lod_percent(g_settings.environment_draw_distance);
+            xcde_foliage_configure(g_settings.grass_lod);
+            LOG("[vk] first run: selected '%s' quality preset (%s, %u MiB RAM, %u MiB VRAM)\n",
+                xcde_quality_name(pick), integrated ? "integrated GPU" : "discrete GPU",
+                ram_mb, (unsigned)(vram >> 20));
+        }
+    }
     vk_mem_plan_init();  // [XCDE] size the RAM / VRAM pools for this machine (runtime/memory_policy.h)
 
     VkSemaphoreTypeCreateInfo st = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,

@@ -7,7 +7,7 @@
 enum { QUALITY_BALANCED = 0, QUALITY_QUALITY, QUALITY_HANDHELD, QUALITY_PERFORMANCE, QUALITY_POTATO, QUALITY_CUSTOM, QUALITY_COUNT };
 enum { EFFECT_TSSAO = 1, EFFECT_SSR = 2, EFFECT_BLOOM = 4, EFFECT_GODRAY = 8, EFFECT_CLOUD_SHADOW = 16 };
 typedef struct {
-    int resolution, upscaler, aa, min_h, max_h, upscale_quality, grass_lod;
+    int resolution, upscaler, aa, min_h, max_h, upscale_quality, grass_lod, env_draw_distance;
     bool automatic, dof_off, blur, taa_off, frame_gen;
     unsigned effects;
     uint64_t graphics_packed;
@@ -56,6 +56,7 @@ static inline GraphicsOptions xcde_quality_graphics(int preset) {
         g.value[GFX_MOTION_BLUR] = 1;  // Off
         g.value[GFX_FUR_BLUR] = 1;     // Off
         g.value[GFX_PROP_LOD] = 1;     // Low (0.5x)
+        g.value[GFX_ACTOR_DISTANCE] = 1; // 0.5x monster draw distance
     }
     return g;
 }
@@ -68,6 +69,7 @@ static inline XcdeQuality xcde_quality_values(int preset) {
     q.blur = false;    // the game's AA / motion blur off in every preset (lib_nx.ini AntiAliasing / blur2 / furBlur)
     q.taa_off = true;  // the game's temporal AA off in every preset
     q.grass_lod = GRASS_DEFAULT;
+    q.env_draw_distance = 100;
     if (preset == QUALITY_QUALITY) {
         q.upscale_quality = UQ_NATIVE;
         q.grass_lod = GRASS_ULTRA;
@@ -88,6 +90,7 @@ static inline XcdeQuality xcde_quality_values(int preset) {
         q.min_h = 540;
         q.max_h = 720;
         q.grass_lod = GRASS_ORIGINAL;
+        q.env_draw_distance = 75;
     } else if (preset == QUALITY_POTATO) {
         q.resolution = RES_DYNAMIC;
         q.automatic = false;
@@ -96,16 +99,24 @@ static inline XcdeQuality xcde_quality_values(int preset) {
         q.min_h = 360;
         q.max_h = 540;
         q.grass_lod = GRASS_LOW;
+        q.env_draw_distance = 50;
     }
     GraphicsOptions g = xcde_quality_graphics(preset);
     q.graphics_packed = gfx_pack(&g);
     return q;
+}
+static inline int xcde_quality_default_for_hw(bool integrated, uint32_t ram_mb, uint32_t vram_mb) {
+    if (integrated) return (ram_mb > 0 && ram_mb < 11000) ? QUALITY_POTATO : QUALITY_HANDHELD;
+    if (vram_mb > 0 && vram_mb < 4096) return QUALITY_PERFORMANCE;
+    if (ram_mb > 0 && ram_mb < 11000 && vram_mb > 0 && vram_mb < 6144) return QUALITY_PERFORMANCE;
+    return QUALITY_BALANCED;
 }
 static inline XcdeQuality xcde_quality_current(const Settings *s) {
     XcdeQuality q = {0};
     q.resolution=s->res_mode; q.upscaler=s->upscaler; q.aa=s->antialias;
     q.min_h=s->dynamic_min_height; q.max_h=s->dynamic_max_height;
     q.upscale_quality=s->upscale_quality; q.grass_lod=grass_lod_valid(s->grass_lod);
+    q.env_draw_distance=s->environment_draw_distance > 0 ? s->environment_draw_distance : 100;
     q.automatic=s->upscaler_auto; q.dof_off=s->dof_off; q.blur=s->game_blur; q.taa_off=s->taa_off;
     q.frame_gen=s->frame_gen || s->cutscene_mode==2; q.effects=s->effects_off;
     q.graphics_packed=gfx_pack(&s->graphics);
@@ -117,7 +128,7 @@ static inline bool xcde_quality_equal(XcdeQuality a, XcdeQuality b) {
            a.max_h==b.max_h && a.automatic==b.automatic && a.dof_off==b.dof_off && a.blur==b.blur &&
            a.taa_off==b.taa_off && a.frame_gen==b.frame_gen && a.effects==b.effects &&
            a.upscale_quality==b.upscale_quality && a.grass_lod==b.grass_lod &&
-           a.graphics_packed==b.graphics_packed;
+           a.env_draw_distance==b.env_draw_distance && a.graphics_packed==b.graphics_packed;
 }
 static inline void xcde_quality_apply(Settings *s, int p) {
     if (p < 0 || p >= QUALITY_CUSTOM) return;
@@ -126,6 +137,7 @@ static inline void xcde_quality_apply(Settings *s, int p) {
     s->res_mode=q.resolution; s->upscaler=q.upscaler; s->antialias=q.aa;
     s->dynamic_min_height=q.min_h; s->dynamic_max_height=q.max_h;
     s->upscale_quality=q.upscale_quality; s->grass_lod=q.grass_lod;
+    s->environment_draw_distance=q.env_draw_distance;
     s->upscaler_auto=q.automatic; s->dof_off=q.dof_off; s->game_blur=q.blur; s->taa_off=q.taa_off;
     s->frame_gen=q.frame_gen; s->effects_off=q.effects;
     s->graphics=xcde_quality_graphics(p);

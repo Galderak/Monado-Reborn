@@ -173,6 +173,7 @@ typedef struct {
 } Settings;
 
 extern Settings g_settings;
+extern bool g_settings_first_run;  // [XCDE] true when xcde.ini did not exist at boot (first launch)
 // [XCDE] What "Automatic" resolved to on this GPU (runtime/upscaler_policy.h, set once the Vulkan device exists;
 // UPSCALE_FSR1 before). Re-reading xcde.ini (upscaler = auto) restores it instead of dropping back to FSR 1.
 extern int g_upscaler_auto_choice;

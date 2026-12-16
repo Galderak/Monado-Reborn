@@ -136,13 +136,25 @@ GuestFn dispatch_lookup(uint64_t addr) {
     return NULL;
 }
 
-// Direct-mapped cache in front of the binary search (2K entries = 32 KB/thread, L1D-resident).
-#define DCACHE 2048
+// 2-way set-associative cache in front of the binary search (1024 sets x 2 ways = 32 KB/thread, L1D-resident;
+// both ways share a single 32-byte half-cacheline). 98% of AArch64 guest functions are 16-byte aligned, so shifting
+// by 4 and XOR-folding avoids wasting 75% of slots and eliminates 2-way vtable conflict thrashing.
+#define DCACHE_SETS 1024
+typedef struct { uint64_t addr; GuestFn fn; } DcacheEntry;
 #ifdef __linux__
-static __thread __attribute__((tls_model("initial-exec"))) struct { uint64_t addr; GuestFn fn; } dcache[DCACHE];
+static __thread __attribute__((tls_model("initial-exec"))) DcacheEntry dcache[DCACHE_SETS][2];
 #else
-static __thread struct { uint64_t addr; GuestFn fn; } dcache[DCACHE];
+static __thread DcacheEntry dcache[DCACHE_SETS][2];
 #endif
+static inline unsigned dcache_hash(uint64_t pc) {
+    return (unsigned)((pc >> 4) ^ (pc >> 14)) & (DCACHE_SETS - 1);
+}
+static inline void dcache_insert(uint64_t pc, GuestFn f) {
+    DcacheEntry *set = dcache[dcache_hash(pc)];
+    set[1] = set[0];
+    set[0].addr = pc;
+    set[0].fn = f;
+}
 
 // [XCDE] Perf: keep dispatch_slow out-of-line so rt_dispatch's dcache-hit fast path stays leaf/zero-frame.
 __attribute__((noinline, cold)) static GuestFn dispatch_slow(Cpu *c) {
@@ -159,9 +171,7 @@ __attribute__((noinline, cold)) static GuestFn dispatch_slow(Cpu *c) {
     }
     for (int i = 0; i < override_count; i++)
         if (overrides[i].addr == pc) {  // [XCDE] cache overridden functions in dcache too
-            unsigned h = (unsigned)(pc >> 2) & (DCACHE - 1);
-            dcache[h].addr = pc;
-            dcache[h].fn = overrides[i].fn;
+            dcache_insert(pc, overrides[i].fn);
             return overrides[i].fn;
         }
     GuestFn f = dispatch_lookup(pc);
@@ -170,14 +180,12 @@ __attribute__((noinline, cold)) static GuestFn dispatch_slow(Cpu *c) {
         const char *s = loader_symbol_at(c->x[30], &off);
         FATAL("no function at %llx (lr=%llx %s+%llx)\n", pc, c->x[30], s ? s : "?", off);
     }
-    unsigned h = (unsigned)(pc >> 2) & (DCACHE - 1);
-    dcache[h].addr = pc;
-    dcache[h].fn = f;
+    dcache_insert(pc, f);
     return f;
 }
 
 // Always tail-calls, so chains of indirect jumps don't grow the host stack.
-// [XCDE] Wave 19: direct HLE fast path before probing the 256 KB dcache (NVN API calls are HLE stubs
+// [XCDE] Wave 19: direct HLE fast path before probing dcache (NVN API calls are HLE stubs
 // and previously missed dcache + called cold dispatch_slow on every single draw/bind call).
 void rt_dispatch(Cpu *c) {
     uint64_t pc = c->pc;
@@ -192,8 +200,10 @@ void rt_dispatch(Cpu *c) {
         GuestFn f = dispatch_slow(c);
         __attribute__((musttail)) return f(c);
     }
-    unsigned h = (unsigned)(pc >> 2) & (DCACHE - 1);
-    GuestFn f = __builtin_expect(dcache[h].addr == pc, 1) ? dcache[h].fn : dispatch_slow(c);
+    DcacheEntry *set = dcache[dcache_hash(pc)];
+    GuestFn f = __builtin_expect(set[0].addr == pc, 1) ? set[0].fn
+              : __builtin_expect(set[1].addr == pc, 1) ? set[1].fn
+              : dispatch_slow(c);
     __attribute__((musttail)) return f(c);
 }
 
@@ -207,8 +217,9 @@ GuestFn rt_resolve_fn(Cpu *c, uint64_t pc) {
         c->pc = pc;
         return dispatch_slow(c);
     }
-    unsigned h = (unsigned)(pc >> 2) & (DCACHE - 1);
-    if (__builtin_expect(dcache[h].addr == pc, 1)) return dcache[h].fn;
+    DcacheEntry *set = dcache[dcache_hash(pc)];
+    if (__builtin_expect(set[0].addr == pc, 1)) return set[0].fn;
+    if (__builtin_expect(set[1].addr == pc, 1)) return set[1].fn;
     c->pc = pc;
     return dispatch_slow(c);
 }

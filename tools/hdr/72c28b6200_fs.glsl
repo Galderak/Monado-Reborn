@@ -93,45 +93,29 @@ float psy_mean(vec3 v) { return v.x + ((v.y - v.x) + (v.z - v.x)) / 3.0; }
 // A residual in white-normalised LMS as the displacement it is in Rec. 709.
 vec3 psy_rgb_residual(vec3 normalized_lms) { return mulm(PSY_LMS_TO_BT709, normalized_lms * PSY_D65_WHITE_LMS); }
 
-// The finite response u of one cone in the log domain: log_u, and log_deficit = log(1 - u), kept as logarithms so
-// that neither end underflows.
-void psy_response_logs(float log_q, float k, float n, out float log_u, out float log_deficit) {
-    float latent = log(k) - log(1.0 - k) + n * log_q;
-    float correction = log(1.0 + exp(-abs(latent)));
-    log_u = min(latent, 0.0) - correction;
-    float log_tail = -max(latent, 0.0) - correction;
-    log_deficit = latent > 20.0 ? log_tail
-                                : log(abs(log_u) < 0.01
-                                          ? -log_u * (1.0 + log_u * (0.5 + log_u * (1.0 / 6.0 + log_u / 24.0)))
-                                          : 1.0 - exp(log_u));
-}
-
 // Extended linear Rec. 709 in, relative to reference white; the same out, inside Rec. 709 and below peak.
 // Anchor the curve at 18% scene grey. The game LUTs provide the grade.
 vec3 psycho35(vec3 bt709, float peak, float anchor_out_gray) {
     vec3 input_lms = mulm(PSY_BT709_TO_LMS, bt709);
-    vec3 anchor_in = mulm(PSY_BT709_TO_LMS, vec3(0.18));
-    vec3 anchor_out = mulm(PSY_BT709_TO_LMS, vec3(anchor_out_gray));
-    vec3 source_ratio = input_lms / anchor_in;
-    vec3 anchor_power = anchor_out / (PSY_D65_WHITE_LMS * peak);
-    vec3 input_exponent = 1.0 / (1.0 - anchor_power);
+    vec3 source_ratio = input_lms * (1.0 / (0.18 * PSY_D65_WHITE_LMS));
     if (all(equal(source_ratio, vec3(0.0)))) return vec3(0.0);
+    float anchor_power = anchor_out_gray / peak;
+    float input_exponent = 1.0 / (1.0 - anchor_power);
+    float log_k_ratio = log(anchor_power / (1.0 - anchor_power));
     // the exposure factored out: source_ratio = drive * ratio, the largest component of ratio 1
     float drive = max(abs(source_ratio.x), max(abs(source_ratio.y), abs(source_ratio.z)));
     vec3 ratio = source_ratio / drive;
-    vec3 log_ratio = log(vec3(ratio.x != 0.0 ? ratio.x : 1.0, ratio.y != 0.0 ? ratio.y : 1.0, ratio.z != 0.0 ? ratio.z : 1.0));
-    vec3 response, deficit;
-    for (int i = 0; i < 3; ++i) {
-        if (ratio[i] == 0.0) {
-            response[i] = 0.0;
-            deficit[i] = 1.0;
-        } else {
-            float log_u, log_deficit;
-            psy_response_logs(log_ratio[i] + log(drive), anchor_power[i], input_exponent[i], log_u, log_deficit);
-            response[i] = exp(log_u);
-            deficit[i] = exp(log_deficit);
-        }
-    }
+    float log_drive = log(drive);
+    // Logistic sigmoid in both tails without overflow or cancellation:
+    // u = 1 / (1 + exp(-latent)), 1 - u = 1 / (1 + exp(latent)).
+    vec3 safe_ratio = max(ratio, vec3(1e-30));
+    vec3 latent = log_k_ratio + input_exponent * (log(safe_ratio) + log_drive);
+    vec3 e = exp(-abs(latent));
+    vec3 inv = 1.0 / (1.0 + e);
+    bvec3 pos = greaterThanEqual(latent, vec3(0.0));
+    bvec3 zero = equal(ratio, vec3(0.0));
+    vec3 response = mix(mix(e * inv, inv, pos), vec3(0.0), zero);
+    vec3 deficit = mix(mix(inv, e * inv, pos), vec3(1.0), zero);
     float response_mean = psy_mean(response);
     vec3 response_residual = response_mean > 0.5 ? psy_mean(deficit) - deficit : response - response_mean;
     // normalise before squaring: the length can underflow where the vector itself does not
@@ -191,11 +175,12 @@ void main() {
     // Both curves use the same diffuse white, peak and BT.2020/PQ output.
     float paper_white_nits = max(hdr.x, 1.0);
     float peak_ratio = max(hdr.y, paper_white_nits) / paper_white_nits;
-    vec3 mapped = vec3(neutwo(max(extended.r, 0.0), peak_ratio),
-                       neutwo(max(extended.g, 0.0), peak_ratio),
-                       neutwo(max(extended.b, 0.0), peak_ratio));
-    if (hdr.w >= 1.0)
-        mapped = psycho35(max(extended, vec3(0.0)), peak_ratio, neutwo(0.18, peak_ratio));
+    vec3 clamped = max(extended, vec3(0.0));
+    vec3 mapped = hdr.w >= 1.0
+        ? psycho35(clamped, peak_ratio, neutwo(0.18, peak_ratio))
+        : vec3(neutwo(clamped.r, peak_ratio),
+               neutwo(clamped.g, peak_ratio),
+               neutwo(clamped.b, peak_ratio));
     vec3 rec2020 = mat3(
         0.6274040, 0.0690970, 0.0163916,
         0.3292820, 0.9195400, 0.0880132,

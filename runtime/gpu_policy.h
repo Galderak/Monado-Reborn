@@ -40,3 +40,13 @@ static inline int xcde_gpu_choose(const XcdeGpuInfo *list, size_t n, const char 
     *fallback = by_uuid || wanted_index != -1;
     return best;
 }
+
+// [XCDE] [VEGA-FIX]: older GCN/Vega AMD iGPUs on the Windows vendor driver (strictly Wave64: min_subgroup_size >= 64
+// or unknown 0) crash in GPL / whole-pipeline precompile. RDNA 2/3+ AMD iGPUs support Wave32 (min_subgroup_size == 32)
+// and need GPL enabled (Phoenix1 0x15BF hits device-lost with GPL off). Mesa RADV is unaffected.
+static inline bool xcde_amd_igpu_needs_vega_fix(uint32_t vendor_id, uint32_t device_type, bool is_radv,
+                                                uint32_t min_subgroup_size) {
+    if (vendor_id != 0x1002 || device_type != 1 /* VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU */ || is_radv)
+        return false;
+    return min_subgroup_size == 0 || min_subgroup_size >= 64;
+}
