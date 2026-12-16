@@ -9,6 +9,12 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 #include "../../paths.h"
 #include "../../settings.h"
@@ -78,6 +84,19 @@ static bool instance_has_ext(const char *name) {
 
 // LARECOMP_VK_VALIDATION=1: Khronos validation layer (MSYS2 package vulkan-validation-layers)
 static void create_instance(void) {
+#ifdef _WIN32
+    // [XCDE] GH-472: RTSS (especially older 7.3.5 builds) injects hooks / an implicit Vulkan layer that can crash
+    // inside nvoglv64.dll during startup or --precompile. Surface it in the log for immediate diagnosis.
+    {
+        const char *rtss = GetModuleHandleW(L"RTSSVkLayer64.dll") ? "RTSSVkLayer64.dll"
+                         : GetModuleHandleW(L"RTSSHooks64.dll")   ? "RTSSHooks64.dll"
+                                                                   : NULL;
+        if (rtss) {
+            LOG("[vk] warning: RivaTuner Statistics Server (RTSS) detected (%s); older RTSS versions can crash "
+                "Vulkan drivers at startup — update RTSS or exclude xcde.exe if issues occur\n", rtss);
+        }
+    }
+#endif
     Uint32 n_sdl = 0;
     const char *const *sdl_ext = SDL_Vulkan_GetInstanceExtensions(&n_sdl);
     const char *ext[32];
@@ -85,10 +104,11 @@ static void create_instance(void) {
     for (Uint32 i = 0; i < n_sdl && n_ext < 28; i++) ext[n_ext++] = sdl_ext[i];
     bool validate = getenv("LARECOMP_VK_VALIDATION") != NULL;
     if (validate && n_ext < 32) ext[n_ext++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+    bool precompiling = getenv("XCDE_PRECOMPILING") != NULL;
     const char *hdr = getenv("XCDE_HDR_OUTPUT");
     if (hdr) g_settings.hdr_enabled = atoi(hdr) != 0;
-    g_vk.hdr_requested = g_settings.hdr_enabled && !getenv("XCDE_PRECOMPILING");
-    if (instance_has_ext(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME) && n_ext < 32) {
+    g_vk.hdr_requested = g_settings.hdr_enabled && !precompiling;
+    if (!precompiling && instance_has_ext(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME) && n_ext < 32) {
         bool already_enabled = false;
         for (uint32_t i = 0; i < n_ext; i++)
             already_enabled |= !strcmp(ext[i], VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
@@ -389,6 +409,7 @@ static void create_device(void) {
     if (legacy) gpl = false; // conservative 1.2 path: no optional 1.3 feature chains
     if (gpl) { ext[n_ext++] = VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME; ext[n_ext++] = VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME; }
     g_vk.gpl = gpl;
+    bool precompiling = getenv("XCDE_PRECOMPILING") != NULL;
     bool push_ext = false;
 #if defined(__linux__) || defined(_WIN32)
     // [XCDE] Push descriptors (exec.c) + FSR 4.1.2 Vulkan device extensions
@@ -402,10 +423,19 @@ static void create_device(void) {
         vkGetPhysicalDeviceProperties2(g_vk.phys, &pq);
         g_vk.max_push_descriptors = pdp.maxPushDescriptors;
     }
+    // [XCDE] GH-472: only enable FSR 4 extensions and their pNext feature structs when FSR 4 can actually be used
+    // (never during --precompile, never on NVIDIA or integrated GPUs unless FSR 4 was explicitly selected).
+    // FP8 extensions (cooperative_matrix / shader_float8) are only used on discrete AMD RDNA 4. Passing unused
+    // newer Vulkan feature structs into vkCreateDevice can trigger crashes in older injected layers like RTSS 7.3.5.
+    bool fsr4_wanted = !legacy && !precompiling &&
+                       (g_settings.upscaler == UPSCALE_FSR4_LITE ||
+                        (g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && g_vk.props.vendorID != 0x10de));
+    bool fsr4_fp8_wanted = fsr4_wanted && g_vk.props.vendorID == 0x1002 &&
+                           g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
     VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR fsr4_deriv = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR};
     bool fsr4_deriv_ext = false;
-    if (!legacy) {
+    if (fsr4_wanted) {
         const char *deriv_name = has_ext(ep, ne, VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME)
             ? VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME
             : has_ext(ep, ne, VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME)
@@ -423,7 +453,7 @@ static void create_device(void) {
 #ifdef VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR fsr4_coop = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
-    if (!legacy && has_ext(ep, ne, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
+    if (fsr4_fp8_wanted && has_ext(ep, ne, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 q = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &fsr4_coop};
         vkGetPhysicalDeviceFeatures2(g_vk.phys, &q);
         if (fsr4_coop.cooperativeMatrix) {
@@ -435,7 +465,7 @@ static void create_device(void) {
 #ifdef VK_EXT_SHADER_FLOAT8_EXTENSION_NAME
     VkPhysicalDeviceShaderFloat8FeaturesEXT fsr4_fp8_feat = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT};
-    if (!legacy && has_ext(ep, ne, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME)) {
+    if (fsr4_fp8_wanted && has_ext(ep, ne, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 q = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &fsr4_fp8_feat};
         vkGetPhysicalDeviceFeatures2(g_vk.phys, &q);
         if (fsr4_fp8_feat.shaderFloat8 && fsr4_fp8_feat.shaderFloat8CooperativeMatrix) {
@@ -445,7 +475,7 @@ static void create_device(void) {
     }
 #endif
 #endif
-    bool hdr_meta_ext = has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME);
+    bool hdr_meta_ext = !precompiling && has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME);
     if (hdr_meta_ext && n_ext < 64) ext[n_ext++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
     bool eds3_ext = false;
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_have = {

@@ -83,8 +83,11 @@ bool tmp_frame_gen_wanted(void) {
     return false;
 #endif
     // [XCDE] with DLSS too: AMD's frame generation takes the same depth and motion vectors (prep) whichever upscaler
-    // ran, and fg_frame follows either (user: frame generation with DLSS on an RTX GPU)
-    return g_settings.gpu_profile != GPU_PROFILE_COMPATIBILITY && g_vk.api_version >= VK_API_VERSION_1_3 &&
+    // ran, and fg_frame follows either (user: frame generation with DLSS on an RTX GPU).
+    // Skip during offline --precompile (hidden window never presents; avoids loading amd_fidelityfx_vk.dll,
+    // reserving 3 extra FG queues, and wrapping the precompile swapchain; GH-472).
+    return !getenv("XCDE_PRECOMPILING") && g_settings.gpu_profile != GPU_PROFILE_COMPATIBILITY &&
+           g_vk.api_version >= VK_API_VERSION_1_3 &&
            (g_settings.frame_gen || g_settings.cutscene_mode == 2) &&
            (g_settings.upscaler == UPSCALE_FSR3 || g_settings.upscaler == UPSCALE_DLSS) && !diag_deterministic() &&
            !env_int("XCDE_TMP_OFF") && ffx_load();
