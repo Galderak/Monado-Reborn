@@ -286,6 +286,7 @@ static void test_journal_commit(void) {
 
     qs_flush_fail = 0;
     CHECK(journal_commit(0) == 0);
+    journal_finish_cleanup(&g_journals[0]);
     CHECK(!exists(journal));
     CHECK(!g_journals[0].dirty);
     CHECK(qs_committed_calls == 1);
@@ -467,6 +468,10 @@ static void test_manual_delete(void) {
     CHECK(xcde_delete_manual_save(0, 0));
     for (int i = 0; i < 7; ++i) CHECK(exists(paths[i]) == (i >= 4));
     CHECK(!exists(journal));
+    journal_finish_cleanup(&g_journals[0]);
+    char dead[1200];
+    snprintf(dead, sizeof dead, "%s.journal.dead", root);
+    CHECK(!exists(dead));
     g_save_dir = old;
 }
 

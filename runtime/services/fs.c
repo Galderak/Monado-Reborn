@@ -619,7 +619,11 @@ static int rm_rf(const char *p, bool keep_root) {
 // the last Commit the mount's directory is copied to <root>.journal (built as .journal.tmp, then renamed); Commit flushes
 // the files to disk and drops it. The first mount that finds a journal (the game crashed or was killed mid-save) puts it
 // back, so the game never reads a torn save: it gets the last committed one, as on the console.
-typedef struct { char root[1024]; bool dirty; } SaveJournal;
+typedef struct {
+    char root[1024];
+    bool dirty, cleaning;
+    pthread_t cleanup;
+} SaveJournal;
 static SaveJournal g_journals[8];
 static int g_njournals;
 static pthread_mutex_t g_journal_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -754,9 +758,26 @@ static int fsync_parent_dir(const char *path) {
 #endif
 }
 
+// Only the retired tree is disposable. Each mount owns one cleanup job,
+// joined before the next transaction can reuse the same .dead pathname.
+static void *journal_cleanup(void *arg) {
+    const SaveJournal *sj = arg;
+    char dp[1100];
+    snprintf(dp, sizeof dp, "%s.journal.dead", sj->root);
+    rm_rf(dp, false);
+    return NULL;
+}
+
+static void journal_finish_cleanup(SaveJournal *sj) {
+    if (sj->cleaning) {
+        pthread_join(sj->cleanup, NULL);
+        sj->cleaning = false;
+    }
+}
+
 // Atomically retire a journal by renaming to .journal.dead and fsyncing its parent before deleting,
 // so a crash mid-rm_rf never leaves a partial .journal that would overwrite committed saves on next mount.
-static int journal_retire(const char *jp, const char *dp) {
+static int journal_retire(const char *jp, const char *dp, SaveJournal *sj) {
     rm_rf(dp, false);
     if (xcde_utf8_rename(jp, dp)) {
         if (errno == ENOENT) return 0;
@@ -764,13 +785,19 @@ static int journal_retire(const char *jp, const char *dp) {
     }
     int sync_rc = fsync_parent_dir(dp);
     int sync_err = errno;
-    rm_rf(dp, false);
+    // Keep durability synchronous. Removing hundreds of files after the
+    // rename can take a full frame, and mount already handles interrupted cleanup.
+    if (!sync_rc && sj && !pthread_create(&sj->cleanup, NULL, journal_cleanup, sj))
+        sj->cleaning = true;
+    else
+        rm_rf(dp, false);
     if (sync_rc) { errno = sync_err; return -1; }
     return 0;
 }
 
 void fs_lock_journals_for_exit(void) {
     pthread_mutex_lock(&g_journal_lock);
+    for (int j = 0; j < g_njournals; ++j) journal_finish_cleanup(&g_journals[j]);
 }
 
 // (mount) the journal of root, restoring a save left uncommitted; -1: none (table full)
@@ -793,7 +820,7 @@ static int journal_mount(const char *root) {
             LOG("[save] %s: a save was not committed (the game stopped mid-save) - the last committed one is put back\n", root);
             rm_rf(root, true);
             if (copy_tree(jp, root)) LOG("[save] restoring %s failed: %s kept\n", root, jp);
-            else { fsync_tree(root); journal_retire(jp, dp); }
+            else { fsync_tree(root); journal_retire(jp, dp, NULL); }
         }
         save_backup(root);
     }
@@ -807,6 +834,7 @@ static int journal_touch_locked(int j) {
     SaveJournal *sj = &g_journals[j];
     int rc = 0;
     if (!sj->dirty) {
+        journal_finish_cleanup(sj);
         char jp[1100], tp[1100], dp[1100];
         snprintf(jp, sizeof jp, "%s.journal", sj->root);
         snprintf(tp, sizeof tp, "%s.journal.tmp", sj->root);
@@ -848,7 +876,7 @@ static int journal_commit_locked(int j) {
             LOG("[save] Quick Step metadata of %s could not be flushed (%s)\n", sj->root, strerror(error));
         }
         if (fsync_tree(sj->root) && !error) error = errno ? errno : EIO;
-        if (!error && journal_retire(jp, dp)) error = errno ? errno : EIO;
+        if (!error && journal_retire(jp, dp, sj)) error = errno ? errno : EIO;
         if (error) {
             LOG("[save] commit of %s failed (%s); the journal is kept\n", sj->root, strerror(error));
             errno = error;
