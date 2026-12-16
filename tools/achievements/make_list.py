@@ -7,7 +7,7 @@ to RecompLauncher, each as the code event award_<row id> (runtime/hle/achievemen
 the Recomp Achievements format (third_party/rl_achievements; the SPEC.md of github.com/elripalda/RecompAchievements)
 with one achievement per award: the
 title and description come from the game's own text in your copy, points from the award's difficulty (1 -> 5, 2 -> 10,
-3 -> 25). `type` (progression / win / missable) is left for the list makers. The output holds text from the game: keep
+3 -> 25). A separate win event covers the main story ending. The output holds text from the game: keep
 it to yourself or paste it into RecompLauncher's List Builder; never commit it (Constitution art. I).
 """
 import argparse
@@ -68,6 +68,17 @@ def build_list(awards, texts, versions=None):
             'points': POINTS.get(row['difficulty'], 5),
             'event': f'award_{award_id}',
         })
+    if 201 in awards:
+        raise ValueError('Award 201 conflicts with the main story completion achievement')
+    achievements.append({
+        'id': 201,
+        'title': 'A World Without Gods',
+        'description': 'Complete the main story of Xenoblade Chronicles: Definitive Edition. '
+                       'Requires a Monado build with story completion support (unavailable in v21.0.0 and earlier).',
+        'points': 50,
+        'type': 'win',
+        'event': 'main_story_clear',
+    })
     result = {'format': 1, 'game': GAME_ID, 'source': 'events'}
     if versions:
         result['versions'] = versions
@@ -87,7 +98,7 @@ def main(argv=None):
     text = json.dumps(build_list(awards, texts, a.versions), ensure_ascii=False, indent=2) + '\n'
     if a.output:
         a.output.write_text(text, encoding='utf-8')
-        print(f'{a.output}: {len(awards)} achievements')
+        print(f'{a.output}: {len(awards) + 1} achievements')
     else:
         sys.stdout.write(text)
     return 0

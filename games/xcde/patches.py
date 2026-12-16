@@ -1047,6 +1047,26 @@ PATCHES[0x70000b5c8c] = Patch(0xaa1403e0, _award_unlocked, 'RL-ACH',
                               'mov x0, x20 - award newly completed: report it to RecompLauncher, native path kept')
 
 
+# Script bindings save (0x7000517f10) and gameClear (0x7000517fc0) call this with 0 and 1 respectively.
+# Only the main story reaches the ordinary save request with w19 bit 0 set. Future Connected takes
+# the branch to 0x7000520540 for its separate SeqMeliasSenarioClearSave sequence.
+def _story_clear(gen, addr):
+    for site, word in (
+        (0x7000520508, 0x2a0003f3),  # mov w19, w0
+        (0x7000520510, 0x360000a0),  # tbz w0, #0, ordinary save
+        (0x700052051c, 0x39454008),  # ldrb w8, [x0, #0x150]
+        (0x7000520520, 0x37180108),  # tbnz w8, #3, Future Connected
+        (0x7000520530, 0x97ef2fd4),  # bl 0x70000ec480
+    ):
+        if gen.word(site) != word:
+            raise ValueError(f'{site:#x}: Recomp Achievements gameClear path changed')
+    return _prefix('xcde_achievements_story_save')(gen, addr)
+
+
+PATCHES[0x700052052c] = Patch(0x12000261, _story_clear, 'RL-ACH',
+                              'and w1, w19, #1 - report main story completion before the clear save prompt')
+
+
 # LINUX-033 (runtime/hle/title_exit.c): an "Exit to desktop" row in the title menu, in the title controller's spare
 # preallocated row, through the game's own confirmation dialog; rendering, navigation and cleanup stay native.
 def _title_rows(gen, addr):

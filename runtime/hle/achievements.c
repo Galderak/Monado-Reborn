@@ -62,6 +62,12 @@ void xcde_achievements_save_loaded(void) {
     if (atomic_load(&g_ready)) rl_ach_save_loaded();
 }
 
+void xcde_achievements_story_save(Cpu *c) {
+    if (!(c->x[19] & 1u) || !rl_ach_connected()) return;
+    rl_ach_event("main_story_clear");
+    rt_logf("[achievements] main story completed: event main_story_clear\n");
+}
+
 void xcde_achievements_cheats(bool any_active) {
     atomic_store(&g_cheats_active, any_active);
     send_cheats();

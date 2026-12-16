@@ -507,7 +507,10 @@ class AchievementListDraft(unittest.TestCase):
         draft = make_list.build_list(awards, texts, '>=22.0.0')
         self.assertEqual((draft['format'], draft['game'], draft['source'], draft['versions']),
                          (1, 'monado-fix-portable', 'events', '>=22.0.0'))
-        first, hidden = draft['achievements']
+        first, hidden, win = draft['achievements']
+        self.assertEqual((win['id'], win['event'], win['type'], win['points']),
+                         (201, 'main_story_clear', 'win', 50))
+        self.assertIn(f'rl_ach_event("{win["event"]}")', text('runtime/hle/achievements.c'))
         self.assertEqual(first, {'id': 1, 'title': 'Do a lot of damage.', 'description': 'Dealt 3000 damage.',
                                  'points': 5, 'event': 'award_1'})
         self.assertEqual((hidden['title'], hidden['points'], hidden['event']),

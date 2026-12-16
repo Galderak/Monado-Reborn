@@ -47,6 +47,11 @@ How it works:
 - The game completes every achievement in one native function, `f_70000b5c50` (id, set, notify). Its only caller,
   the award checker `f_700007af60`, returns early when the award is already done. `games/xcde/patches.py` (`RL-ACH`)
   hooks the "set" path, so each completion is sent once, as the code event `award_<row id>` (1..200).
+- Achievement 201, **A World Without Gods** (50 points, `win`), uses the separate event `main_story_clear`.
+  The main game's `gameClear` script binding requests a clear save through `f_70005204f0`. The hook at
+  `0x700052052c` checks bit 0 of w19 before the save prompt. Ordinary saves have that bit clear.
+  Future Connected takes its own branch before the hook. Loading a cleared save does not earn this achievement.
+  Monado v21.0.0 and earlier lack this event. Rebuild the runtime and game code together for testing.
 - The bridge sends `save_loaded` when the game decodes a loaded save (`quickstep_save_adopt`), so unlocks right after
   a load are not Ranked. Turning on any cheat (`xcde_cheats_any_active`) sends `casual` once, and so does an input
   replay (`XCDE_INPUT_REPLAY`). From then on, that session's unlocks count as Casual. Run speed is not a cheat here: if
