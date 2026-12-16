@@ -26,6 +26,7 @@ const char *const g_language_names[N_LANGUAGES] = {"Auto", "Japanese", "English"
                                                    "Chinese", "Korean", "Dutch", "Portuguese", "Russian",
                                                    "Chinese (Simplified)", "Chinese (Traditional)"};
 int g_upscaler_auto_choice = UPSCALE_FSR1;
+bool g_settings_first_run = false;
 Settings g_settings = {.fps = 30, .fps_overlay = true, .upscaler_auto = true, .volume = 1.0f, .bg_fps = 15, .display_index = -1, .hotkey_menu = XCDE_KEY_F1, .menu_pad_combo = true, .hotkey_party = XCDE_KEY_F2, .hotkey_screenshot = XCDE_KEY_F12, .hotkey_hud_config = XCDE_KEY_F3, .hotkey_hud = XCDE_KEY_F4, .hotkey_textswap = XCDE_KEY_F6, .textswap = false, .textswap_notify = true, .movie_audio = true, .battle_overworld_subtitles = true, .res_mode = RES_MATCH, .upscaler = UPSCALE_FSR1, .upscale_quality = UQ_QUALITY, .upscale_sharpness = -1.0f, .game_blur = false, .taa_off = true, .vsync = true, .ui_lang = XCDE_UI_EN, .gpu_index = -1, .gpu_profile = GPU_PROFILE_AUTO, .gpu_gpl = GPU_GPL_AUTO, .occlusion = OCCL_AUTO, .gpu_memory_budget = true, .input_rumble = true, .grass_lod = GRASS_DEFAULT, .environment_draw_distance = 100, .run_speed = 1.0f, .climb_speed = 1.0f, .ui_scale = 100,
     .hdr_tonemapper = 1, .hdr_saturation_percent = 100, .hdr_gamma_percent = 120,
     .hdr_peak_nits = 1000, .hdr_ui_nits = 250, .hdr_paper_white_nits = 350,
@@ -249,8 +250,9 @@ void settings_load(void) {
         xcde_cheats_publish(&g_settings);  // (all off)
         return;
     }
+    g_settings_first_run = false;
     FILE *f = xcde_utf8_fopen(ini_path(), "r");
-    if (!f) { g_settings.ui_lang = xcde_ui_lang_detect(); xcde_cheats_publish(&g_settings); return; }  // (first run: OS language)
+    if (!f) { g_settings_first_run = true; g_settings.ui_lang = xcde_ui_lang_detect(); xcde_cheats_publish(&g_settings); return; }  // (first run: OS language)
     bool saw_launcher_lang = false;
     bool saw_cheats_enabled = false;  // [XCDE] master switch key present? (absent + cheats configured = pre-switch ini: see below)
     char line[1200];

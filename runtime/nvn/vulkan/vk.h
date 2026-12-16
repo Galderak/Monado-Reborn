@@ -40,6 +40,7 @@ typedef struct {
     VkPhysicalDeviceProperties props;
     VkPhysicalDeviceMemoryProperties memory_props; // T260: immutable for the lifetime of this physical device
     VkPhysicalDeviceDriverProperties driver_props;
+    uint32_t min_subgroup_size;
     VkPipelineCache pcache;
     VkSemaphore timeline;      // value = last completed submission number
     VkCommandPool pool;        // render thread only

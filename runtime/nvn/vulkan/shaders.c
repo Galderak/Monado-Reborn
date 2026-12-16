@@ -604,7 +604,7 @@ static const char *builtin_src(const char *name, int *stage) {
                "layout(location = 0) out vec4 o;\n"
                PRESENT_SAMPLE_GLSL
                HDR_PQ_DITHER_GLSL
-               "void main() { o = vec4(dither_pq(present_sample()), 1.0); }\n";
+               "void main() { vec3 c = present_sample(); o = vec4((pc.blur > 0.0 || pc.gamma > 0.5) ? dither_pq(c) : c, 1.0); }\n";
     }
     if (!strcmp(name, "hdr_restore.frag")) {
         *stage = STAGE_FRAGMENT;
@@ -656,17 +656,21 @@ static const char *builtin_src(const char *name, int *stage) {
                "layout(set = 0, binding = 2) uniform sampler2D glow_tex;\n"
                "layout(set = 0, binding = 3) uniform sampler2D field_hud_tex;\n"
                "layout(set = 0, binding = 4) uniform sampler2D field_fade_mask;\n"
+               "layout(set = 0, binding = 5) uniform sampler2D base_tex;\n"
+               "layout(set = 0, binding = 6) uniform sampler2D precise_tex;\n"
                "layout(push_constant) uniform P { vec4 settings; vec4 transition; } pc;\n"
                "layout(location = 0) out vec4 o;\n"
-               "float pq_nits(float v) { const float m1=0.1593017578125, m2=78.84375, c1=0.8359375, c2=18.8515625, c3=18.6875; float p=pow(clamp(v,0.0,1.0),1.0/m2); float d=c2-c3*p; return d>0.0 ? 10000.0*pow(max(p-c1,0.0)/d,1.0/m1) : 10000.0; }\n"
-               "float pq(float n) { const float m1=0.1593017578125, m2=78.84375, c1=0.8359375, c2=18.8515625, c3=18.6875; float p=pow(clamp(n/10000.0,0.0,1.0),m1); return pow((c1+c2*p)/(1.0+c3*p),m2); }\n"
+               "vec3 pq_nits(vec3 v) { const float m1=0.1593017578125, m2=78.84375, c1=0.8359375, c2=18.8515625, c3=18.6875; vec3 p=pow(clamp(v,0.0,1.0),vec3(1.0/m2)); vec3 d=c2-c3*p; return mix(vec3(10000.0),10000.0*pow(max(p-c1,0.0)/max(d,vec3(1e-30)),vec3(1.0/m1)),greaterThan(d,vec3(0.0))); }\n"
+               "vec3 pq(vec3 n) { const float m1=0.1593017578125, m2=78.84375, c1=0.8359375, c2=18.8515625, c3=18.6875; vec3 p=pow(clamp(n/10000.0,0.0,1.0),vec3(m1)); return pow((c1+c2*p)/(1.0+c3*p),vec3(m2)); }\n"
                HDR_UI_GAMMA_GLSL
                "vec3 display_nits(vec3 c, float white, float gamma) {\n"
                "  vec3 a=abs(c); vec3 l=sign(c)*mix(a/12.92,pow((a+0.055)/1.055,vec3(2.4)),greaterThan(a,vec3(0.04045)));\n"
                "  return mat3(0.6274040,0.0690970,0.0163916,0.3292820,0.9195400,0.0880132,0.0433136,0.0113612,0.8955950)*ui_gamma(l,gamma)*white;\n"
                "}\n"
                "vec3 ui_nits(vec3 c) { return display_nits(c,pc.settings.x,pc.settings.w); }\n"
-               "void main() { ivec2 p=ivec2(gl_FragCoord.xy); vec3 s=texelFetch(scene_tex,p,0).rgb; vec4 h=texelFetch(ui_tex,p,0);\n"
+               "void main() { ivec2 p=ivec2(gl_FragCoord.xy); vec3 s=texelFetch(scene_tex,p,0).rgb;\n"
+               "  if (pc.transition.w > 0.0) { vec3 b=texelFetch(base_tex,p,0).rgb; if (all(equal(s,b))) s=texelFetch(precise_tex,p,0).rgb; }\n"
+               "  vec4 h=texelFetch(ui_tex,p,0);\n"
                "  if(pc.transition.y>0.0 && h.a<1.0) {\n"
                "    vec2 uv=gl_FragCoord.xy/vec2(textureSize(scene_tex,0));\n"
                "    float weight=pc.transition.z>0.0 ? 1.0 : 1.0-clamp(texture(field_fade_mask,uv).a*pc.transition.x,0.0,1.0);\n"
@@ -674,7 +678,7 @@ static const char *builtin_src(const char *name, int *stage) {
                "  }\n"
                "  vec3 glow=pc.settings.y>0.0 ? texelFetch(glow_tex,p,0).rgb : vec3(0.0);\n"
                "  if (pc.settings.z <= 0.0 && h.a <= 0.0 && all(equal(glow,vec3(0.0)))) { o=vec4(s,1.0); return; }\n"
-               "  vec3 n=pc.settings.z > 0.0 ? display_nits(s,pc.settings.z,1.0) : vec3(pq_nits(s.r),pq_nits(s.g),pq_nits(s.b));\n"
+               "  vec3 n=pc.settings.z > 0.0 ? display_nits(s,pc.settings.z,1.0) : pq_nits(s);\n"
                "  if (h.a >= 1.0) n=ui_nits(h.rgb);\n"
                "  else if (h.a > 0.0) {\n"
                // The HUD attachment contains coverage-premultiplied sRGB. Blend
@@ -685,10 +689,10 @@ static const char *builtin_src(const char *name, int *stage) {
                "    vec3 encoded = mix(1.055*pow(base,vec3(1.0/2.4))-0.055,12.92*base,lessThanEqual(base,vec3(0.0031308)));\n"
                "    vec3 residual = n-display_nits(encoded,pc.settings.x,1.0);\n"
                "    n=display_nits(h.rgb+encoded*(1.0-h.a),pc.settings.x,1.0)+residual*(1.0-h.a);\n"
-               "    vec3 straight=h.rgb/h.a; n+=(ui_nits(straight)-display_nits(straight,pc.settings.x,1.0))*h.a;\n"
+               "    if (pc.settings.w != 1.0) { vec3 straight=h.rgb/h.a; n+=(ui_nits(straight)-display_nits(straight,pc.settings.x,1.0))*h.a; }\n"
                "  }\n"
-               "  n+=ui_nits(glow);\n"
-               "  o=vec4(pq(n.r),pq(n.g),pq(n.b),1.0); }\n";
+               "  if (pc.settings.y > 0.0) n+=ui_nits(glow);\n"
+               "  o=vec4(pq(n),1.0); }\n";
     }
     // ---- post passes before the present (Video tab "Anti-aliasing" / "Upscaler"): exec.c vk_present_draw.
     // Each draws a fullscreen triangle into an image the size of its output; push constants: two vec4.
@@ -710,9 +714,10 @@ static const char *builtin_src(const char *name, int *stage) {
                "  vec3 p = pow(clamp(c * (203.0 / 10000.0), 0.0, 1.0), vec3(0.1593017578125));\n"
                "  return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), vec3(78.84375));\n"
                "}\n"
+               HDR_PQ_DITHER_GLSL
                "void main() { vec3 c = max(texture(t, gl_FragCoord.xy * pc.a.xy).rgb, vec3(0.0));\n"
-               "vec3 s = mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, lessThanEqual(c, vec3(0.0031308)));\n"
-               "o = vec4(pc.a.z > 0.5 ? encode_pq(c) : s, 1.0); }\n";
+               "if (pc.a.z > 0.5) { vec3 q = encode_pq(c); o = vec4(pc.a.z > 1.5 ? dither_pq(q) : q, 1.0); }\n"
+               "else o = vec4(mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, lessThanEqual(c, vec3(0.0031308))), 1.0); }\n";
     }
     if (!strcmp(name, "tmp_hud.frag")) {
         *stage = STAGE_FRAGMENT;
@@ -730,6 +735,8 @@ static const char *builtin_src(const char *name, int *stage) {
                "  c = max(c, vec3(0.0));\n"
                "  return mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, lessThanEqual(c, vec3(0.0031308)));\n"
                "}\n"
+               HDR_PQ_DITHER_GLSL
+               "vec4 out_color(vec3 c) { return vec4(pc.b.z > 0.5 ? dither_pq(c) : c, 1.0); }\n"
                "void main() {\n"
                "  vec2 uv = gl_FragCoord.xy * pc.a.xy;\n"
                "  vec3 up = texture(upTex, uv).rgb;\n"
@@ -739,7 +746,7 @@ static const char *builtin_src(const char *name, int *stage) {
                "  vec3 s0 = texture(sceneTex, uv).rgb;\n"
                "  vec3 d = fin - s0;\n"
                "  float m = max(abs(d.r), max(abs(d.g), abs(d.b)));\n"
-               "  if (pc.b.x == 0.0 && m <= 1.5 / 255.0) { o = vec4(up, 1.0); return; }\n"
+               "  if (pc.b.x == 0.0 && m <= 1.5 / 255.0) { o = out_color(up); return; }\n"
                // [XCDE] T220: the weight from the HUD change around the pixel (one render texel each way): the
                // anti-aliased edge of a letter took the upscaled scene under it, and FSR 3's sharp grass showed
                // through text edges (frayed letters on the title screen); DLSS's smoother output hid it
@@ -752,7 +759,7 @@ static const char *builtin_src(const char *name, int *stage) {
                "      mm = max(mm, max(e.r, max(e.g, e.b)));\n"
                "    }\n"
                "    float w = smoothstep(1.5 / 255.0, 0.03, mm);\n"
-               "    o = vec4(mm > 1.5 / 255.0 ? mix(clamp(up + d, 0.0, 1.0), fin, w) : up, 1.0);\n"
+               "    o = out_color(mm > 1.5 / 255.0 ? mix(clamp(up + d, 0.0, 1.0), fin, w) : up);\n"
                "    return;\n"
                "  }\n"
                // [XCDE] GitHub #103: the scene inside fin (the game's render-size image) is JITTERED: exec.c moves the
@@ -790,7 +797,7 @@ static const char *builtin_src(const char *name, int *stage) {
                "  float aReg = clamp(1.0 - (cv.r + cv.g + cv.b) / max(V, 1e-6), 0.0, 1.0);\n"
                "  float r = n >= 4.0 ? smoothstep(3e-4, 3e-3, V) : 0.0;\n"  // (trust the slope where the scene has texture)
                "  float a = max(aMin, mix(w, aReg, r));\n"
-               "  o = vec4(clamp(fin + (1.0 - a) * (up - s0), 0.0, 1.0), 1.0);\n"
+               "  o = out_color(clamp(fin + (1.0 - a) * (up - s0), 0.0, 1.0));\n"
                "}\n";
     }
     if (!strcmp(name, "post.vert")) {

@@ -166,7 +166,9 @@
             "fur_blur": "original",
             "texture_filtering": "16x",
             "shadow_map_resolution": "2048",
-            "prop_lod": "ultra"
+            "prop_lod": "ultra",
+            "environment_draw_distance": "100",
+            "actor_distance": "1x"
           }
         },
         {
@@ -199,7 +201,9 @@
             "fur_blur": "original",
             "texture_filtering": "16x",
             "shadow_map_resolution": "original",
-            "prop_lod": "original"
+            "prop_lod": "original",
+            "environment_draw_distance": "100",
+            "actor_distance": "1x"
           }
         },
         {
@@ -232,7 +236,9 @@
             "fur_blur": "original",
             "texture_filtering": "8x",
             "shadow_map_resolution": "original",
-            "prop_lod": "original"
+            "prop_lod": "original",
+            "environment_draw_distance": "100",
+            "actor_distance": "1x"
           }
         },
         {
@@ -265,7 +271,9 @@
             "fur_blur": "original",
             "texture_filtering": "original",
             "shadow_map_resolution": "original",
-            "prop_lod": "low"
+            "prop_lod": "low",
+            "environment_draw_distance": "75",
+            "actor_distance": "1x"
           }
         },
         {
@@ -298,7 +306,9 @@
             "fur_blur": "off",
             "texture_filtering": "original",
             "shadow_map_resolution": "original",
-            "prop_lod": "low"
+            "prop_lod": "low",
+            "environment_draw_distance": "50",
+            "actor_distance": "0.5x"
           }
         }
       ],
@@ -330,7 +340,9 @@
         "fur_blur": "original",
         "texture_filtering": "original",
         "shadow_map_resolution": "original",
-        "prop_lod": "original"
+        "prop_lod": "original",
+        "environment_draw_distance": "100",
+        "actor_distance": "1x"
       }
     },
     {

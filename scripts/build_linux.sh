@@ -19,8 +19,19 @@ command -v "$CXX" >/dev/null || { echo "missing $CXX" >&2; exit 1; }
 packages=(sdl3 vulkan shaderc opus libavcodec libavformat libavutil libswscale zlib)
 pkg-config --print-errors --exists "${packages[@]}"
 read -r -a includes <<< "$(pkg-config --cflags "${packages[@]}")"
-# Same optimization, CPU baseline and FP/aliasing policy as scripts/build_rt_gfx.sh.
-flags=(-O1 -march=x86-64-v2 -ffp-contract=off -fno-strict-aliasing -fvisibility=hidden -D_GNU_SOURCE
+# Same optimization, CPU baseline and FP/aliasing policy as scripts/build_rt_gfx.sh (and CMakeLists.txt MONADO_FAST_FP / MONADO_LOCAL_ISA).
+march_flags=(-march=x86-64-v2)
+if [[ -n ${MONADO_MARCH:-} ]]; then
+  read -r -a march_flags <<< "$MONADO_MARCH"
+elif [[ -r /proc/cpuinfo ]]; then
+  cpu_flags=" $(grep -m1 '^flags' /proc/cpuinfo | cut -d: -f2) "
+  if [[ "$cpu_flags" == *" avx "* && "$cpu_flags" == *" avx2 "* && "$cpu_flags" == *" bmi1 "* && \
+        "$cpu_flags" == *" bmi2 "* && "$cpu_flags" == *" f16c "* && "$cpu_flags" == *" fma "* && \
+        "$cpu_flags" == *" movbe "* && ( "$cpu_flags" == *" abm "* || "$cpu_flags" == *" lzcnt "* ) ]]; then
+    march_flags=(-march=x86-64-v3 -mprefer-vector-width=128)
+  fi
+fi
+flags=(-O1 "${march_flags[@]}" -ffp-contract=off -fno-strict-aliasing -fvisibility=hidden -D_GNU_SOURCE -DMONADO_FAST_FP
        -Iruntime -Iruntime/nvn -Ithird_party -Ibuild/inc "${includes[@]}" -DGAMELIB_ID='"dev"' -w)
 [[ -z ${VMA_INCLUDE_DIR:-} ]] || flags+=("-I$VMA_INCLUDE_DIR")
 printf '#if __has_include(<vma/vk_mem_alloc.h>)\n#include <vma/vk_mem_alloc.h>\n#else\n#include <vk_mem_alloc.h>\n#endif\n' \
@@ -48,7 +59,7 @@ objects=()
 rt=(loader dispatch kernel ipc fnprof log platform/linux services/fs services/romfs_virtual services/game_files services/am services/acc services/time
     services/hid_set services/kbicons services/misc services/audio services/hwopus hle/heaps hle/pl hle/vi hle/nvn_boot
     hle/fibers hle/input hle/party hle/dpad_shortcuts hle/bindings hle/movie hle/framepace hle/foliage_distance hle/foliage_pool hle/graphics hle/cheats_options hle/cheats_combat hle/cheats_rewards hle/cheats_enemy_health hle/overflow_stash hle/title_exit hle/system_exit hle/desktop_exit_caption hle/expanded_saves hle/expanded_save_scan hle/quickstep_native hle/quickstep_picker hle/quickstep_save hle/quickstep_slot hle/quickstep_stats hle/quickstep_stats_ui hle/quickstep_ui_memory hle/collision_bvh
-    hle/achievements host/rl_achievements_sdk host/stubs host/settings_ini
+    hle/achievements hle/textswap host/rl_achievements_sdk host/stubs host/settings_ini
     host/gamelib_static host/main_boot diag/diag diag/sampler diag/watchdog diag/crashdump paths)
 nvn=(astc cmdbuf formats maxwell/translate objects output_scale smaa_data tegra vulkan/device vulkan/exec vulkan/post
      vulkan/precompile vulkan/precompile_sig vulkan/prompt_swap vulkan/tex_override vulkan/shaders vulkan/textures vulkan/temporal vulkan/fsr4 vulkan/vkq)
