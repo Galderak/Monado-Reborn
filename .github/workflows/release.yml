@@ -174,7 +174,7 @@ jobs:
         run: |
           .venv/bin/python tools/package/setup_linux_dlss.py
           # zig cc from .venv (cmake/zig.cmake): the same clang 22 as the Windows runtime and the players' game code
-          cmake --preset linux-zig -B build/cmake/release -DMONADO_RELEASE=ON "-DMONADO_VERSION=${{ needs.version.outputs.version }}" -DMONADO_PGO=build/pgo/monado.profdata
+          cmake --preset linux-zig -B build/cmake/release -DMONADO_RELEASE=ON -DMONADO_LTO=ON "-DMONADO_VERSION=${{ needs.version.outputs.version }}" -DMONADO_PGO=build/pgo/monado.profdata
           cmake --build build/cmake/release
           test -f build/linux/libmonado_fsr3.so || { echo "::error::native FSR 3 was not built"; exit 1; }
           test -f build/linux/amd_fidelityfx_upscaler_vk.so || { echo "::error::native FSR 4 (fsr4up-vk) was not built"; exit 1; }
@@ -323,7 +323,7 @@ jobs:
       - name: Build the release runtime and launcher
         run: |
           $env:PATH = "$PWD\.venv\Scripts;C:\msys64\ucrt64\bin;$env:PATH"
-          cmake --preset windows -B build/cmake/release -DMONADO_RELEASE=ON "-DMONADO_VERSION=${{ needs.version.outputs.version }}" "-DMONADO_PGO=build/pgo/monado.profdata"
+          cmake --preset windows -B build/cmake/release -DMONADO_RELEASE=ON -DMONADO_LTO=ON "-DMONADO_VERSION=${{ needs.version.outputs.version }}" "-DMONADO_PGO=build/pgo/monado.profdata"
           cmake --build build/cmake/release
           foreach ($f in 'build/xcde.exe', 'build/xcde_launcher.exe', 'build/amd_fidelityfx_vk.dll', 'build/amd_fidelityfx_upscaler_vk.dll', 'build/gamebuild/xcde_imports.a') {
             if (-not (Test-Path $f)) { throw "missing $f" }

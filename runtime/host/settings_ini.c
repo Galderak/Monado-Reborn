@@ -305,6 +305,7 @@ void settings_load(void) {
         else if (!strcmp(k, "gpu_profile")) g_settings.gpu_profile = !strcmp(v, "compatibility") ? GPU_PROFILE_COMPATIBILITY : GPU_PROFILE_AUTO;
         else if (!strcmp(k, "gpu_gpl")) g_settings.gpu_gpl = !strcmp(v, "on") ? GPU_GPL_ON : !strcmp(v, "off") ? GPU_GPL_OFF : GPU_GPL_AUTO;
         else if (!strcmp(k, "occlusion")) g_settings.occlusion = !strcmp(v, "on") ? OCCL_ON : !strcmp(v, "off") ? OCCL_OFF : OCCL_AUTO;
+        else if (!strcmp(k, "gpu_vrs")) g_settings.gpu_vrs = (!strcmp(v, "balanced") || !strcmp(v, "2")) ? GPU_VRS_BALANCED : (!strcmp(v, "quality") || !strcmp(v, "1")) ? GPU_VRS_QUALITY : GPU_VRS_OFF;
         else if (!strcmp(k, "gpu_memory_budget")) g_settings.gpu_memory_budget = atoi(v) != 0;
         else if (!strcmp(k, "rumble")) g_settings.input_rumble = atoi(v) != 0;
         else if (!strcmp(k, "environment_draw_distance")) {
@@ -480,10 +481,11 @@ void settings_save(void) {
     fprintf(f, "launcher_lang = %s\n", xcde_ui_lang_code(g_settings.ui_lang));  // (the launcher's key: kept when the game saves)
     fprintf(f, "skip_launcher = %d\n", g_settings.skip_launcher);
     fprintf(f, "cutscenes = %s\n", g_settings.cutscene_mode == 1 ? "30" : g_settings.cutscene_mode == 2 ? "30fg" : "same");
-    fprintf(f, "gpu_index = %d\ngpu_profile = %s\ngpu_gpl = %s\nocclusion = %s\ngpu_memory_budget = %d\n",
+    fprintf(f, "gpu_index = %d\ngpu_profile = %s\ngpu_gpl = %s\nocclusion = %s\ngpu_vrs = %s\ngpu_memory_budget = %d\n",
             g_settings.gpu_index, g_settings.gpu_profile == GPU_PROFILE_COMPATIBILITY ? "compatibility" : "auto",
             g_settings.gpu_gpl == GPU_GPL_ON ? "on" : g_settings.gpu_gpl == GPU_GPL_OFF ? "off" : "auto",
             g_settings.occlusion == OCCL_ON ? "on" : g_settings.occlusion == OCCL_OFF ? "off" : "auto",
+            g_settings.gpu_vrs == GPU_VRS_BALANCED ? "balanced" : g_settings.gpu_vrs == GPU_VRS_QUALITY ? "quality" : "off",
             g_settings.gpu_memory_budget);
     fprintf(f, "rumble = %d\n", g_settings.input_rumble);
     fprintf(f, "grass_lod = %s\n", grass_lod_ini[grass_lod_valid(g_settings.grass_lod)]);  // [XCDE]
