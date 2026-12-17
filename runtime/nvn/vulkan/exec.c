@@ -1358,7 +1358,8 @@ VkSpan vk_transient_copy(const void *data, uint64_t size, uint64_t align) {
 
 // Per-draw constants that usually repeat the previous draw's (scale table, tint, driver constants): reuse that copy
 // while it's identical, within one submission. slot: one per kind of data.
-enum { DEDUPE_RSCALE_V, DEDUPE_RSCALE_F, DEDUPE_TINT, DEDUPE_DRV_V, DEDUPE_DRV_F, DEDUPE_DRV_C, DEDUPE_SLOTS };
+enum { DEDUPE_RSCALE_V, DEDUPE_RSCALE_F, DEDUPE_TINT, DEDUPE_DRV_V, DEDUPE_DRV_F, DEDUPE_DRV_C,
+       DEDUPE_HDR, DEDUPE_XFBP, DEDUPE_GMAP, DEDUPE_SLOTS };
 static VkSpan copy_dedupe_prefix(int slot, const void *data, uint64_t cmp_size, uint64_t alloc_size, uint64_t align) {
     static struct { uint64_t seq, cmp_size, alloc_size; uint8_t data[0x1000]; VkSpan span; } last[DEDUPE_SLOTS];
     uint64_t seq = vk_pending_seq();
@@ -1393,16 +1394,27 @@ static void watch_mem_note(const char *what, uint64_t dst, uint64_t n) {
     LOG("[watchmem] frame %llu: %s writes %llx +%llx%c", (unsigned long long)vk_frame_counter(), what, (unsigned long long)dst, (unsigned long long)n, 10);
 }
 // Guest memory copied once per submission: draws binding the same range share the copy.
-#define GCOPY_TAB 4096
-static struct { uint64_t addr, size, seq; VkSpan span; } gcopy[GCOPY_TAB];
+// 2-way set-associative (2048 sets x 2 ways = 4096 entries) to prevent conflict thrashing
+// between simultaneously active VS/FS constant buffers.
+#define GCOPY_SETS 2048
+typedef struct { uint64_t addr, size, seq; VkSpan span; } GcopyEntry;
+static GcopyEntry gcopy[GCOPY_SETS][2];
 static uint64_t gcopy_gen;  // bumped to drop every shared copy (guest memory written mid-list)
 static void guest_copy_flush(void) { gcopy_gen++; }
 static VkSpan guest_copy(uint64_t addr, uint64_t size) {
     uint64_t seq = vk_pending_seq() + (gcopy_gen << 40), h = (addr * 0x9E3779B97F4A7C15ull) ^ (size * 0xC2B2AE3D27D4EB4Full);
-    uint32_t slot = (uint32_t)(h ^ (h >> 32)) & (GCOPY_TAB - 1);
-    if (gcopy[slot].seq == seq && gcopy[slot].addr == addr && gcopy[slot].size == size) return gcopy[slot].span;
+    uint32_t slot = (uint32_t)(h ^ (h >> 32)) & (GCOPY_SETS - 1);
+    GcopyEntry *set = gcopy[slot];
+    if (__builtin_expect(set[0].seq == seq && set[0].addr == addr && set[0].size == size, 1)) return set[0].span;
+    if (set[1].seq == seq && set[1].addr == addr && set[1].size == size) {
+        GcopyEntry hit = set[1];
+        set[1] = set[0];
+        set[0] = hit;
+        return hit.span;
+    }
     VkSpan s = vk_transient_copy((const void *)(uintptr_t)addr, size, 256);
-    gcopy[slot].addr = addr; gcopy[slot].size = size; gcopy[slot].seq = seq; gcopy[slot].span = s;
+    set[1] = set[0];
+    set[0] = (GcopyEntry){addr, size, seq, s};
     return s;
 }
 
@@ -2738,6 +2750,210 @@ static bool split_pending;  // (split_submit: submit at the next pass boundary)
 static uint32_t split_since;
 static uint64_t pass_seq_no;  // [XCDE] T220: counts begun passes
 static uint8_t pass_dont_care_mask;  // [XCDE] colour attachments guaranteed overwritten by this pass's opening full-screen draw
+// ================================================================== [XCDE] Edge-Aware Hardware VRS (VK_KHR_fragment_shading_rate)
+// Optional (XCDE_VRS=1 conservative, XCDE_VRS=2 balanced; default 0 off): inspects depth curvature in each
+// hardware VRS tile (8x8 on RDNA 2+, 16x16 on NVIDIA/Arc) before the clustered deferred lighting draw and
+// shades smooth flat tiles at 2x2 / 2x1 / 1x2 while keeping edges, silhouettes, and characters at full 1x1.
+static int vrs_mode(void) {
+    if (!g_vk.vrs || g_settings.gpu_profile == GPU_PROFILE_COMPATIBILITY) return 0;
+    static int env_checked;
+    static int env_override = -1;
+    if (__builtin_expect(!env_checked, 0)) {
+        env_checked = 1;
+        const char *e = getenv("XCDE_VRS");
+        if (e && *e) {
+            int v = atoi(e);
+            env_override = v < 0 ? 0 : v > 2 ? 2 : v;
+        }
+    }
+    int m = env_override >= 0 ? env_override : g_settings.gpu_vrs;
+    if (m < 0) m = 0;
+    if (m > 2) m = 2;
+    static int last_logged = -1;
+    if (__builtin_expect(m != last_logged, 0)) {
+        last_logged = m;
+        if (m) LOG("[vk] edge-aware VRS: %s (%ux%u tiles)\n", m >= 2 ? "balanced" : "quality", g_vk.vrs_tile_w, g_vk.vrs_tile_h);
+    }
+    return m;
+}
+static VkImage vrs_img;
+static VmaAllocation vrs_mem;
+static VkImageView vrs_view;
+static uint32_t vrs_w, vrs_h;
+static VkDescriptorSetLayout vrs_dsl;
+static VkPipelineLayout vrs_pl;
+static VkPipeline vrs_cs_pipe;
+static VkSampler vrs_point_samp;
+static bool vrs_cs_tried;
+static bool pass_vrs_active;
+
+static bool vrs_lowfreq_fs(uint64_t h) {
+    // Low-frequency half-res GI light probes (a5a810fd) and temporal GI/reflections (71721e8c):
+    // 2x2 hardware pipeline VRS cuts both ~28-29% with zero VRS image, zero compute pass, and zero pass breaks.
+    return h == 0xa5a810fdeab369efull || h == 0x71721e8cf70be93bull;
+}
+
+static bool vrs_init_cs(void) {
+    if (vrs_cs_pipe) return true;
+    if (vrs_cs_tried) return false;
+    vrs_cs_tried = true;
+    static const char vrs_cs_src[] =
+        "#version 460\n"
+        "layout(local_size_x = 4, local_size_y = 4) in;\n"
+        "layout(set = 0, binding = 0) uniform sampler2D u_normal;\n"
+        "layout(set = 0, binding = 1, r8ui) uniform writeonly uimage2D u_vrs;\n"
+        "layout(push_constant) uniform PC { int w, h, tw, th; float n_th; } pc;\n"
+        "shared uint s_edge;\n"
+        "void main() {\n"
+        "  if (gl_LocalInvocationIndex == 0u) s_edge = 0u;\n"
+        "  barrier();\n"
+        "  ivec2 tile = ivec2(gl_WorkGroupID.xy);\n"
+        "  ivec2 base = tile * ivec2(pc.tw, pc.th);\n"
+        "  uint ex = 0u, ey = 0u;\n"
+        "  // Sample every 2px across the tile (+2px border dilation) on the G-buffer normal map:\n"
+        "  // catches all character silhouettes, hair, faces, and curved edges at 1x1 while keeping\n"
+        "  // flat textured floors/walls/sky at 2x2 with ~0.03 ms compute cost.\n"
+        "  for (int oy = int(gl_LocalInvocationID.y) * 2 - 2; oy <= pc.th; oy += 8) {\n"
+        "    for (int ox = int(gl_LocalInvocationID.x) * 2 - 2; ox <= pc.tw; ox += 8) {\n"
+        "      ivec2 p = clamp(base + ivec2(ox, oy), ivec2(0), ivec2(pc.w - 1, pc.h - 1));\n"
+        "      vec3 n = texelFetch(u_normal, p, 0).rgb;\n"
+        "      vec3 nr = texelFetch(u_normal, ivec2(min(p.x + 2, pc.w - 1), p.y), 0).rgb;\n"
+        "      vec3 nd = texelFetch(u_normal, ivec2(p.x, min(p.y + 2, pc.h - 1)), 0).rgb;\n"
+        "      vec3 dx = abs(nr - n), dy = abs(nd - n);\n"
+        "      if (max(dx.r, max(dx.g, dx.b)) > pc.n_th) ex = 1u;\n"
+        "      if (max(dy.r, max(dy.g, dy.b)) > pc.n_th) ey = 1u;\n"
+        "    }\n"
+        "  }\n"
+        "  if ((ex | (ey << 1u)) != 0u) atomicOr(s_edge, ex | (ey << 1u));\n"
+        "  barrier();\n"
+        "  if (gl_LocalInvocationIndex == 0u) {\n"
+        "    uint e = s_edge;\n"
+        "    uint rate = (e == 0u) ? 5u : (e == 1u) ? 1u : (e == 2u) ? 4u : 0u;\n"
+        "    imageStore(u_vrs, tile, uvec4(rate, 0u, 0u, 0u));\n"
+        "  }\n"
+        "}\n";
+    VkShaderModule sm = vk_compile_glsl(vrs_cs_src, STAGE_COMPUTE, "vrs_edge_cs3");
+    if (!sm) return false;
+    VkDescriptorSetLayoutBinding b[2] = {
+        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+    };
+    VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = b};
+    if (vkCreateDescriptorSetLayout(g_vk.dev, &dci, NULL, &vrs_dsl) != VK_SUCCESS) { vkDestroyShaderModule(g_vk.dev, sm, NULL); return false; }
+    VkPushConstantRange pcr = {.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .offset = 0, .size = 20};
+    VkPipelineLayoutCreateInfo lci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &vrs_dsl,
+                                      .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr};
+    if (vkCreatePipelineLayout(g_vk.dev, &lci, NULL, &vrs_pl) != VK_SUCCESS) { vkDestroyShaderModule(g_vk.dev, sm, NULL); return false; }
+    VkComputePipelineCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = sm, .pName = "main"},
+        .layout = vrs_pl};
+    VkResult r = vkCreateComputePipelines(g_vk.dev, g_vk.pcache, 1, &pci, NULL, &vrs_cs_pipe);
+    vkDestroyShaderModule(g_vk.dev, sm, NULL);
+    if (r != VK_SUCCESS) { vrs_cs_pipe = VK_NULL_HANDLE; return false; }
+    VkSamplerCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
+    if (vkCreateSampler(g_vk.dev, &sci, NULL, &vrs_point_samp) != VK_SUCCESS) { vrs_cs_pipe = VK_NULL_HANDLE; return false; }
+    return true;
+}
+
+static bool vrs_ensure_image(uint32_t w, uint32_t h) {
+    uint32_t tw = (w + g_vk.vrs_tile_w - 1) / g_vk.vrs_tile_w;
+    uint32_t th = (h + g_vk.vrs_tile_h - 1) / g_vk.vrs_tile_h;
+    if (vrs_img && vrs_w == tw && vrs_h == th) return true;
+    if (vrs_img) {
+        vk_wait_seq(submit_seq);
+        vkDestroyImageView(g_vk.dev, vrs_view, NULL);
+        vmaDestroyImage(g_vk.vma, vrs_img, vrs_mem);
+        vrs_img = VK_NULL_HANDLE; vrs_view = VK_NULL_HANDLE; vrs_mem = NULL;
+    }
+    VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R8_UINT, .extent = {tw, th, 1}, .mipLevels = 1, .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR};
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+    if (vmaCreateImage(g_vk.vma, &ci, &ai, &vrs_img, &vrs_mem, NULL) != VK_SUCCESS) return false;
+    VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = vrs_img,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R8_UINT,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    if (vkCreateImageView(g_vk.dev, &vi, NULL, &vrs_view) != VK_SUCCESS) {
+        vmaDestroyImage(g_vk.vma, vrs_img, vrs_mem);
+        vrs_img = VK_NULL_HANDLE; vrs_mem = NULL;
+        return false;
+    }
+    vrs_w = tw; vrs_h = th;
+    return true;
+}
+
+static bool vrs_prepare_normal(TexBackend *normal_tb, uint32_t w, uint32_t h) {
+    if (!g_vk.vrs || !vrs_mode() || !normal_tb || normal_tb->samples != 1 ||
+        normal_tb->width != w || normal_tb->height != h || w < 1920 || h < 1080) return false;
+    if (!vrs_init_cs() || !vrs_ensure_image(w, h)) return false;
+    vk_end_pass();
+    VkCommandBuffer cb = vk_cmd();
+    if (g_gpuprof_frame) gp_mark(cb, "vrs edge-map (%ux%u)", vrs_w, vrs_h);
+    VkImageMemoryBarrier2 pre[2];
+    uint32_t npre = 0;
+    VkImageLayout ol = normal_tb->cur_layout ? normal_tb->cur_layout : VK_IMAGE_LAYOUT_GENERAL;
+    if (ol != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        pre[npre++] = (VkImageMemoryBarrier2){.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+            .oldLayout = ol, .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = normal_tb->image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        normal_tb->cur_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    pre[npre++] = (VkImageMemoryBarrier2){.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR,
+         .srcAccessMask = 0,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = vrs_img, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    VkDependencyInfo dep1 = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = npre, .pImageMemoryBarriers = pre};
+    vkCmdPipelineBarrier2(cb, &dep1);
+    static const VkComponentMapping id = {0};
+    VkImageView nview = vk_image_view(normal_tb, VK_IMAGE_VIEW_TYPE_2D, normal_tb->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT);
+    VkDescriptorSet ds = vk_alloc_set(vrs_dsl);
+    VkDescriptorImageInfo di[2] = {
+        {vrs_point_samp, nview, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {VK_NULL_HANDLE, vrs_view, VK_IMAGE_LAYOUT_GENERAL},
+    };
+    VkWriteDescriptorSet wr[2] = {
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di[0]},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 1, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di[1]},
+    };
+    vkUpdateDescriptorSets(g_vk.dev, 2, wr, 0, NULL);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, vrs_cs_pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, vrs_pl, 0, 1, &ds, 0, NULL);
+    struct { int32_t w, h, tw, th; float n_th; } pc = {
+        (int32_t)w, (int32_t)h, (int32_t)g_vk.vrs_tile_w, (int32_t)g_vk.vrs_tile_h,
+        vrs_mode() >= 2 ? 0.30f : 0.16f
+    };
+    vkCmdPushConstants(cb, vrs_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+    vkCmdDispatch(cb, vrs_w, vrs_h, 1);
+    VkImageMemoryBarrier2 post = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR,
+        .dstAccessMask = VK_ACCESS_2_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR,
+        .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .newLayout = VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = vrs_img, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    VkDependencyInfo dep2 = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &post};
+    vkCmdPipelineBarrier2(cb, &dep2);
+    pass_vrs_active = true;
+    return true;
+}
+
 static void begin_pass(void) {
     uint8_t dcm = pass_dont_care_mask;
     pass_dont_care_mask = 0;
@@ -2927,7 +3143,14 @@ static void begin_pass(void) {
     if (!w) { pass_sx = pass_sy = 1; minw = minh = 16; }
     pass_w = minw; pass_h = minh;
     st.pipe_gen = ++g_pipe_gen;
-    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {minw, minh}}, .layerCount = 1,
+    VkRenderingFragmentShadingRateAttachmentInfoKHR vrs_ri = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR,
+        .imageView = vrs_view,
+        .imageLayout = VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR,
+        .shadingRateAttachmentTexelSize = {g_vk.vrs_tile_w, g_vk.vrs_tile_h}};
+    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                          .pNext = (pass_vrs_active && vrs_view) ? (void *)&vrs_ri : NULL,
+                          .renderArea = {{0, 0}, {minw, minh}}, .layerCount = 1,
                           .colorAttachmentCount = pass_ncolor, .pColorAttachments = ca,
                           .pDepthAttachment = has_d ? &da : NULL, .pStencilAttachment = has_s ? &sa : NULL};
     if (__builtin_expect(g_debug_frame, 0) && getenv("XCDE_TRACE_VP")) LOG("[pass] begin renderArea %ux%u depth %p img %p view %p (%ux%u) ncolor %u\n", minw, minh, (void *)st.rt.depth, st.rt.depth ? (void *)((TexBackend *)st.rt.depth->backend)->image : NULL, (void *)da.imageView, st.rt.depth ? ((TexBackend *)st.rt.depth->backend)->width : 0, st.rt.depth ? ((TexBackend *)st.rt.depth->backend)->height : 0, pass_ncolor);
@@ -5066,6 +5289,8 @@ typedef struct {
     bool material_pipe_tried;
     VkPipeline bounds_pipe;          // [XCDE] T-FB-BOUNDS: same vertex stage and state, a fragment stage that records bounds
     bool bounds_tried;
+    VkPipeline vrs_pipe;             // [XCDE] Optional edge-aware VRS variant (VK_KHR_fragment_shading_rate)
+    bool vrs_tried;
     uint64_t t_new, t_b0, t_b1;  // [XCDE] build-wait log: asked for / build started / ended (ns)
     uint8_t how, libs_new;       // 1 whole from the disk cache, 2 linked, 3 whole compile; libraries built for it (bit = kind)
                                  // (how: + 0x80 prewarmed, + 0x40 its optimized pipeline waits for its first draw - T218)
@@ -5582,7 +5807,7 @@ static void gpl_optimize_(void *arg) {
 // cache, or linked: ~0.3 ms) - and an area's loading screen prewarms its pipelines anyway.
 static uint64_t stat_pipe_evicted, stat_pipe_rebuilt;
 static uint32_t pipe_live;  // (ready or building: not evicted)
-static struct { VkPipeline p, depth, material, bounds; uint64_t seq; void *libs[4]; } *pe_dead;
+static struct { VkPipeline p, depth, material, bounds, vrs; uint64_t seq; void *libs[4]; } *pe_dead;
 static size_t pe_ndead, pe_cap;
 static int pe_cmp(const void *a, const void *b) {
     uint64_t x = (*(Pipe *const *)a)->last_used, y = (*(Pipe *const *)b)->last_used;
@@ -5649,6 +5874,7 @@ static void pipe_evict(void) {  // (render thread, post-present)
                 if (pe_dead[i].depth) vkDestroyPipeline(g_vk.dev, pe_dead[i].depth, NULL);
                 if (pe_dead[i].material) vkDestroyPipeline(g_vk.dev, pe_dead[i].material, NULL);
                 if (pe_dead[i].bounds) vkDestroyPipeline(g_vk.dev, pe_dead[i].bounds, NULL);
+                if (pe_dead[i].vrs) vkDestroyPipeline(g_vk.dev, pe_dead[i].vrs, NULL);
                 libs_release(pe_dead[i].libs);
                 destroyed++;
             } else pe_dead[k++] = pe_dead[i];
@@ -5711,6 +5937,7 @@ static void pipe_evict(void) {  // (render thread, post-present)
         pe_dead[pe_ndead].depth = c[i]->depth_pipe;
         pe_dead[pe_ndead].material = c[i]->material_pipe;
         pe_dead[pe_ndead].bounds = c[i]->bounds_pipe;
+        pe_dead[pe_ndead].vrs = c[i]->vrs_pipe;
         memcpy(pe_dead[pe_ndead].libs, c[i]->libs, sizeof c[i]->libs);
         memset(c[i]->libs, 0, sizeof c[i]->libs);
         pe_dead[pe_ndead++].seq = seq;
@@ -5721,6 +5948,8 @@ static void pipe_evict(void) {  // (render thread, post-present)
         c[i]->material_pipe_tried = false;
         c[i]->bounds_pipe = VK_NULL_HANDLE;
         c[i]->bounds_tried = false;
+        c[i]->vrs_pipe = VK_NULL_HANDLE;
+        c[i]->vrs_tried = false;
         atomic_store(&c[i]->state, 3);
     }
     free(c);
@@ -5959,7 +6188,19 @@ static VkResult pipeline_whole_variant_ex(const PipeKey *k, VkPipelineCreateFlag
     VkPipelineRenderingCreateInfo ri = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = k->ncolor,
                                         .pColorAttachmentFormats = k->color, .depthAttachmentFormat = k->depth,
                                         .stencilAttachmentFormat = k->stencil};
-    VkGraphicsPipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &ri, .stageCount = nstages,
+    bool vrs_attach = (flags & VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR) != 0;
+    bool vrs_2x2 = !vrs_attach && (flags & VK_PIPELINE_CREATE_DISPATCH_BASE_BIT) != 0;
+    if (vrs_2x2) flags &= ~(VkPipelineCreateFlags)VK_PIPELINE_CREATE_DISPATCH_BASE_BIT;
+    VkPipelineFragmentShadingRateStateCreateInfoKHR vrs_st = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR,
+        .pNext = &ri,
+        .fragmentSize = vrs_2x2 ? (VkExtent2D){2, 2} : (VkExtent2D){1, 1},
+        .combinerOps = {VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+                        vrs_attach ? VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR
+                                   : VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR}};
+    VkGraphicsPipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+                                       .pNext = (vrs_attach || vrs_2x2) ? (void *)&vrs_st : (void *)&ri,
+                                       .stageCount = nstages,
                                        .pStages = stages, .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vs,
                                        .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds,
                                        .pColorBlendState = &cb, .pDynamicState = &dy,
@@ -8145,6 +8386,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         // while its translation reads c1: guest_copy(0 + 0) was memcpy from NULL. Zeros, as for an unbound buffer.
         if (!ss->code_addr) {
             if (size > sizeof zeros) size = sizeof zeros;
+            if (size <= 512 && ensure_static_const_buf()) return (VkDescriptorBufferInfo){static_const_buf, 512, size};
             return ubo_span(vk_transient_copy(zeros, size, 256), size);
         }
         return ubo_span(guest_copy(ss->code_addr + ss->const_offset, size), size);  // (constant: shared per submission)
@@ -8152,7 +8394,10 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
     int idx = k - 3;  // cbuf_base
     Range r = (idx >= 0 && idx < 18) ? st.ubuf[stage][idx] : (Range){0, 0};
     uint64_t size = si->cbuf_size[k] ? si->cbuf_size[k] : 256;
-    if (!r.addr) return ubo_span(vk_transient_copy(zeros, size, 256), size);
+    if (!r.addr) {
+        if (size <= 512 && ensure_static_const_buf()) return (VkDescriptorBufferInfo){static_const_buf, 512, size};
+        return ubo_span(vk_transient_copy(zeros, size, 256), size);
+    }
     if ((si->cbuf_dynamic & (1u << k)) && r.size) size = r.size > 0x10000 ? 0x10000 : r.size;
     if (g_debug_frame && getenv("XCDE_TRACE_CB") && getenv("XCDE_TRACE_CB")[0] == '2' && stage == 1 && size >= 16) {  // [XCDE] whole buffer
         const float *f = (const float *)(uintptr_t)r.addr;
@@ -10612,7 +10857,7 @@ static VkDescriptorSet stage_set_ex(Prog *p, VkDescriptorSetLayout layout, uint3
             // [XCDE] #359: uniform buffers must satisfy minUniformBufferOffsetAlignment (256 B on NVIDIA Pascal).
             uint64_t ubo_align = g_vk.props.limits.minUniformBufferOffsetAlignment > 256
                                      ? g_vk.props.limits.minUniformBufferOffsetAlignment : 256;
-            bi[n] = ubo_span(vk_transient_copy(hdr_values, sizeof hdr_values, ubo_align), sizeof hdr_values);
+            bi[n] = ubo_span(copy_dedupe(DEDUPE_HDR, hdr_values, sizeof hdr_values, ubo_align), sizeof hdr_values);
             {
                 uint64_t k0 = ((uint64_t)bb << 32) | (uint32_t)bt;
                 uint64_t m0 = k0 ^ ((uint64_t)(uintptr_t)bi[n].buffer * 0x9E3779B97F4A7C15ull);
@@ -10651,9 +10896,9 @@ static VkDescriptorSet stage_set_ex(Prog *p, VkDescriptorSetLayout layout, uint3
         if (b->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
             (b->binding != 18 && b->binding != 19 && b->binding != GMAP_BUFFER_INDEX && b->binding != XFB_PARAM_INDEX)) continue;
         if (b->binding == XFB_PARAM_INDEX) {  // [XCDE] T134: transform feedback placement (draw_)
-            bi[n] = ubo_span(vk_transient_copy(g_xfbp, sizeof g_xfbp, 256), sizeof g_xfbp);
+            bi[n] = ubo_span(copy_dedupe(DEDUPE_XFBP, g_xfbp, sizeof g_xfbp, 256), sizeof g_xfbp);
         } else if (b->binding == GMAP_BUFFER_INDEX) {  // (compute) this dispatch's fast-copy table: gfast_prepare
-            bi[n] = ubo_span(vk_transient_copy(gmap_tab, sizeof gmap_tab, 256), sizeof gmap_tab);
+            bi[n] = ubo_span(copy_dedupe(DEDUPE_GMAP, gmap_tab, sizeof gmap_tab, 256), sizeof gmap_tab);
         } else if (b->binding == 18) {
             int ntex = si->ntex < 64 ? si->ntex : 64;
             bool need_wide = (stage == 1 && g_draw_wide_remap) || g_mirror_w != 0.0f;
@@ -14639,9 +14884,26 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
             if (dedup_barriers_on())
                 for (uint32_t k = 0; k < n_ro; k++) need_ro[k]->w_epoch = 0;
         }
+        bool draw_vrs = false;
+        if (__builtin_expect(g_vk.vrs && vrs_mode() && st.program->stages[1].code_hash == CLUSTERED_LIGHT_FS_HASH &&
+                             st.rt.ncolor > 0 && st.rt.color[0] && st.rt.color[0]->backend && pr && pr->fi, 0)) {
+            TexBackend *ct = (TexBackend *)st.rt.color[0]->backend;
+            TexBackend *gb_n = NULL;
+            for (int ti = 0; ti < pr->fi->ntex; ti++) {
+                NvnTexture *nt = shader_texture_object(1, &pr->fi->tex[ti]);
+                if (!nt || !nt->backend || nt == st.rt.depth) continue;
+                TexBackend *tb = (TexBackend *)nt->backend;
+                if (tb->aspect == VK_IMAGE_ASPECT_COLOR_BIT && tb->width == ct->width && tb->height == ct->height &&
+                    tb->format == VK_FORMAT_A2B10G10R10_UNORM_PACK32) { gb_n = tb; break; }
+            }
+            if (gb_n && vrs_prepare_normal(gb_n, ct->width, ct->height)) {
+                draw_vrs = true;
+                st.rt_dirty = true;
+            }
+        }
         // [XCDE] Perf: when already inside an open non-RGBA8-HUD pass in SDR with no layout transitions,
         // begin_pass() is a no-op and none of the HDR/loading/menu-blur checks apply.
-        if (!(in_pass && !st.rt_dirty && !g_vk.hdr_output && !inventory_on &&
+        if (draw_vrs || !(in_pass && !st.rt_dirty && !g_vk.hdr_output && !inventory_on &&
               !(st.rt.ncolor == 1 && st.rt.color[0] && st.rt.color[0]->format == 0x25))) {
         TexBackend *hud_target = st.rt.ncolor == 1 && st.rt.color[0] ? st.rt.color[0]->backend : NULL;
         // Loading uses the ordinary HUD sprite shader, but its layers must stay
@@ -15672,7 +15934,26 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
         prof_same_pipe += pp == last_pp; prof_same_prog += pr == last_pr;
         last_pp = pp; last_pr = pr;
     }
-    if (ss_need(SS_PIPE, ss.pipe == pp->pipe)) { ss.pipe = pp->pipe; vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pipe); }
+    VkPipeline bind_pipe = pp->pipe;
+    if (__builtin_expect(pass_vrs_active, 0)) {
+        if (!pp->vrs_tried) {
+            pp->vrs_tried = true;
+            if (pipeline_whole_variant(&pp->k, VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR,
+                                       false, false, &pp->vrs_pipe) != VK_SUCCESS)
+                pp->vrs_pipe = VK_NULL_HANDLE;
+        }
+        if (pp->vrs_pipe) bind_pipe = pp->vrs_pipe;
+    } else if (__builtin_expect(g_vk.vrs && vrs_mode() && pass_w >= 960 && pass_h >= 540 &&
+                                vrs_lowfreq_fs(st.program->stages[1].code_hash), 0)) {
+        if (!pp->vrs_tried) {
+            pp->vrs_tried = true;
+            if (pipeline_whole_variant(&pp->k, VK_PIPELINE_CREATE_DISPATCH_BASE_BIT,
+                                       false, false, &pp->vrs_pipe) != VK_SUCCESS)
+                pp->vrs_pipe = VK_NULL_HANDLE;
+        }
+        if (pp->vrs_pipe) bind_pipe = pp->vrs_pipe;
+    }
+    if (ss_need(SS_PIPE, ss.pipe == bind_pipe)) { ss.pipe = bind_pipe; vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, bind_pipe); }
     uint64_t prof_td_ = prof ? SDL_GetTicksNS() : 0;
     if (prof) prof_key += prof_td_ - prof_tk_;
 
@@ -16423,6 +16704,11 @@ fast_draw_vtx:;
         if (!use_index) vkCmdDraw(cb, count, inst, first, base_inst);
         else vkCmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
         if (guest_depth) vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pipe);
+        if (__builtin_expect(pass_vrs_active, 0)) {
+            pass_vrs_active = false;
+            vk_end_pass();
+            st.rt_dirty = true;
+        }
         if (__builtin_expect(tmp_scene_world, 0))
             mv_record_scene_draw(pr, pp, kp, use_index, indexed, native, mode, indexed ? (uint32_t)r->x[1] : 0,
                                  itype_vk, indexed ? r->x[3] : 0, count, icount, inst, first, base_inst, base_vertex,

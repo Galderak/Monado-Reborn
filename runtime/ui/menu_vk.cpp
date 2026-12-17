@@ -1494,6 +1494,11 @@ static void ui(void) {
             int occl = g_settings.occlusion == OCCL_OFF ? 1 : g_settings.occlusion == OCCL_ON ? 2 : 0;
             if (overlay_choices(T("Occlusion culling (after a restart)"), &occl, TL(occl_modes, 3).p, 3))
                 g_settings.occlusion = occl == 1 ? OCCL_OFF : occl == 2 ? OCCL_ON : OCCL_AUTO;
+            // [XCDE] Edge-aware hardware VRS on deferred lighting (VK_KHR_fragment_shading_rate, live).
+            static const char *vrs_modes[] = {"Off", "Quality", "Balanced"};
+            int vrs = g_settings.gpu_vrs == GPU_VRS_BALANCED ? 2 : g_settings.gpu_vrs == GPU_VRS_QUALITY ? 1 : 0;
+            if (overlay_choices(T("Variable rate shading"), &vrs, TL(vrs_modes, 3).p, 3))
+                g_settings.gpu_vrs = vrs == 2 ? GPU_VRS_BALANCED : vrs == 1 ? GPU_VRS_QUALITY : GPU_VRS_OFF;
             overlay_checkbox(T("Vulkan memory budget"), &g_settings.gpu_memory_budget);
             ImGui::TextDisabled(T("These changes require restarting the game."));
             if (!skinned) ImGui::EndTabItem();
