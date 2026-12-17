@@ -9043,7 +9043,7 @@ static uint64_t g_direct_limit;  // (declared again below with its note)
 // frame - but running ~23k points (0.35-0.7 ms with 3 helper threads, FMA bodies) and publishing (~0.1 ms) sit on the
 // render worker early in the frame, where the GPU already waits for it: 178 -> 172 fps. It pays off only once the
 // points run off the worker's path (asynchronously, before the submission that reads them).
-#define GW_NPC 8
+#define GW_NPC 32
 typedef struct { uint32_t off, len; uint64_t src; } GwPiece;  // [base + off, + len) of a merged slot comes from src
 typedef struct { uint64_t base, size, slot; bool gw; uint64_t frame; uint8_t np; GwPiece pc[GW_NPC]; } CwOverride;  // guest range [base, base + size) is read at slot
 // (gw: written by a hoisted GPU writer, T-SKIN-HOIST - the slot is the only copy; the heap never received those bytes.
@@ -9059,6 +9059,7 @@ static int cw_npend;
 static uint64_t cw_frame = ~0ull, cw_next, cw_end;
 static uint64_t cw_third_seq[3];  // [XCDE] last submission seq that wrote/read each CW_SLACK third (prevents 3-frame wrap overwrite)
 static bool cw_sub_used;          // [XCDE] current submission touched CW_SLACK (even if overrides are later dropped before submit)
+static bool cw_prev_used;         // [XCDE] current submission read/merged/spilled a carried-over previous-frame CW_SLACK third
 static bool cw_slack_ok;
 static uint64_t cw_stat_draws, cw_stat_points, cw_stat_published, cw_stat_bytes, cw_stat_fallback, cw_ns_run, cw_ns_pub, cw_ns_total;
 // XCDE_CPU_WRITERS=2 (diagnostics): the CPU result goes to a side copy, the GPU still runs the draw, and the draw is
@@ -9199,7 +9200,7 @@ static void cw_new_frame(void) {
     cw_done_reset();
     if (had) cw_bindings_changed();
     xsh_retire_cpu_written();
-    if (keep) cw_sub_used = true;
+    if (keep) { cw_sub_used = true; cw_prev_used = true; }
     uint64_t top = gmem_size < HEAP_MAX ? gmem_size : HEAP_MAX;
     if (g_vk.props.limits.maxStorageBufferRange && top > g_vk.props.limits.maxStorageBufferRange)
         top = g_vk.props.limits.maxStorageBufferRange;
@@ -9226,6 +9227,7 @@ static void cw_reset(void) {
     cw_slack_ok = false;
     cw_since_barrier = false;
     cw_sub_used = false;
+    cw_prev_used = false;
     memset(cw_third_seq, 0, sizeof cw_third_seq);
 }
 
@@ -9237,7 +9239,12 @@ static void cw_note_submit(uint64_t seq) {
         cw_third_seq[cw_frame % 3] = seq;
     for (int i = 0; i < cw_novr; i++)  // (#337: windows carried over from the previous frame read its third)
         if (cw_ovr[i].frame != cw_frame && seq > cw_third_seq[cw_ovr[i].frame % 3]) cw_third_seq[cw_ovr[i].frame % 3] = seq;
+    if (cw_prev_used && cw_frame != ~0ull && cw_frame > 0) {
+        uint64_t prev_idx = (cw_frame - 1) % 3;
+        if (seq > cw_third_seq[prev_idx]) cw_third_seq[prev_idx] = seq;
+    }
     cw_sub_used = false;
+    cw_prev_used = false;
 }
 
 static void cw_bindings_changed(void) {  // (fetches and storage tables resolved before now may name another snapshot)
@@ -9310,6 +9317,7 @@ static bool cw_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize 
         *off = o->slot - HEAP_BASE + (addr - o->base);
         g_direct_limit = o->base + o->size - addr;
         cw_sub_used = true;
+        if (o->frame != cw_frame) cw_prev_used = true;
         return true;
     }
     return false;
@@ -9324,6 +9332,7 @@ static uint64_t cw_remap_storage(uint64_t addr, uint64_t *size) {
             uint64_t avail = o->base + o->size - addr;
             if (size && (*size == 0 || *size > avail)) *size = avail;
             cw_sub_used = true;
+            if (o->frame != cw_frame) cw_prev_used = true;
             return o->slot + (addr - o->base);
         }
     }
@@ -9631,6 +9640,7 @@ static void gw_spill_overlapping(uint64_t lo, uint64_t hi, bool exact) {
         const CwOverride *o = &cw_ovr[i];
         if (!o->gw || !(o->base < hi && lo < o->base + o->size)) continue;
         if (exact && lo <= o->base && o->base + o->size <= hi) continue;  // (overwritten whole: dropping is right)
+        if (o->frame != cw_frame) cw_prev_used = true;
         gw_spill(o->base, o->size, o->slot);
     }
 }
@@ -9652,7 +9662,29 @@ static void cw_gpu_access(const Prog *pr, bool xfb) {
             if (stage_stores) {
                 gw_spill_overlapping(a, a + n, false);  // (#337: what the store really writes is unknown)
                 cw_invalidate_gpu_write(a, a + n, pr->code[0]);
-            } else cw_publish_overlapping(a, a + n);
+            } else {
+                cw_publish_overlapping(a, a + n);
+                // [XCDE] Issue #464: cw_remap_storage() only redirects to one override covering `a`. If any hoisted
+                // gw window starts strictly inside (a, a + n) (either an offset write before `a` was written, or a
+                // second disjoint window after a gap), spill those gw windows to the heap so the shader reads
+                // contiguous memory instead of stale heap/CW_SLACK bytes.
+                bool disjoint_gw = false;
+                for (int i = 0; i < cw_novr; i++) {
+                    const CwOverride *o = &cw_ovr[i];
+                    if (o->gw && o->base > a && o->base < a + n) { disjoint_gw = true; break; }
+                }
+                if (disjoint_gw) {
+                    gw_spill_overlapping(a, a + n, false);
+                    bool changed = false;
+                    for (int i = 0; i < cw_novr; i++) {
+                        if (cw_ovr[i].gw && cw_ovr[i].base < a + n && a < cw_ovr[i].base + cw_ovr[i].size) {
+                            cw_ovr[i--] = cw_ovr[--cw_novr];
+                            changed = true;
+                        }
+                    }
+                    if (changed) cw_bindings_changed();
+                }
+            }
         }
     }
 }
@@ -10875,6 +10907,30 @@ static void gw_compose(void) {
 static struct { uint64_t lo, hi; } gw_gpu_wr[GW_NWR];
 static int gw_ngpu_wr = -1;
 static uint64_t gw_gpu_wr_frame = ~0ull;
+static struct { uint64_t lo, hi; } gw_fb_wr[32];  // [XCDE] Issue #464: linear-writer fallback arenas this frame
+static int gw_nfb_wr;
+static uint64_t gw_fb_wr_frame = ~0ull;
+static void gw_note_linear_fb(uint64_t lo, uint64_t hi) {
+    if (!lo || hi <= lo) return;
+    uint64_t f = renderer_present_count();
+    if (f != gw_fb_wr_frame) { gw_fb_wr_frame = f; gw_nfb_wr = 0; }
+    if (gw_nfb_wr > 32) return;
+    for (int q = gw_nfb_wr - 1; q >= 0; q--) {
+        if (gw_fb_wr[q].lo <= hi && lo <= gw_fb_wr[q].hi) {
+            if (lo < gw_fb_wr[q].lo) gw_fb_wr[q].lo = lo;
+            if (hi > gw_fb_wr[q].hi) gw_fb_wr[q].hi = hi;
+            return;
+        }
+    }
+    if (gw_nfb_wr < 32) { gw_fb_wr[gw_nfb_wr].lo = lo; gw_fb_wr[gw_nfb_wr].hi = hi; gw_nfb_wr++; }
+    else gw_nfb_wr = 33;
+}
+static bool gw_range_linear_fb(uint64_t a, uint64_t n) {
+    if (gw_fb_wr_frame != renderer_present_count()) return false;
+    if (gw_nfb_wr > 32) return true;
+    for (int k = 0; k < gw_nfb_wr; k++) if (gw_fb_wr[k].lo < a + n && a < gw_fb_wr[k].hi) return true;
+    return false;
+}
 static void gw_note_gpu_store_range(uint64_t lo, uint64_t hi) {
     if (!lo || hi <= lo) return;
     uint64_t f = renderer_present_count();
@@ -11004,6 +11060,8 @@ static uint64_t gw_fb[10];
 static void gw_reset(void) {
     gw_ngpu_wr = 0;
     gw_gpu_wr_frame = ~0ull;
+    gw_nfb_wr = 0;
+    gw_fb_wr_frame = ~0ull;
     gw_ntgt = 0;
     gw_tgt_lo = ~0ull;
     gw_tgt_hi = 0;
@@ -11027,11 +11085,12 @@ static uint64_t gw_merge(uint64_t lo, uint64_t n, uint64_t *ulo_out, uint64_t *u
     *ulo_out = lo; *usz_out = n;
     for (int i = 0; i < cw_novr; i++) {
         const CwOverride *o = &cw_ovr[i];
-        if (!(o->base < lo + n && lo < o->base + o->size)) continue;
+        if (!(o->base <= lo + n && lo <= o->base + o->size)) continue;  // (#464: merge touching adjacent windows too)
         if (!o->gw) continue;  // (a CPU writer's snapshot: replaced, as before)
         uint64_t olo = o->base > lo ? o->base : lo, ohi = o->base + o->size < lo + n ? o->base + o->size : lo + n;
         covered += o->size - (ohi - olo);
         if (o->base < lo || o->base + o->size > lo + n) merge = true;
+        if (o->frame != cw_frame) cw_prev_used = true;
         if (o->base < ulo) ulo = o->base;
         if (o->base + o->size > uhi) uhi = o->base + o->size;
     }
@@ -11049,7 +11108,7 @@ static uint64_t gw_merge(uint64_t lo, uint64_t n, uint64_t *ulo_out, uint64_t *u
         int npc = 0, nq = 0;
         for (int i = 0; i < cw_novr; i++) {
             const CwOverride *o = &cw_ovr[i];
-            if (!o->gw || !(o->base < lo + n && lo < o->base + o->size)) continue;
+            if (!o->gw || !(o->base <= lo + n && lo <= o->base + o->size)) continue;
             GwPiece self = {0, (uint32_t)o->size, o->slot};
             const GwPiece *ps = o->np ? o->pc : &self;
             for (int p = 0; p < (o->np ? o->np : 1); p++) {
@@ -11088,7 +11147,7 @@ static uint64_t gw_merge(uint64_t lo, uint64_t n, uint64_t *ulo_out, uint64_t *u
     int nc = 0;
     for (int i = 0; i < cw_novr; i++) {
         const CwOverride *o = &cw_ovr[i];
-        if (o->gw && o->base < lo + n && lo < o->base + o->size)
+        if (o->gw && o->base <= lo + n && lo <= o->base + o->size)
             c[nc++] = (VkBufferCopy){o->slot - HEAP_BASE, u + (o->base - ulo) - HEAP_BASE, o->size};
     }
     VkCommandBuffer up = vk_upload_cmd();  // (!gw_recording: ends the writers' rendering)
@@ -11138,6 +11197,12 @@ static bool gw_draw(Prog *pr, const CmdRec *r, bool indexed, uint32_t mode) {
         for (int i = 0; i < cw_npend; i++)
             if (cw_pend[i].lo < s0.addr + s0.size && s0.addr < cw_pend[i].hi) { gw_fb[9]++; gw_stat_fallback++; return false; }
         if (gw_hw_hit(s0.addr, s0.size)) ubar = true;
+    } else if (gw_range_linear_fb(s0.addr, s0.size)) {
+        // [XCDE] Issue #464: an earlier linear writer fell back to the real heap in this arena this frame and
+        // spilled/dropped its CW_SLACK override. Hoisting a later partial linear writer into a fresh private slot
+        // would shadow the heap with an incomplete window, causing readers to fetch zeroes/garbage for the
+        // remaining bones (vertex explosion). Keep writing to the heap in order for the rest of the frame.
+        gw_fb[9]++; gw_stat_fallback++; return false;
     }
     // the other storage bindings: nothing else may be written (the writer stores only through slot 0)
     for (int k = 0; k < 15; k++) {
@@ -13770,8 +13835,11 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
         cw_ns_total += plat_now_ns() - t0;
         if (done) { stat_draws++; return; }
     }
-    if (pr->vi->uses_gmem_store && !(st.xfb_on && pr->vi->xfb_only_store))
+    if (pr->vi->uses_gmem_store && !(st.xfb_on && pr->vi->xfb_only_store)) {
         gw_note_gpu_store_stage_slots(0, pr->point_writer != WRITER_UNKNOWN ? 1 : 16);  // (T-SKIN-HOIST: what hoisted writers must not read)
+        if (pr->point_writer == WRITER_LINEAR && st.sbuf[0][0].addr && st.sbuf[0][0].size)
+            gw_note_linear_fb(st.sbuf[0][0].addr, st.sbuf[0][0].addr + st.sbuf[0][0].size);
+    }
     if (pr->fi->uses_gmem_store) gw_note_gpu_store_stage(1);
     if (pr->gi && pr->gi->uses_gmem_store) gw_note_gpu_store_stage(2);
     if (st.xfb_on && st.xfb_buf[0].addr && st.xfb_buf[0].size)
