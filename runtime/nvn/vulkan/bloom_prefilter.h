@@ -11,6 +11,21 @@
 // XCDE_BLOOM_PREFILTER=0 restores the game's filter, =1 keeps the full footprint without the weighting,
 // =2 keeps the weighting and full 8x8 footprint, =3 (default) caps at 4x4 taps per axis at high render scales.
 #pragma once
+// Fixed bounds let the compiler unroll the common 4x4 footprint. Both
+// paths visit exactly the same taps in row order. Keep the derivative-based
+// half-resolution path dynamic so the new branch is uniform across a quad.
+#define MONADO_BLOOM_TAP_BODY \
+    "  vec2 p=o+vec2(x,y)*st;\n" \
+    "  vec4 a=texture(t0,p);\n" \
+    "#ifdef KARIS\n" \
+    "  float w=1.0/(1.0+dot(a.rgb*K(1,3),vec3(0.299,0.587,0.114)));\n" \
+    "#else\n" \
+    "  float w=1.0;\n" \
+    "#endif\n" \
+    "  s0+=a*w; w0+=w;\n" \
+    "  s1+=texture(t1,p);\n" \
+    " }\n"
+
 #define MONADO_BLOOM_PREFILTER_BODY \
     "layout(location=0) in vec4 v0;\n" \
     "layout(location=0) out vec4 c0;\n" \
@@ -34,17 +49,14 @@
     " vec2 st=4.0*d/vec2(n), o=ctr-2.0*d+0.5*st;\n" \
     " vec4 s0=vec4(0.0), s1=vec4(0.0);\n" \
     " float w0=0.0;\n" \
-    " for(int y=0;y<n.y;y++) for(int x=0;x<n.x;x++) {\n" \
-    "  vec2 p=o+vec2(x,y)*st;\n" \
-    "  vec4 a=texture(t0,p);\n" \
-    "#ifdef KARIS\n" \
-    "  float w=1.0/(1.0+dot(a.rgb*K(1,3),vec3(0.299,0.587,0.114)));\n" \
-    "#else\n" \
-    "  float w=1.0;\n" \
+    "#if MAX_TAPS == 4\n" \
+    " if (!halfRes && n == ivec2(4)) {\n" \
+    " for(int y=0;y<4;y++) for(int x=0;x<4;x++) {\n" \
+    MONADO_BLOOM_TAP_BODY \
+    " } else\n" \
     "#endif\n" \
-    "  s0+=a*w; w0+=w;\n" \
-    "  s1+=texture(t1,p);\n" \
-    " }\n" \
+    " for(int y=0;y<n.y;y++) for(int x=0;x<n.x;x++) {\n" \
+    MONADO_BLOOM_TAP_BODY \
     " vec4 a=s0*(K(1,3)/w0);\n" \
     " vec4 g=s1*(1.0/float(n.x*n.y));\n" \
     " vec3 b=max(a.rgb-K(1,0),0.0);\n" \

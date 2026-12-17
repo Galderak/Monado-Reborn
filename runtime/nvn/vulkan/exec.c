@@ -89,6 +89,7 @@ static uint64_t fb_region_copies, fb_region_skips, fb_region_full, fb_half_res_c
 static bool fb_regions;
 static uint64_t feedback_untracked_writes = 1;
 static bool depth_prepass;
+static bool xfb_direct_capture, navi21_submit;
 static uint64_t depth_prepass_groups, guest_depth_draws;
 static bool gpu_draw_cull;
 static bool gpu_draw_cull_forced;
@@ -1477,10 +1478,9 @@ static bool sync_shaders(void) {
     return v;
 }
 
-// Shader translation: one dedicated thread (translating on the game thread cost up to ~90 ms per frame on entering an
-// area) and compiles on the workers. The precompile (T187) is the exception: its workers translate their own programs
-// in place, because [XCDE] T281 made the translator re-entrant (translate.c's scratch rings are thread-local, and so
-// is the guest-heap range): they skip translate_lock through tl_inline_jobs.
+// On-demand translation has its own queue. Offline compilation and prewarming
+// from immutable snapshots can also translate directly on the shader workers:
+// the translator's scratch rings and guest-heap range are thread-local (T281).
 static pthread_mutex_t translate_lock = PTHREAD_MUTEX_INITIALIZER;  // (compute shaders translate on the game thread)
 // [XCDE] A thread that needs a translation now (a draw waiting for its program, a compute dispatch) goes before the
 // translator thread's queue. The lock isn't fair: on entering an area the game registers hundreds of programs, the
@@ -1552,21 +1552,22 @@ static void run_translate(void (*fn)(void *), void *arg) {
     pthread_mutex_unlock(&tjobs_lock);
 }
 
+// The render thread can enqueue a prewarm translation while the translator
+// enqueues an on-demand compile. Create a single shared pool in either order.
+static void start_shader_workers(void) {
+    extern int plat_cpu_count(void);
+    int cpus = plat_cpu_count();
+    int n = xcde_shader_workers(cpus, SDL_GetSystemRAM(),
+              g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, g_settings.gpu_performance);
+    if (n > 16) n = 16;
+    LOG("[vk] %d shader workers (%d logical CPUs)\n", n, cpus);
+    for (int i = 0; i < n; i++) { pthread_t t; big_stack_thread(&t, worker); }
+}
+
 static void run_job_ex(void (*fn)(void *), void *arg, bool urgent) {
-    if (sync_shaders() || tl_inline_jobs) { fn(arg); return; }
-    static bool started;
-    if (!started) {
-        started = true;
-        // first entry into an area builds dozens of pipelines at once: use most of the CPU (draws wait for them)
-        extern int plat_cpu_count(void);
-        int cpus = plat_cpu_count();
-        int n = xcde_shader_workers(cpus, SDL_GetSystemRAM(),
-                  g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, g_settings.gpu_performance);
-        static int logged;
-        if (!logged++) LOG("[vk] %d shader workers (%d logical CPUs)\n", n, cpus);
-        if (n > 16) n = 16;
-        for (int i = 0; i < n; i++) { pthread_t t; big_stack_thread(&t, worker); }
-    }
+    if (tl_inline_jobs || sync_shaders()) { fn(arg); return; }
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, start_shader_workers);
     Job *j = malloc(sizeof *j);
     if (!j) FATAL("[vk] cannot allocate shader worker job\n");
     j->fn = fn; j->arg = arg; j->next = NULL;
@@ -2069,6 +2070,11 @@ void vk_exec_init(void) {
     const char *geometry = getenv("XCDE_GPU_DRAW_GEOMETRY");
     bool geometry_requested = !geometry || strcmp(geometry, "1") == 0;
     bool radv_navi21 = g_vk.driver_props.driverID == VK_DRIVER_ID_MESA_RADV && g_vk.props.deviceID == 0x73bf;
+    // Keep explicit mirror and queue tuning authoritative. Direct capture of short
+    // scratch-buffer prefixes is GPU-agnostic; the 4K submission threshold is RADV Navi 21.
+    xfb_direct_capture = !getenv("XCDE_XFB_SHADOW");
+    navi21_submit = radv_navi21 && !getenv("XCDE_SUBMIT_DRAWS") && !getenv("XCDE_SUBMIT_EARLY") &&
+                    !getenv("XCDE_SUBMIT_STARVE") && !getenv("XCDE_SUBMIT_DEPTH") && !getenv("XCDE_SUBMIT_FORCE");
     gpu_draw_cull_forced = cull && strcmp(cull, "1") == 0;
     gpu_draw_cull = g_vk.multi_draw_indirect && g_vk.eds3 &&
         (cull ? gpu_draw_cull_forced : radv_navi21 || geometry_requested);
@@ -3768,10 +3774,311 @@ static bool ll_loop_regs(const char *src, size_t k, size_t end, unsigned *cur, u
     *bound = bd;
     return true;
 }
-static char *light_list_src(const char *src) {
+// The two clustered loops consume one byte per iteration. Issue the next
+// read before shading this light, keeping the cursor's 32-bit wrap and the
+// guest heap bounds check. Match the entire translated loop: the byte load,
+// register lifetimes, heap range and termination test must all agree.
+static const char ll_opt_loop1[] =
+    "  uint64_t listBase = (uint64_t(cb0[83][1]) << 32 | uint64_t(cb0[83][0])) - 0x7240000000ul;\n"
+    "  uint64_t ahead = listBase + uint64_t(r8);\n"
+    "  uint nextByte = ahead < 0xd4000000ul ? (gmem_.w[uint(ahead >> 2)] >> (uint(ahead & 3ul)*8u)) & 255u : 0u;\n"
+    "  float ll_inv_r_ = fma(as_f(r36), -(as_f(r33) * as_f(0x3ea2f983u)), as_f(r33) * as_f(0x3ea2f983u));\n"
+    "  float ll_inv_g_ = fma(as_f(r37), -(as_f(r34) * as_f(0x3ea2f983u)), as_f(r34) * as_f(0x3ea2f983u));\n"
+    "  float ll_inv_b_ = fma(as_f(r40), -(as_f(r22) * as_f(0x3ea2f983u)), as_f(r22) * as_f(0x3ea2f983u));\n"
+    "  for (uint _lg = 0u; _lg < 100000u; _lg++) {\n"
+    "    r4 = nextByte;\n"
+    "    ahead = listBase + uint64_t(r8+1u);\n"
+    "    if(_lg+1u < ll_b_) nextByte = ahead < 0xd4000000ul ? (gmem_.w[uint(ahead >> 2)] >> (uint(ahead & 3ul)*8u)) & 255u : 0u;\n"
+    "    { uint64_t sum = uint64_t(r8) + uint64_t(0x00000001u);\n"
+    "      r8 = uint(sum);\n"
+    "    }\n"
+    "    uint ll_idx_ = (r4 & 0x000000ffu) * 3u;\n"
+    "    uvec4 ll_l1_ = cb4[ll_idx_ + 1u];\n"
+    "    uvec4 ll_l2_ = cb4[ll_idx_ + 2u];\n"
+    "    r2 = as_u(((-as_f(r20)) + as_f(ll_l1_.x)));\n"
+    "    r3 = as_u(((-as_f(r21)) + as_f(ll_l1_.y)));\n"
+    "    r46 = as_u((as_f(r2) * as_f(r2)));\n"
+    "    r44 = as_u((as_f(r24) + as_f(ll_l1_.z)));\n"
+    "    r46 = as_u(fma(as_f(r3), as_f(r3), as_f(r46)));\n"
+    "    r4 = as_u(fma(as_f(r44), as_f(r44), as_f(r46)));\n"
+    "    r5 = as_u(sqrt(as_f(r4)));\n"
+    "    r47 = as_u(saturate((as_f(ll_l2_.x) * as_f(r5))));\n"
+    "    r47 = as_u(((-as_f(r47)) + as_f(0x3f800000u)));\n"
+    "    r47 = as_u(log2(as_f(r47)));\n"
+    "    r48 = as_u((as_f(ll_l2_.w) * as_f(r47)));\n"
+    "    r46 = as_u(exp2(as_f(r48)));\n"
+    "    p0 = (as_f(r46) > 0.0f);\n"
+    "  if (p0) {\n"
+    "    r5 = as_u(inversesqrt(as_f(r4)));\n"
+    "    r4 = as_u((as_f(r3) * as_f(r5)));\n"
+    "    float ll_dz_ = as_f(r44) * as_f(r5);\n"
+    "    r44 = as_u((as_f(r2) * as_f(r5)));\n"
+    "    r5 = as_u(ll_dz_);\n"
+    "    r3 = ll_l2_.z;\n"
+    "    r48 = as_u((as_f(r15) + as_f(r44)));\n"
+    "    r45 = as_u((as_f(r15) * (-as_f(r44))));\n"
+    "    r47 = as_u((as_f(r23) + as_f(r4)));\n"
+    "    r2 = as_u((as_f(r48) * as_f(r48)));\n"
+    "    r51 = as_u(fma(as_f(r23), (-as_f(r4)), as_f(r45)));\n"
+    "    r45 = as_u((as_f(r10) + as_f(r5)));\n"
+    "    r50 = as_u(fma(as_f(r47), as_f(r47), as_f(r2)));\n"
+    "    r2 = as_u(saturate(fma(as_f(r10), (-as_f(r5)), as_f(r51))));\n"
+    "    r2 = as_u(log2(as_f(r2)));\n"
+    "    r50 = as_u(fma(as_f(r45), as_f(r45), as_f(r50)));\n"
+    "    r50 = as_u(inversesqrt(as_f(r50)));\n"
+    "    r49 = as_u((as_f(r2) * as_f(cb3[14][3])));\n"
+    "    r51 = as_u((as_f(r48) * as_f(r50)));\n"
+    "    r53 = as_u(as_f(r49));\n"
+    "    r49 = as_u((as_f(r47) * as_f(r50)));\n"
+    "    r47 = as_u(exp2(as_f(r53)));\n"
+    "    r52 = as_u((as_f(r29) * as_f(r51)));\n"
+    "    r51 = as_u((as_f(r44) * as_f(r51)));\n"
+    "    r48 = as_u((as_f(r45) * as_f(r50)));\n"
+    "    r45 = as_u(fma(as_f(r30), as_f(r49), as_f(r52)));\n"
+    "    r51 = as_u(fma(as_f(r4), as_f(r49), as_f(r51)));\n"
+    "    r49 = as_u(saturate((as_f(r28) + as_f(r3))));\n"
+    "    r50 = as_u(((-as_f(r47)) + as_f(0x3f800000u)));\n"
+    "    r3 = as_u(fma(as_f(r31), as_f(r48), as_f(r45)));\n"
+    "    r48 = as_u(saturate(fma(as_f(r5), as_f(r48), as_f(r51))));\n"
+    "    r45 = as_u((as_f(r49) * as_f(r49)));\n"
+    "    r50 = as_u(saturate((as_f(r3) * as_f(r50))));\n"
+    "    r49 = as_u(((-as_f(r48)) + as_f(0x3f800000u)));\n"
+    "    r3 = as_u((as_f(r45) * as_f(r45)));\n"
+    "    r49 = as_u(log2(as_f(r49)));\n"
+    "    r47 = as_u(fma(as_f(r50), as_f(r3), (-as_f(r50))));\n"
+    "    r47 = as_u(fma(as_f(r50), as_f(r47), as_f(cb1[0][2])));\n"
+    "    r50 = as_u(fma(as_f(r45), (-as_f(r48)), as_f(r48)));\n"
+    "    r52 = as_u((as_f(r49) * as_f(0x40a00000u)));\n"
+    "    r51 = as_u((as_f(r2) * as_f(cb3[13][3])));\n"
+    "    r45 = as_u((as_f(r45) + as_f(r50)));\n"
+    "    r50 = as_u((as_f(r47) * as_f(r47)));\n"
+    "    r55 = as_u(as_f(r52));\n"
+    "    r50 = as_u((1.0f / as_f(r50)));\n"
+    "    r54 = as_u(as_f(r51));\n"
+    "    r2 = as_u(exp2(as_f(r55)));\n"
+    "    r47 = as_u(fma(as_f(r48), as_f(r45), as_f(cb1[1][1])));\n"
+    "    r49 = as_u(exp2(as_f(r54)));\n"
+    "    r48 = as_u((as_f(r3) * as_f(r50)));\n"
+    "    r47 = as_u((1.0f / as_f(r47)));\n"
+    "    r51 = as_u(fma(as_f(r36), (-as_f(r2)), as_f(r2)));\n"
+    "    uvec4 ll_l0_ = cb4[ll_idx_];\n"
+    "    r45 = ll_l0_.z;\n"
+    "    r52 = as_u(fma(as_f(r37), (-as_f(r2)), as_f(r2)));\n"
+    "    r53 = as_u(fma(as_f(r40), (-as_f(r2)), as_f(r2)));\n"
+    "    r2 = ll_l0_.x;\n"
+    "    r3 = ll_l0_.y;\n"
+    "    r49 = as_u(((-as_f(r49)) + as_f(0x3f800000u)));\n"
+    "    r51 = as_u((as_f(r36) + as_f(r51)));\n"
+    "    r52 = as_u((as_f(r37) + as_f(r52)));\n"
+    "    r50 = as_u((as_f(r40) + as_f(r53)));\n"
+    "    r47 = as_u((as_f(r48) * as_f(r47) * 0.25f));\n"
+    "    r48 = as_u((as_f(r49) * as_f(r51)));\n"
+    "    r52 = as_u((as_f(r49) * as_f(r52)));\n"
+    "    r49 = as_u((as_f(r49) * as_f(r50)));\n"
+    "    r48 = as_u((as_f(r48) * as_f(r47)));\n"
+    "    r52 = as_u((as_f(r52) * as_f(r47)));\n"
+    "    r47 = as_u((as_f(r49) * as_f(r47)));\n"
+    "    r51 = as_u((as_f(r29) * as_f(r44)));\n"
+    "    r48 = as_u((as_f(r38) * as_f(r48)));\n"
+    "    r52 = as_u((as_f(r38) * as_f(r52)));\n"
+    "    r49 = as_u((as_f(r38) * as_f(r47)));\n"
+    "    r4 = as_u(fma(as_f(r30), as_f(r4), as_f(r51)));\n"
+    "    r48 = as_u((as_f(r48) * as_f(0x3ea2f983u)));\n"
+    "    r51 = as_u((as_f(r52) * as_f(0x3ea2f983u)));\n"
+    "    r49 = as_u((as_f(r49) * as_f(0x3ea2f983u)));\n"
+    "    r4 = as_u(saturate(fma(as_f(r31), as_f(r5), as_f(r4))));\n"
+    "    r43 = as_u(fma(as_f(r14), ll_inv_r_, as_f(r48)));\n"
+    "    r51 = as_u(fma(as_f(r14), ll_inv_g_, as_f(r51)));\n"
+    "    r47 = as_u(fma(as_f(r14), ll_inv_b_, as_f(r49)));\n"
+    "    r43 = as_u((as_f(r4) * as_f(r43)));\n"
+    "    r5 = as_u((as_f(r4) * as_f(r51)));\n"
+    "    r4 = as_u((as_f(r4) * as_f(r47)));\n"
+    "    r43 = as_u((as_f(r43) * as_f(r2)));\n"
+    "    r3 = as_u((as_f(r5) * as_f(r3)));\n"
+    "    r4 = as_u((as_f(r4) * as_f(r45)));\n"
+    "    r17 = as_u(fma(as_f(r46), as_f(r43), as_f(r17)));\n"
+    "    r16 = as_u(fma(as_f(r46), as_f(r3), as_f(r16)));\n"
+    "    r19 = as_u(fma(as_f(r46), as_f(r4), as_f(r19)));\n"
+    "  }\n"
+    "    { uint64_t sum = uint64_t(r42) + uint64_t(0x00000001u);\n"
+    "      r42 = uint(sum);\n"
+    "    }\n"
+    "    { bool cmp = (r42 >= r41); bool pp = true;\n"
+    "      p0 = cmp && pp;\n"
+    "    }\n"
+    "  if (!p0) continue;\n"
+    "  break;\n"
+    "  }";
+
+static const char ll_opt_loop2[] =
+    "  uint64_t listBase = (uint64_t(cb0[83][1]) << 32 | uint64_t(cb0[83][0])) - 0x7240000000ul;\n"
+    "  uint64_t ahead = listBase + uint64_t(r8);\n"
+    "  uint nextByte = ahead < 0xd4000000ul ? (gmem_.w[uint(ahead >> 2)] >> (uint(ahead & 3ul)*8u)) & 255u : 0u;\n"
+    "  float ll_inv_r_ = fma(as_f(r36), -(as_f(r33) * as_f(0x3ea2f983u)), as_f(r33) * as_f(0x3ea2f983u));\n"
+    "  float ll_inv_g_ = fma(as_f(r37), -(as_f(r34) * as_f(0x3ea2f983u)), as_f(r34) * as_f(0x3ea2f983u));\n"
+    "  float ll_inv_b_ = fma(as_f(r40), -(as_f(r22) * as_f(0x3ea2f983u)), as_f(r22) * as_f(0x3ea2f983u));\n"
+    "  for (uint _lg = 0u; _lg < 100000u; _lg++) {\n"
+    "    r4 = nextByte;\n"
+    "    ahead = listBase + uint64_t(r8+1u);\n"
+    "    if(_lg+1u < ll_b_) nextByte = ahead < 0xd4000000ul ? (gmem_.w[uint(ahead >> 2)] >> (uint(ahead & 3ul)*8u)) & 255u : 0u;\n"
+    "    { uint64_t sum = uint64_t(r8) + uint64_t(0x00000001u);\n"
+    "      r8 = uint(sum);\n"
+    "    }\n"
+    "    uint ll_sidx_ = (r4 & 0x000000ffu) << 2u;\n"
+    "    uvec4 ll_s1_ = cb5[ll_sidx_ + 1u];\n"
+    "    uvec4 ll_s2_ = cb5[ll_sidx_ + 2u];\n"
+    "    uvec4 ll_s3_ = cb5[ll_sidx_ + 3u];\n"
+    "    r2 = as_u(((-as_f(r20)) + as_f(ll_s1_.x)));\n"
+    "    r3 = as_u(((-as_f(r21)) + as_f(ll_s1_.y)));\n"
+    "    r45 = as_u((as_f(r2) * as_f(r2)));\n"
+    "    r44 = as_u((as_f(r24) + as_f(ll_s1_.z)));\n"
+    "    r45 = as_u(fma(as_f(r3), as_f(r3), as_f(r45)));\n"
+    "    r45 = as_u(fma(as_f(r44), as_f(r44), as_f(r45)));\n"
+    "    r4 = as_u(sqrt(as_f(r45)));\n"
+    "    r46 = as_u(saturate((as_f(ll_s3_.w) * as_f(r4))));\n"
+    "    r46 = as_u(((-as_f(r46)) + as_f(0x3f800000u)));\n"
+    "    r46 = as_u(log2(as_f(r46)));\n"
+    "    r47 = as_u((as_f(ll_s2_.w) * as_f(r46)));\n"
+    "    r43 = as_u(exp2(as_f(r47)));\n"
+    "    p0 = (as_f(r43) > 0.0f);\n"
+    "  if (p0) {\n"
+    "  do {\n"
+    "    r5 = as_u(inversesqrt(as_f(r45)));\n"
+    "    r48 = as_u((as_f(r2) * as_f(r5)));\n"
+    "    r45 = as_u((as_f(r44) * as_f(r5)));\n"
+    "    r44 = as_u((as_f(r3) * as_f(r5)));\n"
+    "    r2 = ll_s3_.x;\n"
+    "    r3 = ll_s3_.y;\n"
+    "    r46 = ll_s3_.z;\n"
+    "    r4 = ll_s2_.x;\n"
+    "    r5 = ll_s2_.y;\n"
+    "    r2 = as_u((as_f(r48) * as_f(r2)));\n"
+    "    r3 = as_u(fma(as_f(r44), as_f(r3), as_f(r2)));\n"
+    "    r3 = as_u(fma(as_f(r45), as_f(r46), as_f(r3)));\n"
+    "    r3 = as_u(((-as_f(r4)) + as_f(r3)));\n"
+    "    r3 = as_u(saturate((as_f(r5) * as_f(r3))));\n"
+    "    r4 = as_u((as_f(r3) * as_f(r3)));\n"
+    "    { bool cmp = (as_f(r4) > as_f(0u)); bool pp = true;\n"
+    "      p0 = cmp && pp;\n"
+    "    }\n"
+    "  if (!p0) break;\n"
+    "    r47 = as_u((as_f(r15) + as_f(r48)));\n"
+    "    r3 = ll_s2_.z;\n"
+    "    r2 = as_u((as_f(r15) * (-as_f(r48))));\n"
+    "    r46 = as_u((as_f(r23) + as_f(r44)));\n"
+    "    r5 = as_u((as_f(r47) * as_f(r47)));\n"
+    "    r51 = as_u(fma(as_f(r23), (-as_f(r44)), as_f(r2)));\n"
+    "    r50 = as_u(fma(as_f(r46), as_f(r46), as_f(r5)));\n"
+    "    r5 = as_u((as_f(r10) + as_f(r45)));\n"
+    "    r2 = as_u(saturate(fma(as_f(r10), (-as_f(r45)), as_f(r51))));\n"
+    "    r2 = as_u(log2(as_f(r2)));\n"
+    "    r52 = as_u(fma(as_f(r5), as_f(r5), as_f(r50)));\n"
+    "    r52 = as_u(inversesqrt(as_f(r52)));\n"
+    "    r49 = as_u((as_f(r2) * as_f(cb3[14][3])));\n"
+    "    r47 = as_u((as_f(r47) * as_f(r52)));\n"
+    "    r53 = as_u(as_f(r49));\n"
+    "    r49 = as_u((as_f(r46) * as_f(r52)));\n"
+    "    r46 = as_u(exp2(as_f(r53)));\n"
+    "    r51 = as_u((as_f(r29) * as_f(r47)));\n"
+    "    r47 = as_u((as_f(r48) * as_f(r47)));\n"
+    "    r50 = as_u((as_f(r5) * as_f(r52)));\n"
+    "    r5 = as_u(fma(as_f(r30), as_f(r49), as_f(r51)));\n"
+    "    r51 = as_u(fma(as_f(r44), as_f(r49), as_f(r47)));\n"
+    "    r47 = as_u(saturate((as_f(r28) + as_f(r3))));\n"
+    "    r46 = as_u(((-as_f(r46)) + as_f(0x3f800000u)));\n"
+    "    r3 = as_u(fma(as_f(r31), as_f(r50), as_f(r5)));\n"
+    "    r50 = as_u(saturate(fma(as_f(r45), as_f(r50), as_f(r51))));\n"
+    "    r5 = as_u((as_f(r47) * as_f(r47)));\n"
+    "    r46 = as_u(saturate((as_f(r3) * as_f(r46))));\n"
+    "    r49 = as_u(((-as_f(r50)) + as_f(0x3f800000u)));\n"
+    "    r3 = as_u((as_f(r5) * as_f(r5)));\n"
+    "    r49 = as_u(log2(as_f(r49)));\n"
+    "    r47 = as_u(fma(as_f(r46), as_f(r3), (-as_f(r46))));\n"
+    "    r46 = as_u(fma(as_f(r46), as_f(r47), as_f(cb1[0][2])));\n"
+    "    r47 = as_u(fma(as_f(r5), (-as_f(r50)), as_f(r50)));\n"
+    "    r52 = as_u((as_f(r49) * as_f(0x40a00000u)));\n"
+    "    r5 = as_u((as_f(r5) + as_f(r47)));\n"
+    "    r47 = as_u((as_f(r2) * as_f(cb3[13][3])));\n"
+    "    r55 = as_u(as_f(r52));\n"
+    "    r51 = as_u((as_f(r46) * as_f(r46)));\n"
+    "    r2 = as_u(exp2(as_f(r55)));\n"
+    "    r54 = as_u(as_f(r47));\n"
+    "    r52 = as_u((1.0f / as_f(r51)));\n"
+    "    r46 = as_u(fma(as_f(r50), as_f(r5), as_f(cb1[1][1])));\n"
+    "    r49 = as_u(exp2(as_f(r54)));\n"
+    "    r50 = as_u(fma(as_f(r36), (-as_f(r2)), as_f(r2)));\n"
+    "    r46 = as_u((1.0f / as_f(r46)));\n"
+    "    r53 = as_u(fma(as_f(r40), (-as_f(r2)), as_f(r2)));\n"
+    "    uvec4 ll_s0_ = cb5[ll_sidx_];\n"
+    "    r5 = ll_s0_.z;\n"
+    "    r47 = as_u((as_f(r3) * as_f(r52)));\n"
+    "    r52 = as_u(fma(as_f(r37), (-as_f(r2)), as_f(r2)));\n"
+    "    r2 = ll_s0_.x;\n"
+    "    r3 = ll_s0_.y;\n"
+    "    r49 = as_u(((-as_f(r49)) + as_f(0x3f800000u)));\n"
+    "    r50 = as_u((as_f(r36) + as_f(r50)));\n"
+    "    r51 = as_u((as_f(r40) + as_f(r53)));\n"
+    "    r52 = as_u((as_f(r37) + as_f(r52)));\n"
+    "    r46 = as_u((as_f(r47) * as_f(r46) * 0.25f));\n"
+    "    r47 = as_u((as_f(r49) * as_f(r50)));\n"
+    "    r52 = as_u((as_f(r49) * as_f(r52)));\n"
+    "    r49 = as_u((as_f(r49) * as_f(r51)));\n"
+    "    r51 = as_u((as_f(r29) * as_f(r48)));\n"
+    "    r47 = as_u((as_f(r47) * as_f(r46)));\n"
+    "    r52 = as_u((as_f(r52) * as_f(r46)));\n"
+    "    r49 = as_u((as_f(r49) * as_f(r46)));\n"
+    "    r44 = as_u(fma(as_f(r30), as_f(r44), as_f(r51)));\n"
+    "    r42 = as_u((as_f(r38) * as_f(r47)));\n"
+    "    r52 = as_u((as_f(r38) * as_f(r52)));\n"
+    "    r46 = as_u((as_f(r38) * as_f(r49)));\n"
+    "    r51 = as_u((as_f(r42) * as_f(0x3ea2f983u)));\n"
+    "    r52 = as_u((as_f(r52) * as_f(0x3ea2f983u)));\n"
+    "    r53 = as_u((as_f(r46) * as_f(0x3ea2f983u)));\n"
+    "    r44 = as_u(saturate(fma(as_f(r31), as_f(r45), as_f(r44))));\n"
+    "    r51 = as_u(fma(as_f(r14), ll_inv_r_, as_f(r51)));\n"
+    "    r49 = as_u(fma(as_f(r14), ll_inv_g_, as_f(r52)));\n"
+    "    r47 = as_u(fma(as_f(r14), ll_inv_b_, as_f(r53)));\n"
+    "    r51 = as_u((as_f(r44) * as_f(r51)));\n"
+    "    r49 = as_u((as_f(r44) * as_f(r49)));\n"
+    "    r44 = as_u((as_f(r44) * as_f(r47)));\n"
+    "    r42 = as_u((as_f(r43) * as_f(r4)));\n"
+    "    r51 = as_u((as_f(r51) * as_f(r2)));\n"
+    "    r3 = as_u((as_f(r49) * as_f(r3)));\n"
+    "    r5 = as_u((as_f(r44) * as_f(r5)));\n"
+    "    r17 = as_u(fma(as_f(r42), as_f(r51), as_f(r17)));\n"
+    "    r16 = as_u(fma(as_f(r42), as_f(r3), as_f(r16)));\n"
+    "    r19 = as_u(fma(as_f(r42), as_f(r5), as_f(r19)));\n"
+    "  break;\n"
+    "  } while (false);\n"
+    "  if (exit_now) break;\n"
+    "  }\n"
+    "    { uint64_t sum = uint64_t(r41) + uint64_t(0x00000001u);\n"
+    "      r41 = uint(sum);\n"
+    "    }\n"
+    "    { bool cmp = (r41 >= r35); bool pp = true;\n"
+    "      p0 = cmp && pp;\n"
+    "    }\n"
+    "  if (!p0) continue;\n"
+    "  break;\n"
+    "  }";
+
+// Direct uvec4 cb4/cb5 loads, deferred inversesqrt inside if (p0), and hoisted
+// loop-invariant diffuse factors for the two verified clustered lighting loops.
+static const char *clustered_opt_loop(const char *loop, size_t size, size_t *out_len) {
+    uint64_t hash = hmix(1469598103934665603ull, loop, size);
+    if (hash == 0x07a117bd91abb8d9ull) { *out_len = sizeof ll_opt_loop1 - 1; return ll_opt_loop1; }
+    if (hash == 0x31a6fcb55cfa5b2aull) { *out_len = sizeof ll_opt_loop2 - 1; return ll_opt_loop2; }
+    return NULL;
+}
+
+static char *light_list_src(const char *src, uint64_t fs_hash) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("XCDE_LIGHT_LIST"); on = !e || atoi(e) != 0; }
     if (!on || !strstr(src, LL_FOR)) return NULL;
+    // In the clustered shader each lane consumes exactly one list per loop.
+    // Leave the outer loop as soon as it matches: the next broadcast already
+    // excludes those lanes. This saves a live flag and a vote per iteration.
+    const bool early_exit = fs_hash == CLUSTERED_LIGHT_FS_HASH;
     size_t n = strlen(src), cap = n * 2 + 4096, len = 0, pos = 0;
     char *out = NULL;
     int loops = 0;
@@ -3802,16 +4109,32 @@ static char *light_list_src(const char *src) {
         len += k - pos;
         len += (size_t)snprintf(out + len, cap - len,
             "  {  // [XCDE] T-LIGHT-LIST: one wave-uniform light list at a time\n"
-            "  bool ll_done_ = false;\n"
+            "%s"
             "  for (uint ll_i_ = 0u; ll_i_ < 128u; ll_i_++) {\n"
-            "  if (!ll_done_) {\n"
+            "%s"
             "    uint ll_c_ = subgroupBroadcastFirst(r%u), ll_b_ = subgroupBroadcastFirst(r%u);\n"
             "    if (r%u == ll_c_ && r%u == ll_b_) {\n"
             "    r%u = ll_c_;\n"
-            "    r%u = ll_b_;\n", cur, bound, cur, bound, cur, bound);
-        memcpy(out + len, src + k, end - k);
-        len += end - k;
-        len += (size_t)snprintf(out + len, cap - len,
+            "    r%u = ll_b_;\n",
+            early_exit ? "" : "  bool ll_done_ = false;\n",
+            early_exit ? "" : "  if (!ll_done_) {\n", cur, bound, cur, bound, cur, bound);
+        size_t opt_len = 0;
+        const char *opt = early_exit ? clustered_opt_loop(f, end - k, &opt_len) : NULL;
+        if (opt) {
+            if (len + opt_len + 1024 > cap) {
+                cap = (len + opt_len + 1024) * 2;
+                char *o2 = realloc(out, cap);
+                if (!o2) { free(out); return NULL; }
+                out = o2;
+            }
+            memcpy(out + len, opt, opt_len);
+            len += opt_len;
+        } else {
+            memcpy(out + len, src + k, end - k);
+            len += end - k;
+        }
+        len += (size_t)snprintf(out + len, cap - len, "%s", early_exit ?
+            "\n    break;\n    }\n  }\n  }" :
             "\n    ll_done_ = true;\n    }\n  }\n  if (subgroupAll(ll_done_)) break;\n  }\n  }");
         pos = end;
         loops++;
@@ -4016,6 +4339,39 @@ static char *hdr_layout_color(const char *src, bool portrait, bool capture,
     return out;
 }
 
+// The reflection probe shader's cases 3304 and 6704 only jump to the next
+// join. Go straight to 14576 without moving any texture reads or changing
+// the arithmetic. Case 6704 also has a fallthrough, so keep its final jump.
+// Match the entire translation, including labels and the bounded probe loops.
+static char *probe_shortcut_src(const char *src) {
+    size_t n = strlen(src);
+    if (hmix(1469598103934665603ull, src, n) != 0x0dc5eaf8d33e5237ull) return NULL;
+    static const char *const from[] = {
+        "pc = 3304u; continue;",
+        "pc = 3304u; continue;\n  case 3304u:\n    pc = 6704u; continue;",
+        "pc = 6704u; continue;",
+        "  case 6704u:\n",
+    };
+    static const char jump[] = "pc = 14576u; continue;";
+    // Each redirected PC can grow by one digit before empty cases are removed.
+    char *out = malloc(n + 4);
+    if (!out) return NULL;
+    char *dst = out;
+    for (size_t i = 0; i < sizeof from / sizeof from[0]; i++) {
+        const char *match = strstr(src, from[i]);
+        if (!match) { free(out); return NULL; }
+        memcpy(dst, src, match - src);
+        dst += match - src;
+        if (i < 3) {
+            memcpy(dst, jump, sizeof jump - 1);
+            dst += sizeof jump - 1;
+        }
+        src = match + strlen(from[i]);
+    }
+    strcpy(dst, src);
+    return out;
+}
+
 static void compile_program(void *arg) {
     Prog *p = arg;
     size_t nv = 0, nf = 0;
@@ -4110,7 +4466,7 @@ static void compile_program(void *arg) {
         static _Atomic bool logged;
         if (!atomic_exchange(&logged, true)) LOG("[gpu-draw] recognized the rigid instanced vertex shader\n");
     }
-    char *fs_ll = fs_over || p->no_fs ? NULL : light_list_src(fs_src);  // [XCDE] T-LIGHT-LIST (after the hashes above)
+    char *fs_ll = fs_over || p->no_fs ? NULL : light_list_src(fs_src, p->fs_code_hash);  // [XCDE] T-LIGHT-LIST (after the hashes above)
     if (fs_ll) fs_src = fs_ll;
     unsigned miss0 = vk_spirv_tl_misses;
     uint32_t *sv = vk_glsl_to_spirv(vs_src, STAGE_VERTEX, "vs", &nv);
@@ -4140,7 +4496,11 @@ static void compile_program(void *arg) {
                                          p->fs_code_hash == 0x6800de7120f4d600ull, vision_fade, save_thumbnail) : NULL;
     const char *fragment = fs_hdr ? fs_hdr : fs_over ? fs_over :
                            fs_bloom ? fs_bloom : fs_layout ? fs_layout : fs_src;
-    uint32_t *sf = sv ? vk_glsl_to_spirv(fragment, STAGE_FRAGMENT, "fs", &nf) : NULL;
+    char *probe = p->fs_code_hash == 0xa5a810fdeab369efull && fragment == p->fi->msl
+                  ? probe_shortcut_src(fragment) : NULL;
+    uint32_t *sf = sv ? vk_glsl_to_spirv(probe ? probe : fragment, STAGE_FRAGMENT, "fs", &nf) : NULL;
+    if (probe && sv && !sf) sf = vk_glsl_to_spirv(fragment, STAGE_FRAGMENT, "fs", &nf);
+    free(probe);
     bool hdr_lut = fs_hdr && sf;
     p->hdr_menu_blur = fs_layout && sf && (menu_capture || menu_composite);
     if (sv && (fs_hdr || fs_layout) && !sf)
@@ -4178,7 +4538,7 @@ static void compile_program(void *arg) {
     p->spv_new = (uint8_t)(vk_spirv_tl_misses - miss0);
     p->t_c1 = SDL_GetTicksNS();
     if (p->spv_new && !getenv("XCDE_PRECOMPILING")) {  // [XCDE] T211: a variant the precompilation didn't make - how it
-        static int nl;                                // differs from its guess (float inputs / targets / textures)
+        static _Atomic int nl;                        // differs from its guess (float inputs / targets / textures)
         if (nl++ < 400) {
             uint32_t ai = 0, au = 0, rt = 0;
             for (int i = 0; i < 32; i++) { if (p->vkey.attr_kind[i] == 1) ai |= 1u << i; if (p->vkey.attr_kind[i] == 2) au |= 1u << i; }
@@ -4267,6 +4627,15 @@ static void translate_program(void *arg) {
     }
     if (p->gi) save_glsl(p->gi->msl, p->gcode, "gs");
     run_job_ex(compile_program, p, !p->prewarmed);
+}
+
+// Use the offline precompiler's reentrant path for immutable prewarm inputs.
+// A waiting draw may steal this job, so restore the calling thread's mode.
+static void prewarm_translate_compile(void *arg) {
+    bool saved = tl_inline_jobs;
+    tl_inline_jobs = true;
+    translate_program(arg);
+    tl_inline_jobs = saved;
 }
 
 // [XCDE] T185: program and pipeline tables (render thread only) grow. Fixed at 4096 / 8192 entries with a probe loop that
@@ -4479,7 +4848,11 @@ static Prog *get_program_(NvnProgram *np, const ShaderKey *vkey, const ShaderKey
     }
     p->t_new = SDL_GetTicksNS();
     p->prewarmed = g_prewarming;
-    run_translate(translate_program, p);
+    if (p->prewarmed && np->stages[0].code_copy && (p->no_fs || np->stages[1].code_copy) &&
+        (!has_gs || np->stages[2].code_copy) && !sync_shaders())
+        run_job(prewarm_translate_compile, p);
+    else
+        run_translate(translate_program, p);
     return p;
 }
 
@@ -4975,9 +5348,34 @@ static VkResult gpl_pre(const PipeKey *k, VkPipeline *out) {
     return gpl_make(&pi, VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT, out);
 }
 
+static bool fs_want_wave32(uint64_t fs_hash) {
+    if (fs_hash != CLUSTERED_LIGHT_FS_HASH && fs_hash != 0x1f401816221a2d5aull) return false;
+    static int ok = -1;
+    if (__builtin_expect(ok < 0, 0)) {
+        const char *e = getenv("XCDE_FS_WAVE32");
+        if (e && atoi(e) == 0) { ok = 0; return false; }
+        ok = 0;
+        if (g_vk.api_version >= VK_API_VERSION_1_3 && g_vk.props.vendorID == 0x1002) {
+            VkPhysicalDeviceVulkan13Features f13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+            VkPhysicalDeviceFeatures2 fq = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f13};
+            vkGetPhysicalDeviceFeatures2(g_vk.phys, &fq);
+            VkPhysicalDeviceVulkan13Properties p13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
+            VkPhysicalDeviceProperties2 pq = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p13};
+            vkGetPhysicalDeviceProperties2(g_vk.phys, &pq);
+            if (f13.subgroupSizeControl && p13.minSubgroupSize <= 32 && p13.maxSubgroupSize >= 32 &&
+                (p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_FRAGMENT_BIT))
+                ok = 1;
+        }
+    }
+    return ok != 0;
+}
+
 static VkResult gpl_fs(const PipeKey *k, VkPipeline *out) {
-    VkPipelineShaderStageCreateInfo st = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-                                          .module = k->prog->fs, .pName = "main"};
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rss = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = 32};
+    bool w32 = fs_want_wave32(k->prog->fs_code_hash);
+    VkPipelineShaderStageCreateInfo st = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = w32 ? &rss : NULL,
+                                          .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = k->prog->fs, .pName = "main"};
     VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
                                                .rasterizationSamples = (VkSampleCountFlagBits)k->samples, .alphaToCoverageEnable = k->a2c};
     VkPipelineDepthStencilStateCreateInfo ds = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
@@ -5505,9 +5903,13 @@ static VkResult pipeline_whole_variant_ex(const PipeKey *k, VkPipelineCreateFlag
          .module = materials ? k->prog->material_vs : k->prog->vs, .pName = "main"},
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_GEOMETRY_BIT, .module = k->prog->gs, .pName = "main"}};
     uint32_t nstages = k->prog->gs ? 2 : 1;
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rss = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = 32};
+    bool w32 = !fs_over && !materials && fs_want_wave32(k->prog->fs_code_hash);
     if (!k->raster_discard && !depth_only)
         stages[nstages++] = (VkPipelineShaderStageCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_over ? fs_over : materials ? k->prog->material_fs : k->prog->fs, .pName = "main"};
+            .pNext = w32 ? &rss : NULL, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+            .module = fs_over ? fs_over : materials ? k->prog->material_fs : k->prog->fs, .pName = "main"};
     VkVertexInputAttributeDescription va[32];
     VkVertexInputBindingDescription vb[17];
     VkVertexInputBindingDivisorDescriptionEXT vd[17];
@@ -7551,8 +7953,21 @@ static bool resolve_feedback(Prog *pr, NvnTexture **out_tex) {
                 gp_mark(cb, "feedback snapshots (%d color, %d depth/stencil, mixed extents)",
                         np - depth_copies, depth_copies);
         }
+        // RADV / Navi 21: scheduling the packed 10-bit plane third cut this
+        // shared 4K batch from 0.31 to 0.29 ms. Only change submission order:
+        // all readers still see the same full, pre-draw snapshots via e->idx.
+        bool packed_third = np == 4 && pr->fs_code_hash == 0xa86c1aac9155bdd6ull &&
+            g_vk.driver_props.driverID == VK_DRIVER_ID_MESA_RADV &&
+            g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+        for (int i = 0; packed_third && i < 4; i++) {
+            const struct FbPend *p = &pend[i];
+            packed_third = !p->partial && p->src->samples == 1 &&
+                p->src->width == 3840 && p->src->height == 2160 &&
+                p->dst->width == 3840 && p->dst->height == 2160 &&
+                p->src->format == (i == 1 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R8G8B8A8_UNORM);
+        }
         for (int k = 0; k < np; k++) {
-            struct FbPend *e = &pend[k];
+            struct FbPend *e = &pend[packed_third && (k == 1 || k == 2) ? 3 - k : k];
             VkOffset3D offset = {e->rect.offset.x, e->rect.offset.y, 0};
             VkImageCopy rg = {.srcSubresource = {e->src->aspect, 0, 0, 1}, .dstSubresource = {e->src->aspect, 0, 0, 1},
                               .srcOffset = offset, .dstOffset = offset, .extent = {e->rect.extent.width, e->rect.extent.height, 1}};
@@ -14129,7 +14544,16 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
                 if (opt_lay && b) {
                     NvnTexture *rt_ = naliases ? alias_read(t) : t;
                     TexBackend *tb_ = (TexBackend *)(rt_ && rt_->backend ? rt_->backend : b);
-                    if (tb_ && tb_->image && !tb_->has_storage) {
+                    // texture_info_handle binds the snapshot for these G-buffer reads. Keep
+                    // the live planes in attachment layout, including the bounds prepass.
+                    // Other bindings still vote independently, and hazard tracking runs below.
+                    bool snapshot = false;
+                    if (nfeedback && s == 1 && !is_img && si->tex[i].type == TEXTYPE_2D &&
+                        rt_ == t && b->aspect == VK_IMAGE_ASPECT_COLOR_BIT && st.rt.ncolor >= 5) {
+                        for (int j = 0; j < nfeedback; j++)
+                            if (feedback_tex[j] == t && feedback_view[j]) { snapshot = true; break; }
+                    }
+                    if (tb_ && tb_->image && !tb_->has_storage && !snapshot) {
                         bool is_att = false;
                         for (int k = 0; k < st.rt.ncolor && k < 8; k++)
                             if (st.rt.color[k] && st.rt.color[k]->backend == tb_) { pass_att_sampled_mask |= 1u << k; is_att = true; }
@@ -16255,7 +16679,16 @@ fast_draw_vtx:;
         vk_end_pass();
         st.rt_dirty = true;
         if (!copy_barrier_full()) pass_untracked = !(mem_track_mode() & 1);
-        xsh_written(st.xfb_buf[0].addr, st.xfb_buf[0].size, xfb_at, xfb_bytes);
+        // This transform feedback writer repeatedly replaces a short prefix of a 384000-byte
+        // scratch buffer. On the uncached heap, fetch the captured vertices in
+        // place. The normal pass boundary still orders shader stores before fetch.
+        // Retire overlapping mirrors so a later lookup cannot return old data.
+        if (xfb_direct_capture && vc_on == 0 && pt_state != 1 &&
+            st.program->stages[0].code_hash == 0xa73f550124744da0ull &&
+            xfb_at == st.xfb_buf[0].addr && st.xfb_buf[0].size == 384000 && xfb_bytes <= 16384)
+            xsh_retire_overlaps(xfb_at, st.xfb_buf[0].size);
+        else
+            xsh_written(st.xfb_buf[0].addr, st.xfb_buf[0].size, xfb_at, xfb_bytes);
     }  // [XCDE] T175
     if (g_debug_frame && getenv("XCDE_DUMP_VB")) {  // [XCDE] debugging: what each stream holds when the GPU has run this draw
         char code[32]; snprintf(code, sizeof code, "%llx", (unsigned long long)st.program->stages[0].code_addr);
@@ -16761,7 +17194,7 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
 // [XCDE] perf: the game submits its whole frame as one or two command lists and waits for the previous frame's fence
 // about a frame later. One Vulkan submission per list meant the GPU started only once the render thread had recorded
 // all of it: frame time = recording + GPU time (8 + 12.8 ms in the heavy meadow view at 4K: 49 fps at 60). Now the
-// recorded work is submitted every XCDE_SUBMIT_DRAWS draws (default 1000; 0 = off) so the GPU runs alongside the
+// recorded work is submitted every XCDE_SUBMIT_DRAWS draws (0 = off) so the GPU runs alongside the
 // recording. (An occlusion count split across two submissions reports "visible": safe, as before T139.)
 // (split_since: declared with split_pending)
 static void split_submit(void) {
@@ -16778,7 +17211,7 @@ static void split_submit(void) {
         }
     }
     if (!every) return;
-    // [XCDE] submission on demand (XCDE_SUBMIT_STARVE=<draws>, default 128, 0 = off): when no more than
+    // [XCDE] submission on demand (XCDE_SUBMIT_STARVE=<draws>, default 512, 0 = off): when no more than
     // XCDE_SUBMIT_DEPTH (default 1) submissions are still running - the GPU works on the last one with nothing queued
     // behind it - and at least that many draws wait here, hand them over at the next pass boundary instead of holding
     // them until the threshold. XCDE_FRAME_TL in Banquet Hall (4K, RX 6900 XT): the GPU ran the 400-draw early kick in
@@ -16794,7 +17227,10 @@ static void split_submit(void) {
     }
     static uint64_t kick_frame = ~0ull;
     uint64_t fr = renderer_present_count();
-    uint32_t thresh = (kick_frame != fr && early > 0) ? (uint32_t)early : (uint32_t)every;
+    // Short 4K submissions repeatedly interrupt the G-buffer on this GPU.
+    // Keep a bounded kick at the next natural pass boundary.
+    bool batch_4k = navi21_submit && g_vk.sc_extent.width == 3840 && g_vk.sc_extent.height == 2160;
+    uint32_t thresh = batch_4k ? 750u : (kick_frame != fr && early > 0) ? (uint32_t)early : (uint32_t)every;
     // (XCDE_SUBMIT_FORCE=<draws>, default 0 = off: a starved GPU whose pending submission waits that many more draws
     // for a pass boundary gets one - a pass break, as the game's own breaks: its attachments are stored and loaded
     // again. With XCDE_CPU_WRITERS=1 the character G-buffer is no longer broken by the writers' passes, and 64 took it
@@ -16806,7 +17242,7 @@ static void split_submit(void) {
         force = e ? atoi(e) : 0;
     }
     if (++split_since < thresh) {
-        if (starve > 0 && !split_pending && split_since >= (uint32_t)starve && !(split_since & 15) &&
+        if (!batch_4k && starve > 0 && !split_pending && split_since >= (uint32_t)starve && !(split_since & 15) &&
             vk_completed_seq() + (uint64_t)depth >= submit_seq) {
             split_pending = true;
             pending_at = split_since;
