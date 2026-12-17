@@ -89,7 +89,7 @@ static uint64_t fb_region_copies, fb_region_skips, fb_region_full, fb_half_res_c
 static bool fb_regions;
 static uint64_t feedback_untracked_writes = 1;
 static bool depth_prepass;
-static bool navi21_direct_capture, navi21_submit;
+static bool xfb_direct_capture, navi21_submit;
 static uint64_t depth_prepass_groups, guest_depth_draws;
 static bool gpu_draw_cull;
 static bool gpu_draw_cull_forced;
@@ -2070,9 +2070,9 @@ void vk_exec_init(void) {
     const char *geometry = getenv("XCDE_GPU_DRAW_GEOMETRY");
     bool geometry_requested = !geometry || strcmp(geometry, "1") == 0;
     bool radv_navi21 = g_vk.driver_props.driverID == VK_DRIVER_ID_MESA_RADV && g_vk.props.deviceID == 0x73bf;
-    // Keep explicit mirror and queue tuning authoritative. These defaults were
-    // measured on RADV Navi 21, with the 4K replay for the submission threshold.
-    navi21_direct_capture = radv_navi21 && !getenv("XCDE_XFB_SHADOW");
+    // Keep explicit mirror and queue tuning authoritative. Direct capture of short
+    // scratch-buffer prefixes is GPU-agnostic; the 4K submission threshold is RADV Navi 21.
+    xfb_direct_capture = !getenv("XCDE_XFB_SHADOW");
     navi21_submit = radv_navi21 && !getenv("XCDE_SUBMIT_DRAWS") && !getenv("XCDE_SUBMIT_EARLY") &&
                     !getenv("XCDE_SUBMIT_STARVE") && !getenv("XCDE_SUBMIT_DEPTH") && !getenv("XCDE_SUBMIT_FORCE");
     gpu_draw_cull_forced = cull && strcmp(cull, "1") == 0;
@@ -4065,8 +4065,6 @@ static const char ll_opt_loop2[] =
 // Direct uvec4 cb4/cb5 loads, deferred inversesqrt inside if (p0), and hoisted
 // loop-invariant diffuse factors for the two verified clustered lighting loops.
 static const char *clustered_opt_loop(const char *loop, size_t size, size_t *out_len) {
-    if (g_vk.driver_props.driverID != VK_DRIVER_ID_MESA_RADV || g_vk.props.deviceID != 0x73bf)
-        return NULL;
     uint64_t hash = hmix(1469598103934665603ull, loop, size);
     if (hash == 0x07a117bd91abb8d9ull) { *out_len = sizeof ll_opt_loop1 - 1; return ll_opt_loop1; }
     if (hash == 0x31a6fcb55cfa5b2aull) { *out_len = sizeof ll_opt_loop2 - 1; return ll_opt_loop2; }
@@ -4498,8 +4496,7 @@ static void compile_program(void *arg) {
                                          p->fs_code_hash == 0x6800de7120f4d600ull, vision_fade, save_thumbnail) : NULL;
     const char *fragment = fs_hdr ? fs_hdr : fs_over ? fs_over :
                            fs_bloom ? fs_bloom : fs_layout ? fs_layout : fs_src;
-    char *probe = p->fs_code_hash == 0xa5a810fdeab369efull && fragment == p->fi->msl &&
-                  g_vk.driver_props.driverID == VK_DRIVER_ID_MESA_RADV && g_vk.props.deviceID == 0x73bf
+    char *probe = p->fs_code_hash == 0xa5a810fdeab369efull && fragment == p->fi->msl
                   ? probe_shortcut_src(fragment) : NULL;
     uint32_t *sf = sv ? vk_glsl_to_spirv(probe ? probe : fragment, STAGE_FRAGMENT, "fs", &nf) : NULL;
     if (probe && sv && !sf) sf = vk_glsl_to_spirv(fragment, STAGE_FRAGMENT, "fs", &nf);
@@ -4851,8 +4848,7 @@ static Prog *get_program_(NvnProgram *np, const ShaderKey *vkey, const ShaderKey
     }
     p->t_new = SDL_GetTicksNS();
     p->prewarmed = g_prewarming;
-    if (p->prewarmed && g_vk.driver_props.driverID == VK_DRIVER_ID_MESA_RADV &&
-        g_vk.props.deviceID == 0x73bf && np->stages[0].code_copy && (p->no_fs || np->stages[1].code_copy) &&
+    if (p->prewarmed && np->stages[0].code_copy && (p->no_fs || np->stages[1].code_copy) &&
         (!has_gs || np->stages[2].code_copy) && !sync_shaders())
         run_job(prewarm_translate_compile, p);
     else
@@ -5359,12 +5355,14 @@ static bool fs_want_wave32(uint64_t fs_hash) {
         const char *e = getenv("XCDE_FS_WAVE32");
         if (e && atoi(e) == 0) { ok = 0; return false; }
         ok = 0;
-        if (g_vk.api_version >= VK_API_VERSION_1_3 &&
-            g_vk.driver_props.driverID == VK_DRIVER_ID_MESA_RADV && g_vk.props.deviceID == 0x73bf) {
+        if (g_vk.api_version >= VK_API_VERSION_1_3 && g_vk.props.vendorID == 0x1002) {
+            VkPhysicalDeviceVulkan13Features f13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+            VkPhysicalDeviceFeatures2 fq = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f13};
+            vkGetPhysicalDeviceFeatures2(g_vk.phys, &fq);
             VkPhysicalDeviceVulkan13Properties p13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
             VkPhysicalDeviceProperties2 pq = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p13};
             vkGetPhysicalDeviceProperties2(g_vk.phys, &pq);
-            if (p13.minSubgroupSize <= 32 && p13.maxSubgroupSize >= 32 &&
+            if (f13.subgroupSizeControl && p13.minSubgroupSize <= 32 && p13.maxSubgroupSize >= 32 &&
                 (p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_FRAGMENT_BIT))
                 ok = 1;
         }
@@ -16685,7 +16683,7 @@ fast_draw_vtx:;
         // scratch buffer. On the uncached heap, fetch the captured vertices in
         // place. The normal pass boundary still orders shader stores before fetch.
         // Retire overlapping mirrors so a later lookup cannot return old data.
-        if (navi21_direct_capture && vc_on == 0 && pt_state != 1 &&
+        if (xfb_direct_capture && vc_on == 0 && pt_state != 1 &&
             st.program->stages[0].code_hash == 0xa73f550124744da0ull &&
             xfb_at == st.xfb_buf[0].addr && st.xfb_buf[0].size == 384000 && xfb_bytes <= 16384)
             xsh_retire_overlaps(xfb_at, st.xfb_buf[0].size);
