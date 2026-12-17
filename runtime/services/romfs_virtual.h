@@ -11,6 +11,8 @@
 #endif
 
 bool rvfs_init(const char *dir, char *why, size_t why_size);
+// Path for gf_source after mod overlays, before in-memory patches. NULL if absent.
+const char *rvfs_source_path(const char *relative);
 uint64_t rvfs_size(void);
 int64_t rvfs_read(uint8_t *dst, uint64_t size, uint64_t off);
 const char *rvfs_file_at(uint64_t off);

@@ -35,6 +35,7 @@ static uint8_t *g_hdr_tables;  // header (0x200) .. data gap .. tables are serve
 static uint8_t g_hdr[DATA_START];
 static uint8_t *g_tables;      // dir hash + dir meta + file hash + file meta, contiguous
 static uint64_t g_tables_off, g_tables_size, g_image_size, g_data_end;
+static Dir *g_root;
 static File **g_files;         // sorted by data_off (table order)
 static int g_nfiles;
 static XcdeFdEntry g_fds[FD_CACHE];
@@ -572,6 +573,7 @@ bool rvfs_init(const char *dir, char *why, size_t why_size) {
     }
     uint64_t hv[10] = {0x50, dhash_off, 4ull * nbd, dmeta_off, dsize, fhash_off, 4ull * nbf, fmeta_off, fsize, DATA_START};
     memcpy(g_hdr, hv, sizeof hv);
+    g_root = root;
     g_files = l.files;
     g_nfiles = l.nf;
     g_data_end = DATA_START + data;
@@ -580,6 +582,11 @@ bool rvfs_init(const char *dir, char *why, size_t why_size) {
     free(l.dirs);
     (void)g_hdr_tables;
     return true;
+}
+
+const char *rvfs_source_path(const char *relative) {
+    File *file = tree_file(g_root, relative);
+    return file ? file->path : NULL;
 }
 
 uint64_t rvfs_size(void) { return g_image_size; }
