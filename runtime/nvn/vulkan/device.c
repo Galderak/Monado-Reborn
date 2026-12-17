@@ -2509,6 +2509,41 @@ static _Atomic bool g_user_shot_req;
 void vk_request_user_screenshot(void) { atomic_store(&g_user_shot_req, true); }
 bool vk_consume_user_screenshot(void) { return atomic_exchange(&g_user_shot_req, false); }
 
+typedef struct {
+    const char *path;
+    int error;
+    bool retry;
+} SavePrompt;
+
+static void SDLCALL show_save_prompt(void *arg) {
+    SavePrompt *prompt = arg;
+    char message[2600];
+    snprintf(message, sizeof message,
+             "Could not save to %s\n%s\n\n"
+             "Check free space and permissions, or close apps using the save folder.\n"
+             "Cancel skips this save. Unsaved progress may be lost.",
+             prompt->path, strerror(prompt->error));
+    const SDL_MessageBoxButtonData buttons[] = {
+        {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Retry"},
+        {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Cancel"},
+    };
+    SDL_MessageBoxData dialog = {.flags = SDL_MESSAGEBOX_ERROR, .window = window,
+        .title = "Monado — Save failed", .message = message, .numbuttons = 2, .buttons = buttons};
+    int choice = -1;
+    if (!SDL_ShowMessageBox(&dialog, &choice)) LOG("[save] dialog failed: %s\n", SDL_GetError());
+    prompt->retry = choice == 1;
+}
+
+bool ui_retry_save(const char *path, int error) {
+    SavePrompt prompt = {.path = path, .error = error};
+    if (!atomic_load(&ui_ready)) return false;
+    if (!SDL_RunOnMainThread(show_save_prompt, &prompt, true)) {
+        LOG("[save] cannot queue dialog: %s\n", SDL_GetError());
+        return false;
+    }
+    return prompt.retry;
+}
+
 int ui_run(void) {
     ui_window_init();
     atomic_store(&ui_ready, true);

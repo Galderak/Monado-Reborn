@@ -458,6 +458,8 @@ int quickstep_save_flush(const char *root) {
             }
         } else {
             uint8_t *contents=payload_read(root,entry.write.name);
+            // A temporary read error must keep the staged metadata for Retry.
+            if(!contents&&errno!=ENOENT&&errno!=EINVAL)return -1;
             bool stale=!contents;
             if(!stale) {
                 uint8_t hash[32];quickstep_save_hash(contents,QUICKSTEP_SAVE_BYTES,hash);free(contents);
@@ -499,7 +501,7 @@ int quickstep_save_flush(const char *root) {
     }
     return 0;
 }
-void quickstep_save_committed(const char *root) {
+void quickstep_save_clear_pending(const char *root) {
     pthread_mutex_lock(&lock);for(unsigned i=0;i<PENDING;++i)
         if(pending[i].used&&!strcmp(pending[i].root,root))memset(&pending[i],0,sizeof pending[i]);
     pthread_mutex_unlock(&lock);

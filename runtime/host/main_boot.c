@@ -25,6 +25,13 @@
 
 const char *g_romfs_dir;
 
+#ifndef XCDE_GFX
+bool ui_retry_save(const char *path, int error) {
+    (void)path; (void)error;
+    return false;
+}
+#endif
+
 #if defined(XCDE_GFX) && defined(_WIN32)
 // [XCDE] T194: laptops with two GPUs (NVIDIA Optimus / AMD switchable graphics) run a program on the integrated one
 // unless the exe exports these; the driver reads them at start. (device.c then picks the discrete GPU among those

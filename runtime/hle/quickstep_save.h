@@ -43,7 +43,7 @@ int quickstep_save_prepare(const char *root, const char *path,
 int quickstep_save_stage(const char *root, const QuickstepSaveWrite *plan);
 int quickstep_save_changed(const char *root, const char *path, const char *destination);
 int quickstep_save_flush(const char *root);
-void quickstep_save_committed(const char *root);
+void quickstep_save_clear_pending(const char *root);
 
 // Small bounded codec helpers are public to authored synthetic fixtures only.
 void quickstep_save_hash(const void *data, size_t bytes, uint8_t out[32]);
