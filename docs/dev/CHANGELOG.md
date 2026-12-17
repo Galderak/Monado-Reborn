@@ -612,3 +612,7 @@ the performance, so a Japanese line and its English counterpart can have differe
 wording and timing even when they share a media ID. Each track falls back to
 English independently. Local packet checks covered 383 clips per dub in nine
 languages. The new captions are machine-assisted drafts pending language review.
+
+## 2026-12-17 — T286, optional Linux and Windows texture generation
+
+Added on-demand Linux and Windows workers, checkbox activation and progress controls. The local HTTPS test resumed a staged pack and installed 7,603 losslessly compressed DDS files for 10,845 entries. The standalone tests rebuilt and verified 299 files. See ADR 0015 for the proposed Article I exception. Publication and full in-game visual verification remain pending.

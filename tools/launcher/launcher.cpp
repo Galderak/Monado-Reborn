@@ -84,6 +84,7 @@ extern "C" void rt_logf(const char *fmt, ...) {
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/resource.h>
+#include <sys/file.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -387,7 +388,19 @@ struct TList { const char *p[48]; };
 static TList TL(const char *const *a, int n) { TList t{}; for (int i = 0; i < n && i < 48; i++) t.p[i] = T(a[i]); return t; }
 static std::string g_root;  // repository root (where targets/, build/, xcde.ini live)
 
-static std::string path(const char *rel) { return g_root + "/" + rel; }
+static std::string path(const char *rel) {
+#if defined(__linux__) || defined(_WIN32)
+    if (!strcmp(rel, "mods") || !strncmp(rel, "mods/", 5)) {
+        auto root = env_u8("XCDE_MODS_DIR");
+#ifdef _WIN32
+        if (!root.empty()) return ((root.size()>1 && root[1]==':') || root.front()=='\\' || root.front()=='/' ? root : g_root + "/" + root) + (rel + 4);
+#else
+        if (!root.empty()) return (root.front() == '/' ? root : g_root + "/" + root) + (rel + 4);
+#endif
+    }
+#endif
+    return g_root + "/" + rel;
+}
 static bool exists(const char *rel) {
     SDL_PathInfo pi;
     return SDL_GetPathInfo(path(rel).c_str(), &pi);
@@ -2700,23 +2713,24 @@ static void scan_mods() {
         SDL_PathInfo pi, pb;  // [XCDE] romfs/ files and/or bdat/ patches (runtime/services/bdat_patch.h)
         const bool has_romfs = SDL_GetPathInfo(path(("mods/" + name + "/romfs").c_str()).c_str(), &pi) && pi.type == SDL_PATHTYPE_DIRECTORY;
         const bool has_bdat = SDL_GetPathInfo(path(("mods/" + name + "/bdat").c_str()).c_str(), &pb) && pb.type == SDL_PATHTYPE_DIRECTORY;
-        if (name[0] == '.' || (!has_romfs && !has_bdat)) continue;
+        const bool has_textures = abs_is_dir(path(("mods/" + name + "/textures").c_str()));
+        if (name[0] == '.' || (!has_romfs && !has_bdat && !has_textures)) continue;
         Mod m{name, true};
         for (const Mod &o : g_mods) if (o.name == m.name) m.on = o.on;
         found.push_back(m);
     }
 #else
     WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW(WPath(path("mods\\*")).c_str(), &fd);
+    HANDLE h = FindFirstFileW(WPath(path("mods/*")).c_str(), &fd);
     if (h != INVALID_HANDLE_VALUE) {
         do {
             if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == L'.') continue;
             std::string name = U8(fd.cFileName);
-            std::string rf = path(("mods\\" + name + "\\romfs").c_str()), bf = path(("mods\\" + name + "\\bdat").c_str());
+            std::string rf = path(("mods/" + name + "/romfs").c_str()), bf = path(("mods/" + name + "/bdat").c_str());
             DWORD a = GetFileAttributesW(WPath(rf).c_str()), b = GetFileAttributesW(WPath(bf).c_str());
             const bool dir_a = a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
             const bool dir_b = b != INVALID_FILE_ATTRIBUTES && (b & FILE_ATTRIBUTE_DIRECTORY);  // [XCDE] bdat/ patches
-            if (!dir_a && !dir_b) continue;
+            if (!dir_a && !dir_b && !abs_is_dir(path(("mods/" + name + "/textures").c_str()))) continue;
             Mod m{name, true};
             for (const Mod &o : g_mods) if (o.name == m.name) m.on = o.on;
             found.push_back(m);
@@ -2853,10 +2867,248 @@ static void sync_mod_order() {
     g_conflicts_dirty = true;
 }
 
+#if defined(__linux__) || defined(_WIN32)
+#ifdef _WIN32
+#include "texture_release_windows.h"
+#include "texture_windows.h"
+using TextureJob = HANDLE;
+#else
+#include "texture_release.h"
+#include "texture_bootstrap.h"
+#include <dlfcn.h>
+using TextureJob = pid_t;
+#endif
+static TextureJob g_texture_job;
+static bool g_texture_removing;
+static std::string g_texture_error;
+static std::string g_texture_progress;
+static Uint64 g_texture_next_poll;
+
+// Published with the finished pack. Consume once, even if the launcher closed
+// during generation. Subsequent checkbox changes belong to the user.
+static void enable_new_pack() {
+    const auto marker = path("mods/upscaled-textures/.enable-on-install");
+    if (!abs_is_file(marker) || !abs_is_file(path("mods/upscaled-textures/summary.json"))) return;
+    scan_mods();
+    for (auto &mod : g_mods) {
+        if (!mod.present || mod.name != "upscaled-textures") continue;
+        mod.on = true;
+        g_conflicts_dirty = true;
+        pc_forget();
+        if (!save() || !SDL_RemovePath(marker.c_str()))
+            g_texture_progress = T("Could not save upscaled-textures settings. Check write permissions.");
+        else
+            g_texture_progress.clear();
+        break;
+    }
+}
+
+static void texture_poll() {
+    if (SDL_GetTicks() < g_texture_next_poll) return;
+    g_texture_next_poll = SDL_GetTicks() + 500;
+    if (g_texture_job) {
+#ifdef _WIN32
+        DWORD status = 1;
+        bool running = WaitForSingleObject(g_texture_job, 0) == WAIT_TIMEOUT;
+        bool failed = !running && (!GetExitCodeProcess(g_texture_job, &status) || status);
+        if (!running) CloseHandle(g_texture_job);
+#else
+        int status = 0;
+        pid_t pid = waitpid(g_texture_job, &status, WNOHANG);
+        bool running = !pid || (pid < 0 && errno == EINTR);
+        bool failed = pid < 0 || !WIFEXITED(status) || WEXITSTATUS(status);
+#endif
+        if (running) {
+            if (g_texture_removing) return;
+            const auto line = read_line(path("mods/.xcde-hd-status"));
+            if (!line.empty()) g_texture_progress = line;
+            return;
+        }
+        g_texture_job = 0;
+        const bool removing = g_texture_removing;
+        g_texture_removing = false;
+        if (removing) {
+            scan_mods();
+            g_conflicts_dirty = true;
+            pc_forget();
+        }
+        if (failed) {
+            g_texture_progress = removing ? T("Deletion failed. See build/texture-pack.log.") : T("Upscaling stopped. See build/texture-pack.log.");
+            if (FILE *log = xcde_utf8_fopen(path("build/texture-pack.log").c_str(), "r")) {
+                char buf[512];
+                std::string last;
+                while (fgets(buf, sizeof buf, log)) last = buf;
+                fclose(log);
+                if (!last.empty()) g_texture_progress += " " + last;
+            }
+        } else g_texture_progress.clear();
+    }
+    enable_new_pack();
+}
+
+static TextureJob texture_worker(const char *action) {
+    SDL_CreateDirectory(path("build").c_str());
+#ifdef _WIN32
+    return texture_win::start(action, effective_dump_dir(), path("mods"), path("build/upscaler"), path("build/texture-pack.log"));
+#else
+    // Use the host shell and curl, even when running from an AppImage.
+    return spawn_logged({"/usr/bin/env", "-u", "LD_LIBRARY_PATH", "-u", "BASH_ENV",
+                         "/bin/bash", "-c", texture_bootstrap, "xcde-upscaler", action,
+                         effective_dump_dir(), path("mods"), path("build/upscaler"),
+                         texture_url, texture_sha, texture_bytes},
+                        path("build/texture-pack.log"), true);
+#endif
+}
+
+static void start_texture_job() {
+    g_texture_error.clear();
+#ifndef _WIN32
+    void *lib = dlopen("libzstd.so.1", RTLD_NOW | RTLD_LOCAL);
+    const bool ready = lib && dlsym(lib, "ZSTD_getFrameContentSize") &&
+        dlsym(lib, "ZSTD_findFrameCompressedSize") && dlsym(lib, "ZSTD_decompress");
+    if (lib) dlclose(lib);
+    if (!ready) {
+        g_texture_progress = T("Compressed textures require a compatible system libzstd.so.1.");
+        return;
+    }
+#endif
+    g_texture_job = texture_worker("generate");
+    g_texture_progress = g_texture_job ? T("Checking the upscaler cache...") : T("Could not start the upscaler. Check build folder permissions.");
+}
+
+static void texture_command(const char *file, bool clear = false) {
+    const auto flag = path(file);
+    g_texture_error.clear();
+#ifdef _WIN32
+    if (clear) {
+        if (!DeleteFileW(WPath(flag).c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND)
+            g_texture_error = T("Could not resume. Check folder permissions.");
+    } else {
+        HANDLE h = CreateFileW(WPath(flag).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        else if (GetLastError() != ERROR_FILE_EXISTS) g_texture_error = T("Could not send request. Check folder permissions.");
+    }
+#else
+    if (clear) {
+        if (unlink(flag.c_str()) && errno != ENOENT) g_texture_error = strerror(errno);
+    } else {
+        const int fd = open(flag.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+        if (fd >= 0) close(fd);
+        else if (errno != EEXIST) g_texture_error = strerror(errno);
+    }
+#endif
+}
+
+static void texture_delete_button(bool partial) {
+    const char *folder = partial ? ".xcde-hd-staging" : "upscaled-textures";
+    if (ImGui::Button(T("Delete upscaled textures"))) ImGui::OpenPopup("Delete upscaled textures?");
+    if (!ImGui::BeginPopupModal("Delete upscaled textures?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    ImGui::TextUnformatted(partial ? T("Permanently delete the unfinished build and its saved progress?")
+                                   : T("Permanently delete upscaled-textures, including its generated RomFS overrides?"));
+    ImGui::TextUnformatted((path("mods") + "/" + folder).c_str());
+    if (ImGui::Button(T("Cancel"))) ImGui::CloseCurrentPopup();
+    ImGui::SetItemDefaultFocus();
+    ImGui::SameLine();
+    if (ImGui::Button(T("Delete"))) {
+        g_texture_job = texture_worker(folder);
+        g_texture_removing = g_texture_job != 0;
+        g_texture_progress = g_texture_removing ? T("Deleting upscaled textures...") : T("Could not start the texture worker.");
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
+static void texture_controls() {
+    if (g_texture_removing) {
+        ImGui::TextUnformatted(g_texture_progress.c_str());
+        return;
+    }
+    static bool busy;
+    static Uint64 next_check;
+    if (!g_texture_job && SDL_GetTicks() >= next_check) {
+        next_check = SDL_GetTicks() + 500;
+#ifdef _WIN32
+        HANDLE h = CreateFileW(WPath(path("build/upscaler/job.lock")).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        busy = h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION;
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+#else
+        auto locked = [](const char *name) {
+            const int fd = open(path(name).c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+            if (fd < 0) return false;
+            const bool held = flock(fd, LOCK_SH | LOCK_NB) < 0 && errno == EWOULDBLOCK;
+            close(fd);
+            return held;
+        };
+        busy = locked("build/upscaler/job.lock") || locked("mods/.xcde-hd-staging/build.lock");
+#endif
+        if (busy) g_texture_progress = read_line(path("mods/.xcde-hd-status"));
+    }
+    if (g_texture_job || busy) {
+        // The worker prefixes measured progress in thousandths. Preflight
+        // and older workers supply only a human-readable status line.
+        const char *message = g_texture_progress.c_str();
+        int units = 0, offset = 0;
+        sscanf(message, "%d|%n", &units, &offset);
+        ImGui::TextUnformatted(T("Upscaling textures"));
+        if (offset && units >= 0 && units <= 1000) {
+            char label[24];
+            snprintf(label, sizeof label, "%d.%d%%", units / 10, units % 10);
+            ImGui::ProgressBar(units / 1000.0f, ImVec2(-1, 0), label);
+            message += offset;
+        } else {
+            ImGui::ProgressBar(0.0f, ImVec2(-1, 0), T("Preparing..."));
+        }
+        if (strstr(message, "upscaler") || strstr(message, "Upscaler")) {
+            ImGui::TextWrapped("%s", message);
+            if (strstr(message, "Downloading") && ImGui::Button(T("Stop download")))
+                texture_command("build/upscaler/cancel");
+            if (!g_texture_error.empty()) ImGui::TextWrapped("%s", g_texture_error.c_str());
+            return;
+        }
+        constexpr auto pause = "mods/.xcde-hd-staging/.pause";
+        constexpr auto stop = "mods/.xcde-hd-staging/.stop";
+        const bool paused = exists(pause), stopping = exists(stop);
+        ImGui::TextWrapped("%s", stopping ? T("Stopping after current files...") :
+                                  paused && !strstr(message, "Paused.") ? T("Pausing after current files...") : message);
+        ImGui::BeginDisabled(stopping || !exists("mods/.xcde-hd-staging/build.lock"));
+        if (ImGui::Button(paused ? T("Resume") : T("Pause"))) texture_command(pause, paused);
+        ImGui::SameLine();
+        if (ImGui::Button(T("Stop"))) texture_command(stop);
+        ImGui::SetItemTooltip("%s", T("Keep completed files and resume later."));
+        ImGui::EndDisabled();
+        if (!g_texture_error.empty()) ImGui::TextWrapped("%s", g_texture_error.c_str());
+        return;
+    }
+    const bool partial = exists("mods/.xcde-hd-staging/build.lock");
+    if (abs_exists(path("mods/upscaled-textures"))) {
+        ImGui::TextWrapped("%s", abs_is_dir(path("mods/upscaled-textures/textures"))
+            ? T("upscaled-textures is installed. Use its checkbox below to change it for the next launch.")
+            : T("An existing upscaled-textures folder blocks installation. Move it aside before upscaling."));
+    } else {
+        const auto dump = effective_dump_dir();
+        const bool cached = abs_is_file(path("build/upscaler") + "/" + texture_sha + ".tar.gz");
+        const bool extracted = abs_is_dir(dump + "/romfs") && abs_is_file(dump + "/exefs/main");
+        ImGui::BeginDisabled(!extracted || pc_running() || gc_running());
+        if (ImGui::Button(partial ? T("Resume") : T("Upscale textures"))) start_texture_job();
+        ImGui::EndDisabled();
+        ImGui::TextWrapped("%s", !extracted ? T("Select an extracted Switch 1 folder containing exefs/main and romfs.")
+            : cached ? T("Uses the cached upscaler. Allow 9 GiB free for textures.")
+            : T("Downloads the upscaler from GitHub on first use, then builds and enables upscaled-textures locally. Allow 10 GiB free."));
+    }
+    if (partial || exists("mods/upscaled-textures/summary.json")) texture_delete_button(partial);
+    if (!g_texture_progress.empty()) ImGui::TextWrapped("%s", g_texture_progress.c_str());
+    ImGui::Separator();
+}
+#endif
+
 static void tab_mods() {
-    static bool scanned;
-    if (!scanned) { scanned = true; scan_mods(); g_conflicts_dirty = true; }
+    static std::string scanned;
+    if (scanned != path("mods")) { scanned = path("mods"); scan_mods(); g_conflicts_dirty = true; }
     if (g_conflicts_dirty) scan_mod_conflicts();
+#if defined(__linux__) || defined(_WIN32)
+    texture_controls();
+#endif
+    ImGui::TextWrapped("%s", T("HD texture overrides go in mods/<name>/textures/."));
     ImGui::TextWrapped("%s", T("Place each mod in mods/<name>/romfs/... (same layout as Ryujinx / yuzu). Mods load from top to bottom: if two mods change the same file, the lower one wins. Code mods (exefs, .pchtxt / IPS) do not apply."));
     ImGui::TextWrapped("%s", T("BDAT patches (mods/<name>/bdat/<file>.json) change single table values instead of whole .bdat files, so several of them combine."));
     if (ImGui::Button(T("Open mods folder"))) open_or_create_folder("mods");
@@ -3163,6 +3415,9 @@ static void launcher_header(float scale) {
 }
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    if (argc > 1 && !strcmp(argv[1], "--texture-worker")) return texture_win::run();
+#endif
     // root: the folder above the launcher's build/ folder (or the working directory)
     const char *base = SDL_GetBasePath();
     g_root = base ? base : ".";
@@ -3204,6 +3459,12 @@ int main(int argc, char **argv) {
 #endif
     llog("launcher start, root %s", g_root.c_str());
     load();
+#ifdef __linux__
+    apply_env();
+#endif
+#if defined(__linux__) || defined(_WIN32)
+    if (!shot) enable_new_pack();
+#endif
     check_game_version();  // [XCDE] GitHub #18: refuse launching on another game version's files
     if (!shot && !force_launcher && g.skip_launcher && dump_is_valid(effective_dump_dir()) && have_game_exe() &&
         !*g_mismatch_desc && gc_ready()) {
@@ -3396,6 +3657,9 @@ int main(int argc, char **argv) {
         else ImGui::TextDisabled(T("%s"), g_status.empty() ? pc_idle_text(frame_pc_status) : g_status.c_str());
         pc_poll();
         gc_poll();
+#if defined(__linux__) || defined(_WIN32)
+        if (!shot) texture_poll();
+#endif
         fp_poll();
         // [XCDE] release packages: prepare the game code once, as soon as the game files are there
         if (!shot && have_game && have_exe && !*g_mismatch_desc && !g_gc_auto && gc_available() && !gc_ready() &&

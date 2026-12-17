@@ -1,6 +1,9 @@
 // [XCDE] Hash-based HD Texture Override Loader.
 #include "tex_override.h"
 #include "tex_override_codec.h"
+#if defined(__linux__) || defined(_WIN32)
+#include "tex_override_zstd.h"
+#endif
 #include "vk.h"
 #include "vkq.h"
 #include "../tegra.h"
@@ -433,6 +436,18 @@ static DecodedOverride *decode_override_file(const char *path, bool is_dds) {
     uint8_t *buf = read_file_bytes(path, &len);
     if (!buf) return NULL;
 
+#if defined(__linux__) || defined(_WIN32)
+    const char *suffix = strrchr(path, '.');
+    if (is_dds && suffix && tex_override_strieq(suffix, ".zst")) {
+        uint8_t *dds = tex_zstd_decode(buf, len, &len);
+        free(buf);
+        if (!dds) {
+            LOG("[tex-override] Cannot decompress %s (invalid frame or unavailable Zstandard decoder)\n", path);
+            return NULL;
+        }
+        buf = dds;
+    }
+#endif
     DecodedOverride *dec = (DecodedOverride *)calloc(1, sizeof *dec);
     if (!dec) { free(buf); return NULL; }
     dec->is_dds = is_dds;

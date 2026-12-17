@@ -220,7 +220,7 @@ jobs:
           install: >-
             mingw-w64-ucrt-x86_64-sdl3 mingw-w64-ucrt-x86_64-vulkan-devel
             mingw-w64-ucrt-x86_64-shaderc mingw-w64-ucrt-x86_64-vulkan-memory-allocator mingw-w64-ucrt-x86_64-opus
-            mingw-w64-ucrt-x86_64-zlib mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-zlib mingw-w64-ucrt-x86_64-zstd mingw-w64-ucrt-x86_64-gcc
             make nasm diffutils curl tar
       # Build-time caches (each step below is only rebuilt when its own inputs change): FFmpeg, the patched unicorn
       # and the FSR 4 Lite preparation tool are pinned, so their outputs are cached by the hash of what builds them;
