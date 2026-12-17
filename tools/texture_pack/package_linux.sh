@@ -11,14 +11,15 @@ mkdir -p build/release
 work=$(mktemp -d "$PWD/build/release/stage.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 sh tools/texture_pack/build.sh
-mkdir -p "$work"/{tools/texture_pack,build/linux,bin,lib,runtime/bin,runtime/lib,licenses}
+python_root="$work/runtime"
+mkdir -p "$work"/{tools/texture_pack,build/linux,bin,lib,licenses} "$python_root"/{bin,lib}
 cp tools/texture_pack/{generate,pack_lock,remove,storage,source,variants,finish,corrections,hdr,reconstruction,verify,test_pack}.py "$work/tools/texture_pack/"
 cp build/reviewed_keys.txt "$work/build/"
 cp build/linux/texture_codec.so "$work/build/linux/"
 cp -a "$(realpath "$model")" "$work/build/texture-model"
-cp -L "$runtime/bin/python3.13" "$work/runtime/bin/"
-cp -a "$runtime/lib/python3.13" "$work/runtime/lib/"
-cp -L "$runtime"/lib/libpython3.13.so.1.0 "$work/runtime/lib/"
+cp -L "${runtime}/bin/python3.13" "$python_root/bin/"
+cp -a "${runtime}/lib/python3.13" "$python_root/lib/"
+cp -L "$runtime"/lib/libpython3.13.so.1.0 "$python_root/lib/"
 cp "$(command -v nvcompress)" "$work/bin/"
 cp -L /lib64/libzstd.so.1 /lib64/libz.so.1 "$work/lib/"
 cp -r /usr/share/licenses/{libzstd,glibc,zlib-ng,nvidia-texture-tools,openblas,gcc*} "$work/licenses/"
@@ -33,7 +34,7 @@ fi
 # The fitted binaries use the build host's glibc. Invoke its matched loader
 # only for worker processes, without changing the environment of host utilities.
 cp -L /lib64/{ld-linux-x86-64.so.2,libc.so.6,libm.so.6,libmvec.so.1,libdl.so.2,libpthread.so.0,librt.so.1} "$work/lib/"
-for f in "$work"/bin/nvcompress "$work"/build/texture-model/* "$work/runtime/bin/python3.13"; do
+for f in "$work"/bin/nvcompress "$work"/build/texture-model/* "$python_root/bin/python3.13"; do
     [[ -f "$f" && -x "$f" && "$f" != *.py && "$f" != *.so ]] || continue
     mv "$f" "$f.elf"
     cat >"$f" <<'WRAPPER'
@@ -47,7 +48,7 @@ WRAPPER
     chmod 755 "$f"
 done
 # Check the runtime before publishing a new pin.
-PATH="$work/bin:$PATH" "$work/runtime/bin/python3.13" -EsB "$work/tools/texture_pack/generate.py" --help >/dev/null
+PATH="$work/bin:$PATH" "$python_root/bin/python3.13" -EsB "$work/tools/texture_pack/generate.py" --help >/dev/null
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --exclude=__pycache__ --exclude='*.pyc' \
     --exclude='pip' --exclude='pip-*.dist-info' --exclude='ensurepip' --exclude='tests' --exclude='*.cpp' --exclude='*.hpp' \
     -C "$work" -cf - . | gzip -n >"$work.tar.gz"

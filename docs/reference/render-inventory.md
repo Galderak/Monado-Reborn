@@ -278,11 +278,11 @@ The field warp to ma0701 followed by event vs07110100 plays Riki's entrance. See
 
 ### Time Attack opening banner
 
-Pack `entry 10792` (10792, `menu/image/mnu068_cont02.wilay`) supplies the teal effect behind TIME ATTACK. Warp to ma5001 using the trial_portal destination, speak to the Nopon Archsage and select the first challenge. See `build/scenes/challenge.txt`, `fight.txt`, and `focus-trial/{vanilla,hd}/002820.png`. Enabling just this key replaces the central glow with four displaced ring effects around the title. All 326,382 pixels changing by over 10/255 in any RGB channel are in rows 427–900.
+Pack `entry 10792` (10792, `menu/image/mnu068_cont02.wilay`) supplies the teal effect behind TIME ATTACK. Warp to ma5001 using the trial_portal destination, speak to the Nopon Archsage and select the first challenge. See `build/scenes/challenge.txt`, `build/scenes/fight.txt`, and `focus-trial/{vanilla,hd}/002820.png`. Enabling just this key replaces the central glow with four displaced ring effects around the title. All 326,382 pixels changing by over 10/255 in any RGB channel are in rows 427–900.
 
 ### Time Attack victory effects
 
-Three additional keys from `menu/image/mnu068_cont02.wilay` are active in the opening of the SUCCESS animation. See `build/scenes/focus-finish/{vanilla,hd}/`, the frame-specific bindings and `success.png`. Each frame enables just one override. At 3944, `entry 10799` (10799) affects the full-width flash, with dark horizontal shading near the damage number. At 3945, `entry 10800` (10800) splits the central glow into offset horizontal bands above and below it. At 3946, `entry 10801` (10801) adds four bright streaks around SUCCESS. The paired run uses `win.txt` and `quick.ini` on both sides.
+Three additional keys from `menu/image/mnu068_cont02.wilay` are active in the opening of the SUCCESS animation. See `build/scenes/focus-finish/{vanilla,hd}/`, the frame-specific bindings and `success.png`. Each frame enables just one override. At 3944, `entry 10799` (10799) affects the full-width flash, with dark horizontal shading near the damage number. At 3945, `entry 10800` (10800) splits the central glow into offset horizontal bands above and below it. At 3946, `entry 10801` (10801) adds four bright streaks around SUCCESS. The paired run uses `build/scenes/win.txt` and `quick.ini` on both sides.
 
 ### Reserve party selection corners
 
