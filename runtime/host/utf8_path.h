@@ -33,12 +33,15 @@ typedef struct { bool isdir, isreg; uint64_t size; int64_t mtime; } XcdeFileInfo
 // Win32 error -> errno, for the helpers that report failures through errno (a missing path, not every failure, is safe
 // to treat as "this entry does not exist").
 static inline void xcde_errno_from_win32(DWORD error) {
+    _doserrno = error;  // Preserve the native cause alongside errno, like the CRT file functions.
     switch (error) {
     case ERROR_FILE_NOT_FOUND:
     case ERROR_PATH_NOT_FOUND:
     case ERROR_INVALID_NAME: errno = ENOENT; break;
     case ERROR_ACCESS_DENIED:
     case ERROR_SHARING_VIOLATION: errno = EACCES; break;
+    case ERROR_DISK_FULL:
+    case ERROR_HANDLE_DISK_FULL: errno = ENOSPC; break;
     case ERROR_DIRECTORY: errno = ENOTDIR; break;
     case ERROR_NOT_ENOUGH_MEMORY:
     case ERROR_OUTOFMEMORY: errno = ENOMEM; break;
