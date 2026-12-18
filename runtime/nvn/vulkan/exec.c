@@ -15786,7 +15786,7 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
     bool ui_s_draw = false;
     bool preview = false;
     bool edge_hud = false;
-    float hud_shift_x = 0.0f;
+    float hud_shift_x = 0.0f, hud_shift_y = 0.0f;
     HudScaleGroup preview_group = HUD_SCALE_OTHER;
     float preview_box[4] = {0};
     float ui_s_ax = 0, ui_s_ay = 0;  // (this draw's anchor, guest pixels)
@@ -15796,7 +15796,7 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
     if (__builtin_expect(presented || g_settings.ui_scale != 100 || g_settings.hide_hud, 0)) {
         preview = menu_hud_preview_active();
         ui_s = ui_scale_factor();
-        edge_hud = pass_sx > pass_sy * 1.01f &&
+        edge_hud = (pass_sx > pass_sy * 1.01f || pass_sy > pass_sx * 1.01f) &&
                    (preview ? menu_hud_preview_screen_edges() : g_settings.hud_screen_edges);
     }
     const uint64_t ui_frame = __builtin_expect(presented || ui_s != 1.0f || g_settings.hide_hud, 0) ? renderer_present_count() : 0;
@@ -16139,7 +16139,12 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
                   (prompt_fs == 0x01d12398c94b9eefull || prompt_fs == 0x8cb487e7c14cf9bbull))) &&
                 st.ubuf[0][0].size >= 4 * sizeof(float) &&
                 ui_title_text_at_right((const float *)(uintptr_t)st.ubuf[0][0].addr);
-            if ((edge_hud && loading_logo) || title_edge_text) hud_shift_x = box_ox;
+            if (edge_hud && loading_logo) {
+                hud_shift_x = box_ox;
+                hud_shift_y = box_oy;
+            } else if (title_edge_text) {
+                hud_shift_x = box_ox;
+            }
             // [XCDE] #121: the HUD only - menus are whole-screen layouts and stay as the game draws them
             if (!loading_logo && ((ui_s != 1.0f || g_settings.hide_hud || preview || edge_hud || live_subtitles) && (!ui_menu || live_subtitles))) {
                 bool party_spell_draw;
@@ -16160,6 +16165,8 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
                     HudScaleGroup edge_group = hud_edge_group(preview_group, party_spell_draw);
                     hud_shift_x = hud_edge_offset(edge_hud, edge_group, box_ox, ui_s_ax,
                                                   (float)st.rt.color[0]->width);
+                    hud_shift_y = hud_edge_offset_y(edge_hud, edge_group, box_oy, ui_s_ay,
+                                                    (float)st.rt.color[0]->height);
                 }
                 if (subtitle_draw) {
                     if (native_plate_row >= 0) {
@@ -16195,7 +16202,7 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
             // Clip the menu's sub-viewports (such as the selection glow at guest x=-17)
             // without moving them. Field HUD can return before the menu latch expires;
             // leave edge-shifted HUD and widened world overlays unclipped.
-            if (menu_open && hud_shift_x == 0 && !wide_ui) {
+            if (menu_open && hud_shift_x == 0 && hud_shift_y == 0 && !wide_ui) {
                 menu_inset_x = (int)floorf(fmaxf(box_ox, 0));
                 menu_inset_y = (int)floorf(fmaxf(box_oy, 0));
             }
@@ -16679,7 +16686,7 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
                 continue;
             }
             // Edge placement puts the affine transform in the UV map instead.
-            VkImageView v = ui_backdrop_view(t, hud_shift_x != 0.0f ? 1.0f : ui_s, wax, way);
+            VkImageView v = ui_backdrop_view(t, (hud_shift_x != 0.0f || hud_shift_y != 0.0f) ? 1.0f : ui_s, wax, way);
             if (v) { fii[i].imageView = v; fii[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL; }
         }
     } else if (native_landmark_backdrop) {
@@ -16700,7 +16707,8 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
     }
     // Translate after scaling so native-size and scaled parts share the same shift.
     vp_ox += hud_shift_x;
-    if (hud_shift_x != 0.0f) {
+    vp_oy += hud_shift_y;
+    if (hud_shift_x != 0.0f || hud_shift_y != 0.0f) {
         g_wide_hud_scale = ui_s_draw ? ui_s : 1.0f;
         g_wide_hud_x = vp_ox - box_ox * g_wide_hud_scale;
         g_wide_hud_y = vp_oy - box_oy * g_wide_hud_scale;
