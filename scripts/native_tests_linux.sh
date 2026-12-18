@@ -31,6 +31,8 @@ run_test test_achievements -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror -I$RL_
   tests/native/test_achievements.c runtime/hle/achievements.c runtime/host/rl_achievements_sdk.c -lpthread -lm
 run_test test_char_light -std=c11 -Wall -Wextra -Werror tests/native/test_char_light.c
 run_test test_cliff_batch -std=c11 -Wall -Wextra -Werror tests/native/test_cliff_batch.c
+run_test test_feedback_group -std=c11 -Wall -Wextra -Werror tests/native/test_feedback_group.c
+run_test test_fragment_specialize -std=c11 -Wall -Wextra -Werror tests/native/test_fragment_specialize.c -lm
 run_test test_shader_analysis -std=c11 -Wall -Wextra -Werror tests/native/test_shader_analysis.c -lm
 run_test test_display_options -std=c11 -Wall -Wextra -Werror tests/native/test_display_options.c
 run_test test_foliage_distance -std=c11 -Wall -Wextra -Werror tests/native/test_foliage_distance.c runtime/hle/foliage_distance.c -lm
