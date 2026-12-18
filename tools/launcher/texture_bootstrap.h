@@ -26,7 +26,7 @@ verified() {
         [[ $(sha256sum <"$1") == "$digest  -" ]]
 }
 if [[ $action == generate ]]; then
-    status "Checking the upscaler cache..."
+    status "P|Checking the upscaler cache..."
     if [[ ! -d "$mods/.xcde-hd-staging" ]]; then
         free=$(df -Pk -- "$mods" | awk 'END {print $4}')
         ((free >= 9*1024*1024)) || fail "Allow 9 GiB free for textures."
@@ -38,7 +38,7 @@ if ! verified "$bundle"; then
     free=$(df -Pk -- "$cache" | awk 'END {print $4}')
     ((free >= 640*1024)) || fail "Allow 640 MiB free in the launcher data folder."
     part=$work/download
-    status "0|Downloading upscaler from GitHub..."
+    status "D|0|Downloading upscaler from GitHub..."
     curl -q --proto '=https' --proto-redir '=https' -fLsS --retry 2 --connect-timeout 20 \
          --speed-limit 1024 --speed-time 90 --max-filesize "$bytes" -o "$part" "$url" &
     child=$!
@@ -50,20 +50,20 @@ if ! verified "$bundle"; then
             exit 0
         fi
         n=$(stat -c %s -- "$part" 2>/dev/null || echo 0)
-        status "$((n*1000/bytes))|Downloading upscaler from GitHub · $((n/1048576)) / $(((bytes+1048575)/1048576)) MiB"
+        status "D|$((n*1000/bytes))|Downloading upscaler from GitHub · $((n/1048576)) / $(((bytes+1048575)/1048576)) MiB"
         sleep 0.4
     done
     wait "$child" || fail "Could not download the GitHub upscaler release. Check the connection and retry."
-    status "Verifying upscaler download..."
+    status "P|Verifying upscaler download..."
     verified "$part" || fail "Upscaler checksum mismatch. The download was discarded. Retry."
     mv -fT -- "$part" "$bundle"
 fi
-[[ $action != generate ]] || status "Preparing the verified upscaler..."
+[[ $action != generate ]] || status "P|Preparing the verified upscaler..."
 tar -xzf "$bundle" --no-same-owner -C "$work" || fail "Could not unpack the upscaler. Check free disk space."
 export PATH="$work/bin:$PATH"
 python="$work/runtime/bin/python3.13"
 if [[ $action == generate ]]; then
-    [[ ! -f "$cache/cancel" ]] || exit 0
+    [[ ! -f "$cache/cancel" ]] || { status "Download stopped. Click Upscale textures to retry."; exit 0; }
     "$python" -EsB "$work/tools/texture_pack/generate.py" "$dump" --mods "$mods" --enable
 else
     "$python" -EsB "$work/tools/texture_pack/remove.py" "$mods" "$dump" "$action"

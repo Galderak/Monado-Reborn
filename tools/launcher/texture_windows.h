@@ -76,6 +76,7 @@ static int run() {
     HANDLE log = GetStdHandle(STD_ERROR_HANDLE);
     HANDLE lock = INVALID_HANDLE_VALUE;
     Path work;
+    struct DownloadStopped {};
     int result = 1;
     try {
         bool build = action == L"generate";
@@ -90,7 +91,7 @@ static int run() {
         if (build && fs::exists(mods/L"upscaled-textures")) throw std::runtime_error("Existing mod preserved.");
         if (build && !fs::exists(mods/L".xcde-hd-staging") && fs::space(mods).available < (9ULL<<30))
             throw std::runtime_error("Allow 9 GiB free for textures.");
-        if (fs::space(cache).available < (640ULL<<20)) throw std::runtime_error("Allow 640 MiB free in the launcher folder.");
+        if (build && fs::space(cache).available < (640ULL<<20)) throw std::runtime_error("Allow 640 MiB free in the launcher folder.");
         auto dir = cache / (L"job-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
         if (!fs::create_directory(dir)) throw std::runtime_error("Cannot create worker directory.");
         work = dir;
@@ -120,34 +121,40 @@ static int run() {
                     }
                     std::error_code ec;
                     auto size = fs::file_size(work/L"download", ec);
-                    if (!ec) status(std::to_string(size*1000/std::stoull(texture_bytes)) + "|Downloading upscaler from GitHub...");
+                    if (!ec) status("D|" + std::to_string(size*1000/std::stoull(texture_bytes)) + "|Downloading upscaler from GitHub...");
                 }
             }
             DWORD code = 1;
             WaitForSingleObject(child, INFINITE);
             GetExitCodeProcess(child, &code);
             CloseHandle(child);
-            if (code) throw std::runtime_error(downloading && fs::exists(cancel) ? "Download stopped." : error);
+            if (downloading && fs::exists(cancel)) throw DownloadStopped{};
+            if (code) throw std::runtime_error(error);
         };
-        status("Checking the upscaler cache...");
-        if (!verified(bundle)) {
-            if (!build) throw std::runtime_error("Cached worker missing or damaged. Cannot safely delete.");
-            auto part = work/L"download";
-            status("0|Downloading upscaler from GitHub...");
-            execute(spawn(Path(system)/L"curl.exe", {"-q","--proto","=https","--proto-redir","=https","-fsSL",
-                "--retry","2","--connect-timeout","20","--speed-limit","1024","--speed-time","90",
-                "--max-filesize",texture_bytes,"-o",part,texture_url}, log), "GitHub download failed. Check connection and Windows curl.", true);
-            status("Verifying upscaler download...");
-            if (!verified(part)) throw std::runtime_error("Upscaler checksum failed.");
-            fs::rename(part, bundle);
+        try {
+            status("P|Checking the upscaler cache...");
+            if (!verified(bundle)) {
+                if (!build) throw std::runtime_error("Cached worker missing or damaged. Cannot safely delete.");
+                auto part = work/L"download";
+                status("D|0|Downloading upscaler from GitHub...");
+                execute(spawn(Path(system)/L"curl.exe", {"-q","--proto","=https","--proto-redir","=https","-fsSL",
+                    "--retry","2","--connect-timeout","20","--speed-limit","1024","--speed-time","90",
+                    "--max-filesize",texture_bytes,"-o",part,texture_url}, log), "GitHub download failed. Check connection and Windows curl.", true);
+                status("P|Verifying upscaler download...");
+                if (!verified(part)) throw std::runtime_error("Upscaler checksum failed.");
+                if (!MoveFileExW(part.c_str(), bundle.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                    throw std::runtime_error("Cannot replace damaged upscaler cache.");
+            }
+            status("P|Preparing the verified upscaler...");
+            execute(spawn(Path(system)/L"tar.exe", {"-xzf",bundle,"-C",work}, log), "Extraction failed. Check Windows tar and disk space.");
+            auto python = work/L"python.exe", scripts = work/L"tools/texture_pack";
+            if (build && fs::exists(cancel)) throw DownloadStopped{};
+            execute(build ? spawn(python, {"-X","utf8","-B",scripts/L"generate.py",dump,"--mods",mods,"--enable"}, log)
+                          : spawn(python, {"-X","utf8","-B",scripts/L"remove.py",mods,dump,action}, log),
+                    "Texture worker failed. See preceding log entry.");
+        } catch (const DownloadStopped &) {
+            status("Download stopped. Click Upscale textures to retry.");
         }
-        status("Preparing the verified upscaler...");
-        execute(spawn(Path(system)/L"tar.exe", {"-xzf",bundle,"-C",work}, log), "Extraction failed. Check Windows tar and disk space.");
-        auto python = work/L"python.exe", scripts = work/L"tools/texture_pack";
-        if (fs::exists(cancel)) throw std::runtime_error("Stopped.");
-        execute(build ? spawn(python, {"-X","utf8","-B",scripts/L"generate.py",dump,"--mods",mods,"--enable"}, log)
-                      : spawn(python, {"-X","utf8","-B",scripts/L"remove.py",mods,dump,action}, log),
-                "Texture worker failed. See preceding log entry.");
         result = 0;
     } catch (const std::exception &e) {
         std::string line = std::string(e.what()) + "\r\n";

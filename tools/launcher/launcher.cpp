@@ -2941,6 +2941,9 @@ static void texture_poll() {
                 fclose(log);
                 if (!last.empty()) g_texture_progress += " " + last;
             }
+        } else if (!removing && !exists("mods/upscaled-textures/summary.json")) {
+            // A clean exit without publication is a user stop.
+            g_texture_progress = read_line(path("mods/.xcde-hd-status"));
         } else g_texture_progress.clear();
     }
     enable_new_pack();
@@ -2973,7 +2976,7 @@ static void start_texture_job() {
     }
 #endif
     g_texture_job = texture_worker("generate");
-    g_texture_progress = g_texture_job ? T("Checking the upscaler cache...") : T("Could not start the upscaler. Check build folder permissions.");
+    g_texture_progress = g_texture_job ? std::string("P|") + T("Checking the upscaler cache...") : T("Could not start the upscaler. Check build folder permissions.");
 }
 
 static void texture_command(const char *file, bool clear = false) {
@@ -3047,6 +3050,11 @@ static void texture_controls() {
         // The worker prefixes measured progress in thousandths. Preflight
         // and older workers supply only a human-readable status line.
         const char *message = g_texture_progress.c_str();
+        // Bootstrap phases precede the optional progress counter. Worker
+        // messages have no phase prefix and can be in any language.
+        const bool downloading = !strncmp(message, "D|", 2);
+        const bool preparing = !strncmp(message, "P|", 2);
+        if (downloading || preparing) message += 2;
         int units = 0, offset = 0;
         sscanf(message, "%d|%n", &units, &offset);
         ImGui::TextUnformatted(T("Upscaling textures"));
@@ -3058,9 +3066,9 @@ static void texture_controls() {
         } else {
             ImGui::ProgressBar(0.0f, ImVec2(-1, 0), T("Preparing..."));
         }
-        if (strstr(message, "upscaler") || strstr(message, "Upscaler")) {
+        if (preparing || downloading) {
             ImGui::TextWrapped("%s", message);
-            if (strstr(message, "Downloading") && ImGui::Button(T("Stop download")))
+            if (downloading && ImGui::Button(T("Stop download")))
                 texture_command("build/upscaler/cancel");
             if (!g_texture_error.empty()) ImGui::TextWrapped("%s", g_texture_error.c_str());
             return;
@@ -3068,10 +3076,12 @@ static void texture_controls() {
         constexpr auto pause = "mods/.xcde-hd-staging/.pause";
         constexpr auto stop = "mods/.xcde-hd-staging/.stop";
         const bool paused = exists(pause), stopping = exists(stop);
-        ImGui::TextWrapped("%s", stopping ? T("Stopping after current files...") :
-                                  paused && !strstr(message, "Paused.") ? T("Pausing after current files...") : message);
+        ImGui::TextWrapped("%s", stopping ? T("Stopping after current files...") : message);
         ImGui::BeginDisabled(stopping || !exists("mods/.xcde-hd-staging/build.lock"));
-        if (ImGui::Button(paused ? T("Resume") : T("Pause"))) texture_command(pause, paused);
+        if (ImGui::Button(paused ? T("Resume") : T("Pause"))) {
+            texture_command(pause, paused);
+            if (!paused && g_texture_error.empty()) g_texture_progress = T("Pausing after current files...");
+        }
         ImGui::SameLine();
         if (ImGui::Button(T("Stop"))) texture_command(stop);
         ImGui::SetItemTooltip("%s", T("Keep completed files and resume later."));
@@ -3459,10 +3469,8 @@ int main(int argc, char **argv) {
 #endif
     llog("launcher start, root %s", g_root.c_str());
     load();
-#ifdef __linux__
-    apply_env();
-#endif
 #if defined(__linux__) || defined(_WIN32)
+    apply_env();
     if (!shot) enable_new_pack();
 #endif
     check_game_version();  // [XCDE] GitHub #18: refuse launching on another game version's files

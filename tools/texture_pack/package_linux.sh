@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 model=${1:-build/texture-model}
 runtime=${2:-build/runtime}
-tag=${3:-xcde-upscaler-v1}
+tag=${3:-xcde-upscaler-v2}
 [[ "$tag" =~ ^[a-zA-Z0-9._-]+$ && $(uname -m) == x86_64 ]]
 name=xcde-upscaler-linux-x86_64.tar.gz
 mkdir -p build/release
@@ -17,6 +17,7 @@ cp tools/texture_pack/{generate,pack_lock,remove,storage,source,variants,finish,
 cp build/reviewed_keys.txt "$work/build/"
 cp build/linux/texture_codec.so "$work/build/linux/"
 cp -a "$(realpath "$model")" "$work/build/texture-model"
+bash tools/texture_pack/build_linux_helpers.sh "$work/build/texture-model"
 cp -L "${runtime}/bin/python3.13" "$python_root/bin/"
 cp -a "${runtime}/lib/python3.13" "$python_root/lib/"
 cp -L "$runtime"/lib/libpython3.13.so.1.0 "$python_root/lib/"
