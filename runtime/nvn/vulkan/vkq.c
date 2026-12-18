@@ -41,7 +41,8 @@ static _Alignas(64) _Atomic int q_drain_wait;
 static _Alignas(64) _Atomic int q_space_wait;
 static FastMutex q_mu = FAST_MUTEX_INIT, q_dmu = FAST_MUTEX_INIT;
 static FastCond q_cv = FAST_COND_INIT, q_dcv = FAST_COND_INIT;
-static _Atomic int q_state = -1;         // -1 unknown, 0 off, 1 on
+int vkq_state = -1;                      // -1 unknown, 0 off, 1 on (initialized once on render thread)
+#define q_state vkq_state
 static uint64_t q_stat_recs, q_stat_drains, q_stat_drain_ns, q_stat_full_ns, q_stat_wakes;
 static int q_spin = -1, q_batch = -1;   // LARECOMP_VKQ_SPIN (pause loops before the record thread sleeps, default 0),
                                         // LARECOMP_VKQ_BATCH (records per wake-up, default 64): d42_q1 spun 4000 = 62 % of a
@@ -49,7 +50,7 @@ static int q_spin = -1, q_batch = -1;   // LARECOMP_VKQ_SPIN (pause loops before
 static _Atomic uint64_t q_stat_busy_ns; // [XCDE] elapsed recording time in nanoseconds
 
 static void *q_main(void *arg);
-int vkq_enabled(void) {
+int vkq_enabled_init(void) {
     if (q_state < 0) {
         const char *e = getenv("LARECOMP_VKQ");
         q_state = e ? *e == '1' : 1;  // [XCDE] on by default on Linux and Windows (LARECOMP_VKQ=0 disables)

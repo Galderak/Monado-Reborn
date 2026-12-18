@@ -149,10 +149,10 @@ int main(void) {
         memcpy(&c2_fwd, cfg + 0x380, 4);
         memcpy(&c2_zrg, cfg + 0x374, 4);
         assert(fabsf(c0_ext - 25.f) < 1e-4f);
-        assert(fabsf(c0_fwd - (-20.f)) < 1e-4f);
+        assert(fabsf(c0_fwd - base_fwd[0]) < 1e-4f);
         assert(fabsf(c2_ext - 360.f) < 1e-4f);
-        assert(fabsf(c2_fwd - 288.f) < 1e-4f);
-        assert(fabsf(c2_zrg - 800.f) < 1e-4f);
+        assert(fabsf(c2_fwd - base_fwd[2]) < 1e-4f);
+        assert(fabsf(c2_zrg - base_zrg[2]) < 1e-4f);
         assert(gfx_load_key(&sd, "shadow_filter", "ultra"));
         xcde_graphics_publish(&sd);
         assert(xcde_graphics_shadow_filter() == GFX_SHADOW_FILTER_ULTRA);

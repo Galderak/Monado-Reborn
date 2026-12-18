@@ -37,6 +37,7 @@
 #include "../../env_cache.h"  // (last: cached getenv)
 
 VkG g_vk;
+bool vk_shader_stats;
 XcdeGpu *g_vk_adapters;
 uint32_t g_vk_adapter_count;
 static SDL_Window *window;
@@ -327,7 +328,7 @@ static void sc_proxies(void) {
     PROXY(sc_create, "vkCreateSwapchainKHR"); PROXY(sc_destroy, "vkDestroySwapchainKHR");
     PROXY(sc_images, "vkGetSwapchainImagesKHR"); PROXY(sc_acquire, "vkAcquireNextImageKHR");
     PROXY(sc_present, "vkQueuePresentKHR"); PROXY(sc_wait_idle, "vkDeviceWaitIdle");
-    PROXY(sc_set_hdr_metadata, "vkSetHdrMetadataEXT");
+    if (g_vk.hdr_metadata) PROXY(sc_set_hdr_metadata, "vkSetHdrMetadataEXT");
 #undef PROXY
 }
 
@@ -407,6 +408,23 @@ static void create_device(void) {
             (int)gp.graphicsPipelineLibraryFastLinking);
     }
     if (legacy) gpl = false; // conservative 1.2 path: no optional 1.3 feature chains
+    // Whole pipelines give executable statistics for the actual linked stages.
+    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR stats = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
+    const char *stats_env = getenv("XCDE_SHADER_STATS");
+    vk_shader_stats = false;
+    if (stats_env && atoi(stats_env)) {
+        if (has_ext(ep, ne, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME)) {
+            VkPhysicalDeviceFeatures2 q = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &stats};
+            vkGetPhysicalDeviceFeatures2(g_vk.phys, &q);
+            if (stats.pipelineExecutableInfo) {
+                ext[n_ext++] = VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME;
+                vk_shader_stats = true;
+                gpl = false;
+            }
+        }
+        LOG("[vk] shader statistics: %s\n", vk_shader_stats ? "enabled (whole pipelines)" : "unsupported");
+    }
     if (gpl) { ext[n_ext++] = VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME; ext[n_ext++] = VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME; }
     g_vk.gpl = gpl;
     bool precompiling = getenv("XCDE_PRECOMPILING") != NULL;
@@ -475,7 +493,10 @@ static void create_device(void) {
     }
 #endif
 #endif
-    bool hdr_meta_ext = !precompiling && has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME);
+    // [XCDE] GH-472 / GH-489: VK_EXT_hdr_metadata was the only device extension added between v21.0.0-pre2 and v21.0.0.
+    // Only request it when HDR is actually enabled at startup (never during --precompile or SDR) so injected Vulkan
+    // layers like older RTSS 7.3.5 do not crash inside nvoglv64.dll during vkCreateDevice on default SDR launches.
+    bool hdr_meta_ext = !precompiling && g_vk.hdr_requested && has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME);
     if (hdr_meta_ext && n_ext < 64) ext[n_ext++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
     bool eds3_ext = false;
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_have = {
@@ -559,23 +580,49 @@ static void create_device(void) {
         g_vk.feedback_local_read = local_read.dynamicRenderingLocalRead == VK_TRUE;
         if (g_vk.feedback_local_read) ext[n_ext++] = VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME;
     }
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR vrs_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
+    bool vrs_ext = false;
+    if (has_ext(ep, ne, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 vq = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &vrs_feat};
+        vkGetPhysicalDeviceFeatures2(g_vk.phys, &vq);
+        VkPhysicalDeviceFragmentShadingRatePropertiesKHR vp = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR};
+        VkPhysicalDeviceProperties2 vpq = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &vp};
+        vkGetPhysicalDeviceProperties2(g_vk.phys, &vpq);
+        if (vrs_feat.attachmentFragmentShadingRate == VK_TRUE &&
+            vrs_feat.pipelineFragmentShadingRate == VK_TRUE &&
+            vp.minFragmentShadingRateAttachmentTexelSize.width > 0 &&
+            vp.minFragmentShadingRateAttachmentTexelSize.height > 0 &&
+            vp.maxFragmentSize.width >= 2 && vp.maxFragmentSize.height >= 2) {
+            vrs_ext = true;
+            g_vk.vrs_tile_w = vp.minFragmentShadingRateAttachmentTexelSize.width;
+            g_vk.vrs_tile_h = vp.minFragmentShadingRateAttachmentTexelSize.height;
+            ext[n_ext++] = VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME;
+        }
+    }
     free(ep);
     LOG("[vk] dynamic rendering local read: %s\n", g_vk.feedback_local_read ? "on" : "not available");
-    local_read.pNext = NULL;
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR vrs_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR,
+        .pipelineFragmentShadingRate = VK_TRUE,
+        .attachmentFragmentShadingRate = VK_TRUE};
+    local_read.pNext = vrs_ext ? (void *)&vrs_en : NULL;
+    void *lr_tail = g_vk.feedback_local_read ? (void *)&local_read : (vrs_ext ? (void *)&vrs_en : NULL);
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_en = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT,
         .extendedDynamicState3PolygonMode = VK_TRUE,
         .extendedDynamicState3ColorBlendEnable = VK_TRUE,
         .extendedDynamicState3ColorBlendEquation = VK_TRUE,
         .extendedDynamicState3ColorWriteMask = VK_TRUE,
-        .pNext = g_vk.feedback_local_read ? (void *)&local_read : NULL};
+        .pNext = lr_tail};
     // [XCDE] v12: attachment feedback loop layout enable (chained only when the device has the extension + feature:
     // chaining a feature struct without support fails vkCreateDevice and the game would not boot)
     VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT afl = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT,
         .attachmentFeedbackLoopLayout = g_vk.feedback_loop ? VK_TRUE : VK_FALSE,
-        .pNext = eds3_ext ? (void *)&eds3_en : (g_vk.feedback_local_read ? (void *)&local_read : NULL)};
-    void *tail_feat = g_vk.feedback_loop ? (void *)&afl : (eds3_ext ? (void *)&eds3_en : NULL);
+        .pNext = eds3_ext ? (void *)&eds3_en : lr_tail};
+    void *tail_feat = g_vk.feedback_loop ? (void *)&afl : (eds3_ext ? (void *)&eds3_en : lr_tail);
     VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT div = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT,
         .vertexAttributeInstanceRateDivisor = g_vk.divisor ? VK_TRUE : VK_FALSE,
@@ -623,6 +670,7 @@ static void create_device(void) {
                                             .variablePointers = h11.variablePointers,
                                             .pNext = gpl ? (void *)&gplf : (void *)&f12};
     g_vk.draw_material_indexing = f11.shaderDrawParameters && f12.shaderSampledImageArrayNonUniformIndexing;
+    g_vk.storage_8bit = f12.shaderInt8 && f12.storageBuffer8BitAccess;
     VkPhysicalDeviceFaultFeaturesEXT ff = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT,
                                            .deviceFault = fault ? VK_TRUE : VK_FALSE, .pNext = &f11};
     LOG("[vk] optional features: int8=%u 8bit-buffer=%u scalar-layout=%u float16=%u storage16=%u "
@@ -790,6 +838,7 @@ static void create_device(void) {
                                                            .queueCount = used[i], .pQueuePriorities = prio};
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f, .queueCreateInfoCount = nqi,
                              .pQueueCreateInfos = qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
+    if (vk_shader_stats) { stats.pNext = f.pNext; f.pNext = &stats; }
     VK_CHECK(vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.dev));
     if (!xcde_vk_dispatch_load(&g_vk.dispatch, g_vk.dev, g_vk.api_version, vkGetDeviceProcAddr))
         FATAL("[vk] required core/KHR dispatch entry points missing\n");
@@ -810,6 +859,11 @@ static void create_device(void) {
         g_vk.eds3 = g_vk.cmd_set_polygon_mode && g_vk.cmd_set_color_blend_enable &&
                     g_vk.cmd_set_color_blend_equation && g_vk.cmd_set_color_write_mask;
         LOG("[vk] extended dynamic state 3: %s\n", g_vk.eds3 ? "on" : "off");
+    }
+    if (vrs_ext) {
+        g_vk.cmd_set_fragment_shading_rate = (PFN_vkCmdSetFragmentShadingRateKHR)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetFragmentShadingRateKHR");
+        g_vk.vrs = g_vk.cmd_set_fragment_shading_rate != NULL;
+        LOG("[vk] fragment shading rate (VRS): %s (%ux%u tiles)\n", g_vk.vrs ? "on" : "off", g_vk.vrs_tile_w, g_vk.vrs_tile_h);
     }
     vkGetDeviceQueue(g_vk.dev, g_vk.qfam, 0, &g_vk.queue);
     for (int k = 0; k < 3; k++)
@@ -1170,7 +1224,7 @@ static void create_swapchain(void) {
                                    PFN_vkAcquireNextImageKHR *acquire, PFN_vkQueuePresentKHR *present,
                                    PFN_vkSetHdrMetadataEXT *set_hdr_metadata);
         tmp_fg_install(&g_vk.swapchain, &ci, &sc_create, &sc_destroy, &sc_images, &sc_acquire, &sc_present,
-                       &sc_set_hdr_metadata);
+                       g_vk.hdr_metadata ? &sc_set_hdr_metadata : NULL);
     }
     g_vk.sc_format = sf.format;
     g_vk.sc_color_space = sf.colorSpace;
@@ -2124,6 +2178,7 @@ void backend_present(NvnTexture *t) {
         extern bool g_gpuprof_frame;
         extern void vk_gpuprof_report(uint64_t frame);
         if (g_gpuprof_frame) { g_gpuprof_frame = false; vk_gpuprof_report(total_frames - 1); }
+        vk_ceiling_begin(false);
         extern volatile int g_gpuprof_request;  // F12 hotkey (hle/input.c): profile the next frame
         if (g_gpuprof_request) {
             g_gpuprof_request = 0;
@@ -2133,7 +2188,7 @@ void backend_present(NvnTexture *t) {
         const char *e = getenv("LARECOMP_GPUPROF_AT");
         for (const char *p = e; p && *p;) {
             long at = strtol(p, (char **)&p, 10);
-            if (at == (long)total_frames) { g_gpuprof_frame = true; break; }
+            if (at == (long)total_frames) { g_gpuprof_frame = true; vk_ceiling_begin(true); break; }
             if (*p == ',') p++; else break;
         }
         {   // [GPUPROF-SLOW] XCDE_GPUPROF_SLOW=1: after 4 frames over 1 s in a row, the next frames (at most 4 a run) are profiled as above

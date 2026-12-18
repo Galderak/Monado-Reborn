@@ -136,6 +136,10 @@ change the same file, the lower one wins. Code mods (exefs, `.pchtxt` / IPS) do 
 The one such patch localization mods need, growing the `GM_MEM_BDAT` pool from 12 MiB to 16 MiB,
 is built in, so leave out their `exefs` folder.
 
+Monado recognizes the Russian translation font from [issue #481](https://github.com/Ivanprestef2/Monado-Reborn/issues/481)
+when it wins the load order for `romfs/menu/font/standard.wifnt`. The title and System menus then show
+**Настройки Монадо** and **Выйти из игры** automatically. Other font versions keep the English labels.
+
 The F1 Mods tab lists the same folders as the launcher's Mods tab, with on/off and Up/Down (`mod_<name>` and
 `mod_order` in `xcde.ini`), plus what each mod changed in this run. The game's files are built into one image at
 boot and the game keeps what it has loaded, so changes apply at the next start. **Restart game** (press twice)

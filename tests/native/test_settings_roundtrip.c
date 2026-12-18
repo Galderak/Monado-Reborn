@@ -252,6 +252,16 @@ int main(int argc, char **argv) {
     xcde_quality_apply(&g_settings, QUALITY_BALANCED); settings_load();
     assert(g_settings.quality_preset == QUALITY_HANDHELD && g_settings.gpu_performance);
     assert(g_settings.upscaler == UPSCALE_FSR3 && g_settings.grass_lod == GRASS_ORIGINAL && g_settings.graphics.value[GFX_FILTERING] == 3);
+    // [XCDE] Edge-aware VRS setting round-trips cleanly (off / quality / balanced)
+    g_settings.gpu_vrs = GPU_VRS_BALANCED; settings_save();
+    g_settings.gpu_vrs = GPU_VRS_OFF; settings_load();
+    assert(g_settings.gpu_vrs == GPU_VRS_BALANCED);
+    g_settings.gpu_vrs = GPU_VRS_QUALITY; settings_save();
+    g_settings.gpu_vrs = GPU_VRS_OFF; settings_load();
+    assert(g_settings.gpu_vrs == GPU_VRS_QUALITY);
+    g_settings.gpu_vrs = GPU_VRS_OFF; settings_save();
+    g_settings.gpu_vrs = GPU_VRS_BALANCED; settings_load();
+    assert(g_settings.gpu_vrs == GPU_VRS_OFF);
     char data[8192] = {0}; f = fopen(argv[1], "r"); assert(f);
     assert(fread(data, 1, sizeof data - 1, f)); fclose(f);
     assert(strstr(data, "future_plugin = preserve this"));

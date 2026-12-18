@@ -62,6 +62,7 @@ enum { LANG_AUTO = 0, N_LANGUAGES = 14 };
 enum { GPU_PROFILE_AUTO = 0, GPU_PROFILE_COMPATIBILITY = 1 };
 enum { GPU_GPL_AUTO = -1, GPU_GPL_OFF = 0, GPU_GPL_ON = 1 };
 enum { OCCL_AUTO = -1, OCCL_OFF = 0, OCCL_ON = 1 };  // [XCDE] occlusion-culling override (see oq_enabled, exec.c)
+enum { GPU_VRS_OFF = 0, GPU_VRS_QUALITY = 1, GPU_VRS_BALANCED = 2 };  // [XCDE] optional edge-aware VRS on deferred lighting
 extern const char *const g_language_codes[N_LANGUAGES];  // what the game is told: "ja", "en-US", "es", ...
 extern const char *const g_language_names[N_LANGUAGES];  // for the menu ("Auto", "Japanese", ..., "Spanish")
 enum { FPS_OVERLAY_DETAILED = 0, FPS_OVERLAY_SIMPLE = 1 };  // [XCDE] GitHub #39
@@ -104,7 +105,7 @@ typedef struct {
     float climb_speed;   // [XCDE] GitHub #402: ladder-climbing speed multiplier (1.0, 1.5, 2.0): runtime/hle/party.c
     bool run_speed_combat_default; // [XCDE] GitHub #365: keep default 1x movement speed during combat
     uint32_t hud_scale_disabled; // HUD scaling overrides relative to each group’s default.
-    bool hud_screen_edges; // Move side HUD groups to the screen edges on ultrawide (default: centered).
+    bool hud_screen_edges; // Move edge HUD groups to the screen edges on non-16:9 displays (default: centered).
     int ui_scale;        // [XCDE] GitHub #121: HUD size in % of the game's (50..100; xcde.ini ui_scale): runtime/ui_scale.h
     int language;        // LANG_AUTO or an index into g_language_codes: the game's text language
     int language2;       // LANG_AUTO or an index into g_language_codes: live-swap target (runtime/hle/textswap.c)
@@ -130,6 +131,7 @@ typedef struct {
     int gpu_profile;     // GPU_PROFILE_*; compatibility disables optional pipeline-library, host-import and frame-generation paths
     int gpu_gpl;         // GPU_GPL_*; explicit graphics-pipeline-library override, restart required
     int occlusion;       // OCCL_*; occlusion-culling override (restart): auto = on, GitHub #14
+    int gpu_vrs;         // GPU_VRS_*; optional edge-aware VRS on deferred lighting (live, 1080p+, requires VK_KHR_fragment_shading_rate)
     int grass_lod;       // [XCDE] GRASS_*: grass draw distance, applied on the next guest foliage pass (no restart)
     int environment_draw_distance;  // Percent. Published separately for the guest renderer.
     GraphicsOptions graphics;  // [XCDE] T-GRAPHICS-SCALABILITY: 0 = original everywhere; most apply live

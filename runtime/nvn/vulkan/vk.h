@@ -64,6 +64,10 @@ typedef struct {
     PFN_vkCmdSetColorBlendEnableEXT cmd_set_color_blend_enable;
     PFN_vkCmdSetColorBlendEquationEXT cmd_set_color_blend_equation;
     PFN_vkCmdSetColorWriteMaskEXT cmd_set_color_write_mask;
+    bool vrs;  // [XCDE] VK_KHR_fragment_shading_rate (optional edge-aware VRS on deferred lighting)
+    bool storage_8bit;  // [XCDE] shaderInt8 + storageBuffer8BitAccess (GPU compute cluster culling)
+    uint32_t vrs_tile_w, vrs_tile_h;
+    PFN_vkCmdSetFragmentShadingRateKHR cmd_set_fragment_shading_rate;
     // [XCDE] FSR 3 frame generation's queues (device.c create_device): present, image acquire, async compute; fam UINT32_MAX: none
     VkQueue fg_queue[3];
     uint32_t fg_fam[3], fg_idx[3];
@@ -79,6 +83,8 @@ typedef struct {
     VkImageView sc_views[8];
 } VkG;
 extern VkG g_vk;
+extern bool vk_shader_stats;
+void vk_ceiling_begin(bool scheduled);
 extern XcdeGpu *g_vk_adapters;
 extern uint32_t g_vk_adapter_count;
 

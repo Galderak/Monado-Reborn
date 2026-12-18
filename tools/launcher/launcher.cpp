@@ -273,6 +273,7 @@ struct Cfg {
     unsigned effects_off=0;
     int gpu_profile = 0, gpu_gpl = -1;
     int occlusion = -1;     // [XCDE] -1 automatic (on), 0 off, 1 on (xcde.ini occlusion)
+    int gpu_vrs = 0;        // [XCDE] 0 off, 1 quality, 2 balanced (xcde.ini gpu_vrs)
     int grass_lod = GRASS_DEFAULT;  // [XCDE] grass draw distance preset (xcde.ini grass_lod)
     int environment_draw_distance = 100;
     GraphicsOptions graphics = gfx_defaults();  // [XCDE] graphics options (xcde.ini keys in graphics_options.h)
@@ -671,6 +672,7 @@ static void load() {
         else if (!strcmp(k, "gpu_gpl")) g.gpu_gpl = !strcmp(v, "on") ? 1 : !strcmp(v, "off") ? 0 : -1;
         else if (!strcmp(k, "gpu_memory_budget")) g.gpu_memory_budget = atoi(v) != 0;
         else if (!strcmp(k, "occlusion")) g.occlusion = !strcmp(v, "on") ? 1 : !strcmp(v, "off") ? 0 : -1;
+        else if (!strcmp(k, "gpu_vrs")) g.gpu_vrs = (!strcmp(v, "balanced") || !strcmp(v, "2")) ? 2 : (!strcmp(v, "quality") || !strcmp(v, "1")) ? 1 : 0;
         else if (!strcmp(k, "environment_draw_distance")) g.environment_draw_distance = xcde_environment_distance_parse(v);
         else if (!strcmp(k, "grass_lod")) g.grass_lod = grass_lod_parse(v);
         else if (!strcmp(k, "rumble")) g.rumble = atoi(v) != 0;
@@ -768,6 +770,7 @@ static bool save() {
         g.gpu_uuid, g.gpu_index, g.gpu_profile ? "compatibility" : "auto", g.gpu_gpl < 0 ? "auto" : g.gpu_gpl ? "on" : "off",
         g.gpu_memory_budget, xcde_quality_name(g.quality_preset));
     fprintf(f, "occlusion = %s\n", g.occlusion == 1 ? "on" : g.occlusion == 0 ? "off" : "auto");
+    fprintf(f, "gpu_vrs = %s\n", g.gpu_vrs == 2 ? "balanced" : g.gpu_vrs == 1 ? "quality" : "off");
     fprintf(f, "environment_draw_distance = %d\n", g.environment_draw_distance);
     fprintf(f, "grass_lod = %s\n", grass_lod_ini[grass_lod_valid(g.grass_lod)]);
     gfx_save(f, &g.graphics);  // [XCDE]
@@ -2285,6 +2288,15 @@ static void tab_graphics() {
                          &occl, occl_tr, 3))
             g.occlusion = occl == 1 ? 0 : occl == 2 ? 1 : -1;
         ImGui::SetItemTooltip("%s", T("Turn occlusion culling off if the floor or objects disappear on your GPU/driver.\nAutomatic: on."));
+    }
+    {   // [XCDE] Optional edge-aware hardware VRS on deferred lighting (xcde.ini gpu_vrs = off | quality | balanced).
+        static const char *vrs_en[] = {"Off", "Quality", "Balanced"};
+        const char *vrs_tr[3];
+        xcde_ui_tr_array(g.ui_lang, vrs_en, 3, vrs_tr);
+        int vrs = g.gpu_vrs == 2 ? 2 : g.gpu_vrs == 1 ? 1 : 0;
+        if (monado_combo(T("Variable rate shading"), &vrs, vrs_tr, 3))
+            g.gpu_vrs = vrs;
+        ImGui::SetItemTooltip("%s", T("Edge-aware hardware VRS on 1080p+ deferred lighting (AMD RDNA 2+, NVIDIA RTX, Intel Arc).\nKeeps characters and edges at 1x1 while shading flat surfaces at 2x2."));
     }
     ImGui::TextDisabled(T("GPU changes apply on next launch."));
     }

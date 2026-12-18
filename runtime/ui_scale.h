@@ -53,6 +53,33 @@ static inline float hud_edge_offset(bool enabled, HudScaleGroup group, float gut
     }
 }
 
+// #486: Vertical counterpart for aspect ratios taller than 16:9 (e.g. 16:10, 4:3, 5:4).
+// Move top-edge HUD groups up and bottom-edge HUD groups down by the vertical gutter
+// while keeping centre-screen prompts and world-projected overlays in place.
+static inline float hud_edge_offset_y(bool enabled, HudScaleGroup group, float gutter, float anchor_y, float frame_h) {
+    (void)frame_h;
+    if (!enabled || gutter <= 0.0f) return 0.0f;
+    switch (group) {
+    case HUD_SCALE_PARTY:
+    case HUD_SCALE_MAP:
+    case HUD_SCALE_COMMANDS:
+    case HUD_SCALE_ENEMY:
+    case HUD_SCALE_VISION:
+        return -gutter;
+    case HUD_SCALE_ENEMY_EFFECTS:
+        return anchor_y == 0 ? -gutter : 0.0f;
+    case HUD_SCALE_ARTS:
+    case HUD_SCALE_CHANCE:
+    case HUD_SCALE_WARNING:
+    case HUD_SCALE_MEMO:
+    case HUD_SCALE_AFFINITY:
+    case HUD_SCALE_AUTOSAVE:
+        return gutter;
+    default:
+        return 0.0f;
+    }
+}
+
 // Fold the HUD affine transform into the original 16:9 sample map. Use an
 // unscaled scene snapshot so lookups at a wide edge never run off the copy.
 static inline float hud_edge_sample_origin(float box_origin, float scale, float offset, float texture_size) {
