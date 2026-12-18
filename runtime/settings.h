@@ -105,7 +105,7 @@ typedef struct {
     float climb_speed;   // [XCDE] GitHub #402: ladder-climbing speed multiplier (1.0, 1.5, 2.0): runtime/hle/party.c
     bool run_speed_combat_default; // [XCDE] GitHub #365: keep default 1x movement speed during combat
     uint32_t hud_scale_disabled; // HUD scaling overrides relative to each group’s default.
-    bool hud_screen_edges; // Move side HUD groups to the screen edges on ultrawide (default: centered).
+    bool hud_screen_edges; // Move edge HUD groups to the screen edges on non-16:9 displays (default: centered).
     int ui_scale;        // [XCDE] GitHub #121: HUD size in % of the game's (50..100; xcde.ini ui_scale): runtime/ui_scale.h
     int language;        // LANG_AUTO or an index into g_language_codes: the game's text language
     int language2;       // LANG_AUTO or an index into g_language_codes: live-swap target (runtime/hle/textswap.c)

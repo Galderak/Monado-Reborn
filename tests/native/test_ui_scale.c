@@ -122,6 +122,43 @@ int main(void) {
     }
     assert(hud_edge_offset(true, HUD_SCALE_MAP, 0, W, W) == 0);
 
+    // #486: Vertical edge placement on aspect ratios taller than 16:9 (16:10, 3:2, 4:3, 5:4).
+    const float heights[] = {800, 853.333f, 960, 1024}; // output heights at 1280 px wide
+    for (unsigned i = 0; i < sizeof heights / sizeof heights[0]; i++) {
+        const float gutter = (heights[i] - H) * 0.5f;
+        assert(near_(gutter + 24 + hud_edge_offset_y(true, HUD_SCALE_PARTY, gutter, 0, H), 24));
+        assert(near_(gutter + 24 + hud_edge_offset_y(true, HUD_SCALE_MAP, gutter, 0, H), 24));
+        assert(hud_edge_offset_y(true, HUD_SCALE_COMMANDS, gutter, 0, H) == -gutter);
+        assert(hud_edge_offset_y(true, HUD_SCALE_ENEMY, gutter, 0, H) == -gutter);
+        assert(hud_edge_offset_y(true, HUD_SCALE_VISION, gutter, 0, H) == -gutter);
+        assert(hud_edge_offset_y(true, HUD_SCALE_ENEMY_EFFECTS, gutter, 0, H) == -gutter);
+        assert(hud_edge_offset_y(true, HUD_SCALE_ENEMY_EFFECTS, gutter, H * 0.5f, H) == 0);
+        assert(near_(gutter + H - 24 + hud_edge_offset_y(true, HUD_SCALE_ARTS, gutter, H, H), heights[i] - 24));
+        assert(hud_edge_offset_y(true, HUD_SCALE_CHANCE, gutter, H, H) == gutter);
+        assert(hud_edge_offset_y(true, HUD_SCALE_WARNING, gutter, H, H) == gutter);
+        assert(hud_edge_offset_y(true, HUD_SCALE_MEMO, gutter, H, H) == gutter);
+        assert(hud_edge_offset_y(true, HUD_SCALE_AFFINITY, gutter, H, H) == gutter);
+        assert(hud_edge_offset_y(true, HUD_SCALE_AUTOSAVE, gutter, H, H) == gutter);
+        assert(hud_edge_offset_y(false, HUD_SCALE_ARTS, gutter, H, H) == 0);
+        assert(hud_edge_offset_y(true, HUD_SCALE_ACHIEVEMENT, gutter, H * 0.5f, H) == 0);
+        assert(hud_edge_offset_y(true, HUD_SCALE_LANDMARK, gutter, H * 0.5f, H) == 0);
+        assert(hud_edge_offset_y(true, HUD_SCALE_TIMING, gutter, H * 0.5f, H) == 0);
+        assert(hud_edge_offset_y(true, HUD_SCALE_ITEMS, gutter, 0.435f * H, H) == 0);
+        assert(hud_edge_offset_y(true, HUD_SCALE_TIME_NOTICE, gutter, 312.0f, H) == 0);
+        assert(hud_edge_offset_y(true, HUD_SCALE_WORLD_MARKER, gutter, 0, H) == 0);
+        assert(hud_edge_offset_y(true, hud_edge_group(HUD_SCALE_SPELL_TARGET, true), gutter, 0, H) == -gutter);
+        assert(hud_edge_offset_y(true, hud_edge_group(HUD_SCALE_SPELL_TARGET, false), gutter, 0, H) == 0);
+        assert(hud_edge_offset_y(true, HUD_SCALE_OTHER, gutter, H, H) == 0);
+        // Shifted snapshot lookup along Y at native and 50% HUD scale.
+        const float bottom = gutter + H - 24;
+        assert(near_(hud_edge_sample_origin(gutter, 1, gutter, heights[i]) * heights[i] + H - 24, bottom + gutter));
+        const float zoom = .5f, pivot = gutter + H;
+        const float sample = hud_edge_sample_origin(gutter, zoom, (1 - zoom) * pivot + gutter, heights[i]) *
+                             heights[i] + zoom * (H - 24);
+        assert(near_(sample, heights[i] - zoom * 24));
+    }
+    assert(hud_edge_offset_y(true, HUD_SCALE_MAP, 0, 0, H) == 0);
+
     // per-axis anchors: an edge it hugs, else its own centre; across the width, over the middle = the centre
     assert(ui_scale_anchor_x(1095, 1285, W) == W);                 // minimap: right edge
     assert(ui_scale_anchor_y(-5, 185, H) == 0);                    // ... top edge
