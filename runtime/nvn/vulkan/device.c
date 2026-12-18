@@ -37,6 +37,7 @@
 #include "../../env_cache.h"  // (last: cached getenv)
 
 VkG g_vk;
+bool vk_shader_stats;
 XcdeGpu *g_vk_adapters;
 uint32_t g_vk_adapter_count;
 static SDL_Window *window;
@@ -407,6 +408,23 @@ static void create_device(void) {
             (int)gp.graphicsPipelineLibraryFastLinking);
     }
     if (legacy) gpl = false; // conservative 1.2 path: no optional 1.3 feature chains
+    // Whole pipelines give executable statistics for the actual linked stages.
+    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR stats = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
+    const char *stats_env = getenv("XCDE_SHADER_STATS");
+    vk_shader_stats = false;
+    if (stats_env && atoi(stats_env)) {
+        if (has_ext(ep, ne, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME)) {
+            VkPhysicalDeviceFeatures2 q = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &stats};
+            vkGetPhysicalDeviceFeatures2(g_vk.phys, &q);
+            if (stats.pipelineExecutableInfo) {
+                ext[n_ext++] = VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME;
+                vk_shader_stats = true;
+                gpl = false;
+            }
+        }
+        LOG("[vk] shader statistics: %s\n", vk_shader_stats ? "enabled (whole pipelines)" : "unsupported");
+    }
     if (gpl) { ext[n_ext++] = VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME; ext[n_ext++] = VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME; }
     g_vk.gpl = gpl;
     bool precompiling = getenv("XCDE_PRECOMPILING") != NULL;
@@ -649,6 +667,7 @@ static void create_device(void) {
                                             .variablePointers = h11.variablePointers,
                                             .pNext = gpl ? (void *)&gplf : (void *)&f12};
     g_vk.draw_material_indexing = f11.shaderDrawParameters && f12.shaderSampledImageArrayNonUniformIndexing;
+    g_vk.storage_8bit = f12.shaderInt8 && f12.storageBuffer8BitAccess;
     VkPhysicalDeviceFaultFeaturesEXT ff = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT,
                                            .deviceFault = fault ? VK_TRUE : VK_FALSE, .pNext = &f11};
     LOG("[vk] optional features: int8=%u 8bit-buffer=%u scalar-layout=%u float16=%u storage16=%u "
@@ -816,6 +835,7 @@ static void create_device(void) {
                                                            .queueCount = used[i], .pQueuePriorities = prio};
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f, .queueCreateInfoCount = nqi,
                              .pQueueCreateInfos = qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
+    if (vk_shader_stats) { stats.pNext = f.pNext; f.pNext = &stats; }
     VK_CHECK(vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.dev));
     if (!xcde_vk_dispatch_load(&g_vk.dispatch, g_vk.dev, g_vk.api_version, vkGetDeviceProcAddr))
         FATAL("[vk] required core/KHR dispatch entry points missing\n");
@@ -2155,6 +2175,7 @@ void backend_present(NvnTexture *t) {
         extern bool g_gpuprof_frame;
         extern void vk_gpuprof_report(uint64_t frame);
         if (g_gpuprof_frame) { g_gpuprof_frame = false; vk_gpuprof_report(total_frames - 1); }
+        vk_ceiling_begin(false);
         extern volatile int g_gpuprof_request;  // F12 hotkey (hle/input.c): profile the next frame
         if (g_gpuprof_request) {
             g_gpuprof_request = 0;
@@ -2164,7 +2185,7 @@ void backend_present(NvnTexture *t) {
         const char *e = getenv("LARECOMP_GPUPROF_AT");
         for (const char *p = e; p && *p;) {
             long at = strtol(p, (char **)&p, 10);
-            if (at == (long)total_frames) { g_gpuprof_frame = true; break; }
+            if (at == (long)total_frames) { g_gpuprof_frame = true; vk_ceiling_begin(true); break; }
             if (*p == ',') p++; else break;
         }
         {   // [GPUPROF-SLOW] XCDE_GPUPROF_SLOW=1: after 4 frames over 1 s in a row, the next frames (at most 4 a run) are profiled as above
