@@ -447,7 +447,7 @@ class VulkanSourceContracts(unittest.TestCase):
         self.assertIn("if (++undef_count > 1) return;", sl_log)
 
     def test_precompile_and_unused_fsr4_extensions_are_gated(self):
-        """#472: --precompile skips FG and HDR/FSR4 extensions; FP8 extensions stay restricted to discrete AMD."""
+        """#472 / #489: --precompile skips FG and HDR/FSR4 extensions; SDR skips VK_EXT_hdr_metadata; FP8 stays on discrete AMD."""
         fg = (ROOT / "runtime/nvn/vulkan/temporal_fg.inc").read_text(encoding="utf-8")
         wanted = fg.split("bool tmp_frame_gen_wanted(void) {", 1)[1].split("\n}\n", 1)[0]
         self.assertIn('!getenv("XCDE_PRECOMPILING")', wanted)
@@ -458,12 +458,18 @@ class VulkanSourceContracts(unittest.TestCase):
         self.assertIn('L"RTSSHooks64.dll"', inst)
         self.assertIn("!precompiling && instance_has_ext(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME)", inst)
 
+        proxies = DEVICE.split("static void sc_proxies(void) {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn('if (g_vk.hdr_metadata) PROXY(sc_set_hdr_metadata, "vkSetHdrMetadataEXT");', proxies)
+
         dev = DEVICE.split("static void create_device(void) {", 1)[1].split("static void create_swapchain(void) {", 1)[0]
         self.assertIn("bool fsr4_wanted = !legacy && !precompiling", dev)
         self.assertIn("bool fsr4_fp8_wanted = fsr4_wanted && g_vk.props.vendorID == 0x1002", dev)
         self.assertIn("if (fsr4_fp8_wanted && has_ext(ep, ne, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME))", dev)
         self.assertIn("if (fsr4_fp8_wanted && has_ext(ep, ne, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME))", dev)
-        self.assertIn("bool hdr_meta_ext = !precompiling && has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME);", dev)
+        self.assertIn("bool hdr_meta_ext = !precompiling && g_vk.hdr_requested && has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME);", dev)
+
+        sc = DEVICE.split("static void create_swapchain(void) {", 1)[1].split("static void create_swapchain_views(", 1)[0]
+        self.assertIn("g_vk.hdr_metadata ? &sc_set_hdr_metadata : NULL", sc)
 
 
 if __name__ == "__main__":

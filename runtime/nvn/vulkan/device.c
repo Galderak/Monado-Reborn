@@ -328,7 +328,7 @@ static void sc_proxies(void) {
     PROXY(sc_create, "vkCreateSwapchainKHR"); PROXY(sc_destroy, "vkDestroySwapchainKHR");
     PROXY(sc_images, "vkGetSwapchainImagesKHR"); PROXY(sc_acquire, "vkAcquireNextImageKHR");
     PROXY(sc_present, "vkQueuePresentKHR"); PROXY(sc_wait_idle, "vkDeviceWaitIdle");
-    PROXY(sc_set_hdr_metadata, "vkSetHdrMetadataEXT");
+    if (g_vk.hdr_metadata) PROXY(sc_set_hdr_metadata, "vkSetHdrMetadataEXT");
 #undef PROXY
 }
 
@@ -493,7 +493,10 @@ static void create_device(void) {
     }
 #endif
 #endif
-    bool hdr_meta_ext = !precompiling && has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME);
+    // [XCDE] GH-472 / GH-489: VK_EXT_hdr_metadata was the only device extension added between v21.0.0-pre2 and v21.0.0.
+    // Only request it when HDR is actually enabled at startup (never during --precompile or SDR) so injected Vulkan
+    // layers like older RTSS 7.3.5 do not crash inside nvoglv64.dll during vkCreateDevice on default SDR launches.
+    bool hdr_meta_ext = !precompiling && g_vk.hdr_requested && has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME);
     if (hdr_meta_ext && n_ext < 64) ext[n_ext++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
     bool eds3_ext = false;
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_have = {
@@ -1221,7 +1224,7 @@ static void create_swapchain(void) {
                                    PFN_vkAcquireNextImageKHR *acquire, PFN_vkQueuePresentKHR *present,
                                    PFN_vkSetHdrMetadataEXT *set_hdr_metadata);
         tmp_fg_install(&g_vk.swapchain, &ci, &sc_create, &sc_destroy, &sc_images, &sc_acquire, &sc_present,
-                       &sc_set_hdr_metadata);
+                       g_vk.hdr_metadata ? &sc_set_hdr_metadata : NULL);
     }
     g_vk.sc_format = sf.format;
     g_vk.sc_color_space = sf.colorSpace;
