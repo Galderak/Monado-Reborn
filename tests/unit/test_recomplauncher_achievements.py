@@ -183,7 +183,10 @@ class ManifestSettings(unittest.TestCase):
         self.assertIn('else if (!strcmp(k, "cheat_" #name)) g_settings.cheat_##name', parser)
         for key in sorted(self.written_keys()):
             cheat = re.fullmatch(r'cheat_(\w+?)(?:_percent)?', key)
-            if key.startswith('mod_'):
+            if key.startswith('ultra_'):
+                self.assertIn('ultra_parse(k, v)', parser)
+                self.assertIn('"'+key[6:]+'"', text('runtime/ultra_options.h'))
+            elif key.startswith('mod_'):
                 self.assertIn('!strncmp(k, "mod_", 4)', parser)
             elif cheat and cheat[1] in cheats:
                 continue

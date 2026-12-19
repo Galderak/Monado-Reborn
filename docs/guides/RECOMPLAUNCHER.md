@@ -10,7 +10,7 @@ variables and output formats. This page lists them so a change to one of those p
 | Part | Where | Notes |
 |---|---|---|
 | Easy Setup: the player's copy (folder or unencrypted `.nup`, build id checked) | `recomplauncher.json` `inputs` | No XCI/NSP: Monado never reads keys (Constitution art. II). |
-| Play: `--game <copy>` with `MONADO_DATA_ROOT={install}` | `start` | Windows `build/xcde.exe`; Linux the unpacked AppImage's `AppRun`, or `AppRun` from the tarball. |
+| Play: `--game <copy>` with `MONADO_DATA_ROOT={install}` | `start` | Windows `build/xcde_launcher.exe` starts and waits for `build/xcde.exe`; Linux the unpacked AppImage's `AppRun`, or `AppRun` from the tarball. |
 | Setup step: builds the game code, optionally precompiles the shaders | `prepare`, `tools/gamebuild/gamebuild.py` | Prints `progress <0..1> <text>` and `progress 1 Already built`, and `wrong-input game <reason>` for a copy it can't use (exit 2). |
 | Settings on the game's page | `config`, `settings`, `groups` | Edits `xcde.ini`. Grouped like Monado's own launcher; the Cheats and Troubleshooting groups and the finer graphics and HDR options sit behind Show Advanced Options. |
 | Quality preset | `settings` `gpu_preset` | Each preset choice writes every key that preset sets (`xcde_quality_apply`), so the row shows a preset only while all of them still match, else Custom (its first choice: the launcher falls back to the first). The unit test regenerates them from `quality_policy.h` and fails on drift. |
@@ -33,6 +33,28 @@ Check the manifest against the launcher's schema before a release:
 curl -sSL -o /tmp/rl-schema.json https://recomplauncher.com/schema/recomplauncher.json
 python3 -c "import json, jsonschema; jsonschema.Draft7Validator(json.load(open('/tmp/rl-schema.json'))).validate(json.load(open('recomplauncher.json')))"
 ```
+
+## Ultra Textures
+
+On the game's settings page, **Ultra Textures** defaults to **Off**. **Essential**
+includes main characters, character materials, interface and fonts. **Complete**
+adds world, NPCs, enemies, props and weapons. Choose **Custom** and **Show
+Advanced Options** to select any combination. Interface language follows the
+game by default. Choose a specific language or all languages to override it.
+Shared textures are included with every interface language.
+
+Play checks the selected components against the worker version, game path
+and interface language. With everything ready or enhancement off, Play goes
+straight to the game. Otherwise, choose Generate to approve the worker download
+and generation, or skip for this session. The unified worker reads extracted
+copies and uncompressed `.nup` files directly. Keep the window open until the
+job finishes or pause to save progress.
+
+Enable **Manage on next Play** to open the same window once for repairs,
+retries or removal. Off leaves generated files in `mods/` for reuse.
+The settings live in `xcde.ini`. Generation runs on Play because the launcher
+applies settings after the preparation step. Builds pinned to the older worker
+require an update before generation is available through RecompLauncher.
 
 ## Achievements (Recomp Achievements)
 

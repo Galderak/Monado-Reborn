@@ -16,8 +16,8 @@ flock -n 9 || fail "Another texture job is running."
 cancel="$cache/cancel"
 report="$mods/.xcde-hd-status"
 if [[ $action == ultra-* ]]; then
-    [[ $action =~ ^ultra-([1-9]|[1-5][0-9]|6[0-3])$ ]] || fail "Invalid Ultra selection."
-    [[ -d "$dump/romfs" && -f "$dump/exefs/main" ]] || fail "Select an extracted game first."
+    [[ $action =~ ^ultra-([1-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-6])$ ]] || fail "Invalid Ultra selection."
+    [[ $action == ultra-256 || -f "$dump" || ( -d "$dump/romfs" && -f "$dump/exefs/main" ) ]] || fail "Select an extracted game first."
     mkdir -p -- "$mods/.ultra-work"
     cancel="$mods/.ultra-work/stop"
     report="$mods/.ultra-work/status"
@@ -69,12 +69,12 @@ if ! verified "$bundle"; then
 fi
 [[ $action != generate && $action != ultra-* ]] || status "P|Preparing the verified upscaler..."
 tar -xzf "$bundle" --no-same-owner -C "$work" || fail "Could not unpack the upscaler. Check free disk space."
+export PATH="$work/bin:$PATH"
 if [[ $action == ultra-* ]]; then
     [[ ! -f "$cancel" ]] || { status "Ultra stopped."; exit 0; }
     "$work/build/ultra-python/bin/python3.13" -EsB "$work/tools/texture_pack/ultra_worker.py" "$dump" "$mods" --mask "${action#ultra-}"
     exit 0
 fi
-export PATH="$work/bin:$PATH"
 python="$work/runtime/bin/python3.13"
 if [[ $action == generate ]]; then
     [[ ! -f "$cache/cancel" ]] || { status "Download stopped. Click Upscale textures to retry."; exit 0; }

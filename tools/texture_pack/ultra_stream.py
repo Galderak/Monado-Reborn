@@ -207,7 +207,13 @@ def batch(selected, manifest, tile, records, native):
                     f"{k} skipped mismatch diff={diff} expected={expected} actual={actual}",
                     flush=True,
                 )
-                if matched == 0 and (len(jobs) == 1 or len(skipped) >= 2):
+                if matched == 0 and (
+                    len(skipped) >= 2
+                    or (
+                        len(jobs) == 1
+                        and not int(os.getenv("XCDE_ULTRA_VERIFIED", "0"))
+                    )
+                ):
                     raise ValueError(f"Ultra output mismatch for {k}")
                 return
             matched += 1

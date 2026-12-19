@@ -11,6 +11,7 @@
 #include "../platform.h"  // [XCDE] T275: rt_logf, the timestamped diagnostics log
 #include "../input_bind.h"
 #include "../settings.h"
+#include "../ultra_options.h"
 #include "../services/voice_subtitles.h"
 #include "../quality_policy.h"
 #include "ini_writer.h"
@@ -125,6 +126,10 @@ static int recomplauncher_icon_pack(const char *name) {
 }
 bool settings_mod_enabled(const char *name) {
     if (!name) return false;
+    if (getenv("RECOMPLAUNCHER") && !strncmp(name, "zzzzzzz-ultra-", 14)) {
+        for (int i = 0; i < 8; ++i)
+            if (!strcmp(name + 14, ultra_names[i])) return (ultra_mask() & (1 << i)) != 0;
+    }
     if (!strncmp(name, "icons_", 6)) {
         int pack = recomplauncher_icon_pack(name);
         if (pack >= 0) return pack != 0;
@@ -394,6 +399,7 @@ void settings_load(void) {
         else if (!strcmp(k, "text_swap")) g_settings.text_swap = atoi(v) != 0;
         else if (!strcmp(k, "textswap")) g_settings.textswap = atoi(v) != 0;
         else if (!strcmp(k, "textswap_notify")) g_settings.textswap_notify = atoi(v) != 0;
+        else if (ultra_parse(k, v)) {}
         else if (!strcmp(k, "mod_order")) mod_order_parse(v);
         else if (!strncmp(k, "mod_", 4)) mod_set(k + 4, atoi(v) != 0);
         else if (!strcmp(k, "button_icons")) {
@@ -541,6 +547,7 @@ void settings_save(void) {
     if (g_settings.fps) fprintf(f, "fps = %d\n", g_settings.fps); else fprintf(f, "fps = unlimited\n");
     fprintf(f, "fps_limiter = %s\n", xcde_fps_limiter_ini[xcde_fps_limiter_valid(g_settings.fps_limiter)]);
     fprintf(f, "language = %s\nlanguage2 = %s\ntext_swap = %d\ntextswap = %d\ntextswap_notify = %d\n", g_settings.language > 0 && g_settings.language < N_LANGUAGES ? g_language_codes[g_settings.language] : "auto", g_settings.language2 > 0 && g_settings.language2 < N_LANGUAGES ? g_language_codes[g_settings.language2] : "auto", 0, g_settings.textswap ? 1 : 0, g_settings.textswap_notify ? 1 : 0);  // [XCDE] swap latch is session-only (never persisted on)
+    ultra_write(f);
     if (g_mod_order_n > 0) {
         fprintf(f, "mod_order = ");
         for (int i = 0; i < g_mod_order_n; i++) fprintf(f, "%s%s", i ? "," : "", g_mod_order[i]);
