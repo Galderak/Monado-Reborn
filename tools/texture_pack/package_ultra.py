@@ -1,0 +1,226 @@
+"""Stage a fresh add-on from an explicit file list. Never copy a development build tree."""
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import tarfile
+from pathlib import Path
+
+from ultra_index import references
+
+ROOT = Path(__file__).resolve().parents[2]
+os.chdir(ROOT)
+NATIVE = Path("build/native-ultra")
+TOOLS = Path("tools/texture_pack")
+RELEASE = Path("build/release")
+
+
+def digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def copy(src, dst):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src, dst)
+    shutil.copymode(src, dst)
+
+
+def runtime(dest, win):
+    def ignore(folder, children):
+        return [
+            s
+            for s in children
+            if s
+            in (
+                "idlelib",
+                "mypy.ini",
+                "tkinter",
+                "turtledemo",
+                "__pycache__",
+                "tests",
+                "test",
+                "site-packages",
+                "bin",
+            )
+            or s.endswith((".pyc", ".pyo"))
+        ]
+
+    packages = Path("build/ultra-python") if win else NATIVE / "linux-wheels"
+    expected = {
+        "ispc_texcomp-1.0.1",
+        "numpy-2.5.5",
+        "opencv_python_headless-5.1.0.95",
+        "pillow-13.0.0",
+        "zstandard-0.26.0",
+    }
+    if {p.stem for p in packages.glob("*.dist-info")} != expected:
+        raise ValueError(f"Unexpected runtime packages in {packages}")
+    if any(p.is_symlink() for p in packages.rglob("*")):
+        raise ValueError(f"Unexpected link in {packages}")
+    if win:
+        shutil.copytree("build/ultra-python", dest, ignore=ignore)
+    else:
+        py = Path((NATIVE / "python-root").read_text().strip())
+        copy(py / "bin/python3.13", dest / "bin/python3.13")
+        copy(py / "lib/libpython3.13.so.1.0", dest / "lib/libpython3.13.so.1.0")
+        lib = dest / "lib/python3.13"
+        shutil.copytree(py / "lib/python3.13", lib, ignore=ignore)
+        shutil.copytree(NATIVE / "linux-wheels", lib / "site-packages", ignore=ignore)
+
+
+def stage(output, win):
+    addon = output
+    for name in [
+        "source.py",
+        "ultra_encode.py",
+        "ultra_worker.py",
+        "ultra_index.py",
+        "ultra_stream.py",
+    ]:
+        copy(TOOLS / name, addon / TOOLS / name)
+    copy(TOOLS / "ULTRA.txt", addon / "ULTRA.txt")
+    for src, name in [
+        ("LICENSE", "Monado"),
+        ("NOTICE.md", "NOTICE"),
+        ("third_party/imgui/LICENSE.txt", "ImGui"),
+        (NATIVE / "upstream/LICENSE", "Real-ESRGAN"),
+        (NATIVE / "upstream/src/ncnn/LICENSE.txt", "ncnn"),
+        (NATIVE / "upstream/src/ncnn/glslang/LICENSE.txt", "glslang"),
+        (NATIVE / "bc7enc/LICENSE", "bc7enc"),
+        ("/usr/share/licenses/spdx/CC-BY-NC-SA-4.0.txt", "UltraSharp"),
+        ("/usr/share/licenses/gcc/RUNTIME.LIBRARY.EXCEPTION", "GCC-exception"),
+        ("/usr/share/licenses/spdx/GPL-3.0-only.txt", "GPL-3"),
+    ]:
+        copy(src, addon / "licenses" / (name + ".txt"))
+    packages = Path("build/ultra-python") if win else NATIVE / "linux-wheels"
+    expected = {
+        "ispc_texcomp-1.0.1",
+        "numpy-2.5.5",
+        "opencv_python_headless-5.1.0.95",
+        "pillow-13.0.0",
+        "zstandard-0.26.0",
+    }
+    if {p.stem for p in packages.glob("*.dist-info")} != expected:
+        raise ValueError(f"Unexpected runtime packages in {packages}")
+    if any(p.is_symlink() for p in packages.rglob("*")):
+        raise ValueError(f"Unexpected link in {packages}")
+    if win:
+        shutil.copytree(
+            "/usr/share/licenses/mingw-w64-winpthreads", addon / "licenses/mingw"
+        )
+        copy(
+            "/usr/share/licenses/spdx/Zlib.txt"
+            if Path("/usr/share/licenses/spdx/Zlib.txt").exists()
+            else "/usr/share/licenses/zlib-ng/LICENSE.md",
+            addon / "licenses/zlib.txt",
+        )
+    for name in (
+        ["ultra-vulkan.exe", "ultra-bc7.dll"]
+        if win
+        else ["ultra-vulkan", "ultra-bc7.so"]
+    ):
+        copy(NATIVE / name, addon / NATIVE / name)
+    codec = "texture_codec.dll" if win else "build/linux/texture_codec.so"
+    copy(codec, addon / codec)
+    for suffix, expected in [
+        ("bin", "fb3e279d40d4cddb44db4e684d59e68d0aa39852c8cc14dc3f23ccc7e6eee9c1"),
+        ("param", "0136ca83686809a8f17f7111f11b951e8db93610e24b7f4137c9ffe4dbc4a806"),
+    ]:
+        model = Path("build/expansion/models/ultrasharp-4x." + suffix)
+        if digest(model) != expected:
+            raise ValueError(f"Unexpected model {model}")
+        copy(model, addon / model)
+    checks = references(*json.loads(Path("build/area/catalog.json").read_text()))
+    if tuple(map(len, checks)) != (6092, 4444):
+        raise ValueError("Incomplete release reference set")
+    versions = addon / "build/area/versions.json"
+    versions.parent.mkdir(parents=True)
+    versions.write_text(json.dumps(checks, sort_keys=True))
+    runtime(addon / "build/ultra-python", win)
+    subprocess.run(
+        [sys.executable, "tools/package/package_guard.py", output], check=True
+    )
+    for f in output.rglob("*"):
+        if f.is_symlink() or f.name.lower().endswith(
+            (
+                ".dds",
+                ".zst",
+                ".sav",
+                ".wismt",
+                ".wismda",
+                ".wismhd",
+                ".bmp",
+                ".png",
+                ".jpg",
+                ".wimdo",
+                ".bfnt",
+                ".log",
+                ".ini",
+                "catalog.json",
+                "pack.json",
+            )
+        ):
+            raise ValueError(f"Unexpected content {f}")
+
+
+def package(platform):
+    RELEASE.mkdir(parents=True, exist_ok=True)
+    archive = RELEASE / f"monado-ultra-{platform}-x86_64.tar.gz"
+    with tempfile.TemporaryDirectory(dir=RELEASE) as tmp:
+        root = Path(tmp) / "stage"
+        stage(root, platform == "windows")
+        candidate = Path(tmp) / archive.name
+        subprocess.run(
+            [
+                "tar",
+                "--sort=name",
+                "--mtime=@0",
+                "--owner=0",
+                "--group=0",
+                "--numeric-owner",
+                "-czf",
+                candidate,
+                "-C",
+                root,
+                ".",
+            ],
+            check=True,
+        )
+        with tarfile.open(candidate) as tar:
+            for member in tar:
+                if not (member.isfile() or member.isdir()):
+                    raise ValueError(member.name)
+        candidate.replace(archive)
+        checksum = digest(archive)
+        archive.with_suffix(".gz.sha256").write_text(f"{checksum}  {archive.name}\n")
+        print(archive, archive.stat().st_size)
+        return archive.name, checksum, archive.stat().st_size
+
+
+if __name__ == "__main__":
+    tag = sys.argv[1]
+    import re
+
+    if not re.fullmatch(r"monado-ultra-v[0-9]+", tag):
+        raise SystemExit("Pass a new worker release tag, e.g. monado-ultra-v1")
+    lines = [
+        "// Generated by package_ultra.py. Publish these assets before enabling Ultra.",
+        "#ifdef _WIN32",
+    ]
+    for platform in ["windows", "linux"]:
+        name, checksum, size = package(platform)
+        url = f"https://github.com/Ivanprestef2/Monado-Reborn/releases/download/{tag}/{name}"
+        lines.extend(
+            [
+                f'static constexpr char ultra_url[] = "{url}";',
+                f'static constexpr char ultra_sha[] = "{checksum}";',
+                f'static constexpr char ultra_bytes[] = "{size}";',
+                "#else" if platform == "windows" else "#endif",
+            ]
+        )
+    Path("tools/launcher/ultra_release.h").write_text("\n".join(lines) + "\n")

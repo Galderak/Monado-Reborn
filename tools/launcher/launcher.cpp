@@ -1001,7 +1001,17 @@ static void dump_poll() {
     g_status = T("Game dump selected and saved to xcde.ini.");
 }
 
+#if defined(__linux__) || defined(_WIN32)
+static bool ultra_locked();
+static bool ultra_starting();
+#endif
 static void launch_game_process() {
+#if defined(__linux__) || defined(_WIN32)
+    if (ultra_starting() || ultra_locked()) {
+        g_status = "Stop Ultra generation in Mods before playing, or wait for it to finish.";
+        return;
+    }
+#endif
     apply_env();  // [XCDE] the variables from the Diagnostics tab (xcde_env.ini); the game inherits them
     std::string dump_arg = effective_dump_arg();
 #ifdef _WIN32
@@ -2881,10 +2891,12 @@ static void sync_mod_order() {
 
 #if defined(__linux__) || defined(_WIN32)
 #ifdef _WIN32
+#include "ultra_release.h"
 #include "texture_release_windows.h"
 #include "texture_windows.h"
 using TextureJob = HANDLE;
 #else
+#include "ultra_release.h"
 #include "texture_release.h"
 #include "texture_bootstrap.h"
 #include <dlfcn.h>
@@ -2915,9 +2927,18 @@ static void enable_new_pack() {
     }
 }
 
+#if defined(__linux__) || defined(_WIN32)
+static void texture_command(const char *file, bool clear);
+static TextureJob texture_worker(const char *action);
+#include "ultra_controls.h"
+static bool ultra_starting() { return ultra_pid != 0; }
+#endif
 static void texture_poll() {
     if (SDL_GetTicks() < g_texture_next_poll) return;
     g_texture_next_poll = SDL_GetTicks() + 500;
+#if defined(__linux__) || defined(_WIN32)
+    ultra_poll();
+#endif
     if (g_texture_job) {
 #ifdef _WIN32
         DWORD status = 1;
@@ -2963,15 +2984,18 @@ static void texture_poll() {
 
 static TextureJob texture_worker(const char *action) {
     SDL_CreateDirectory(path("build").c_str());
+    const bool ultra = !strncmp(action, "ultra-", 6);
+    auto cache = path(ultra ? "build/ultra-cache" : "build/upscaler");
+    auto log = path(ultra ? "build/ultra.log" : "build/texture-pack.log");
 #ifdef _WIN32
-    return texture_win::start(action, effective_dump_dir(), path("mods"), path("build/upscaler"), path("build/texture-pack.log"));
+    return texture_win::start(action, effective_dump_dir(), path("mods"), cache, log);
 #else
     // Use the host shell and curl, even when running from an AppImage.
     return spawn_logged({"/usr/bin/env", "-u", "LD_LIBRARY_PATH", "-u", "BASH_ENV",
                          "/bin/bash", "-c", texture_bootstrap, "xcde-upscaler", action,
-                         effective_dump_dir(), path("mods"), path("build/upscaler"),
-                         texture_url, texture_sha, texture_bytes},
-                        path("build/texture-pack.log"), true);
+                         effective_dump_dir(), path("mods"), cache,
+                         ultra ? ultra_url : texture_url, ultra ? ultra_sha : texture_sha,
+                         ultra ? ultra_bytes : texture_bytes}, log, true);
 #endif
 }
 
@@ -3058,6 +3082,14 @@ static void texture_controls() {
 #endif
         if (busy) g_texture_progress = read_line(path("mods/.xcde-hd-status"));
     }
+#if defined(__linux__) || defined(_WIN32)
+    if (ultra_on_demand || exists("build/ultra/ULTRA.txt") ||
+        (exists("build/area/catalog.json") && exists("tools/texture_pack/ultra_worker.py"))) {
+        ultra_controls(g_texture_job || busy);
+        if (ultra_busy) return;
+        if (!g_texture_job && !busy && !ImGui::CollapsingHeader("Fitted texture generator")) return;
+    }
+#endif
     if (g_texture_job || busy) {
         // The worker prefixes measured progress in thousandths. Preflight
         // and older workers supply only a human-readable status line.
@@ -3171,7 +3203,16 @@ static void tab_mods() {
         if (ImGui::SmallButton("v")) { std::swap(g_mods[idx], g_mods[visible[vi + 1]]); sync_mod_order(); ImGui::EndDisabled(); ImGui::PopID(); break; }
         ImGui::EndDisabled();
         ImGui::SameLine();
-        if (ImGui::Checkbox(m.name.c_str(), &m.on)) { g_mod_dirty = true; g_conflicts_dirty = true; }
+        const char *label = m.name.c_str();
+#if defined(__linux__) || defined(_WIN32)
+        if (m.name == "zzzzzzz-ultra-characters") label = "Ultra / Main characters";
+        if (m.name == "zzzzzzz-ultra-world") label = "Ultra / World";
+        if (m.name == "zzzzzzz-ultra-npcs") label = "Ultra / NPCs";
+        if (m.name == "zzzzzzz-ultra-enemies") label = "Ultra / Enemies";
+        if (m.name == "zzzzzzz-ultra-props") label = "Ultra / Props";
+        if (m.name == "zzzzzzz-ultra-weapons") label = "Ultra / Weapons";
+#endif
+        if (ImGui::Checkbox(label, &m.on)) { g_mod_dirty = true; g_conflicts_dirty = true; }
         if (m.on) {
             int nconf = 0, lost = 0;
             xcde_mod_conflict_counts(g_mod_conflicts, m.name, &nconf, &lost);

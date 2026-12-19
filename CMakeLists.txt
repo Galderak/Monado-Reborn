@@ -468,6 +468,10 @@ endif()
 
 # ---- the launcher ----
 add_executable(monado_launcher ${LAUNCHER_SOURCES})
+option(MONADO_ULTRA "Enable the separately published Ultra texture worker" OFF)
+if(MONADO_ULTRA)
+  target_compile_definitions(monado_launcher PRIVATE MONADO_ULTRA=1)
+endif()
 set_target_properties(monado_launcher PROPERTIES OUTPUT_NAME ${LAUNCHER_NAME} RUNTIME_OUTPUT_DIRECTORY "${OUT}")
 target_compile_options(monado_launcher PRIVATE ${LAUNCHER_FLAGS})
 set_source_files_properties(${IMGUI}/imgui.cpp ${IMGUI}/imgui_draw.cpp ${IMGUI}/imgui_tables.cpp ${IMGUI}/imgui_widgets.cpp
