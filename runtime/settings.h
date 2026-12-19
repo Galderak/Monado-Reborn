@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "grass_lod.h"
+#include "hdr_grading.h"
 #include "autosave_history.h"
 #include "graphics_options.h"
 #include "fps_limiter.h"
@@ -150,7 +151,10 @@ typedef struct {
     int hdr_paper_white_nits;
     bool hdr_visions_paper_white;
     int hdr_saturation_percent;
+    int hdr_hue_percent;
+    int hdr_blowout_percent;
     int hdr_gamma_percent;
+    HdrGrading hdr_grading;
     // [XCDE] Optional gameplay cheats (ported from Monado II; runtime/cheats_options.h): each off by default, live from F1.
     bool cheats_enabled;  // [XCDE] master switch for every cheat below (xcde.ini cheats_enabled, off by default): off = no cheat is active, no F1 Cheats tab, launcher greys them out; the configured values are kept
     bool cheat_damage_dealt, cheat_damage_received, cheat_exp, cheat_ap, cheat_sp, cheat_gold, cheat_enemy_health, cheat_party_affinity;
