@@ -80,6 +80,27 @@ class PeImports(unittest.TestCase):
         self.assertEqual(sorted(found), ['liba.dll', 'libb.dll'])
         self.assertEqual(missing, [])
 
+    def test_staged_vulkan_loader_is_opt_in(self):
+        loader = self.w('Vulkan-1.DLL', make_pe(['loader-only.dll']))
+        runtime = self.w('SDL3.dll', make_pe(['vulkan-1.dll']))
+        out = os.path.join(self.d.name, 'out')
+        skip = {'vulkan-1.dll'}
+        staged = mp.staged_dlls(self.d.name, out, skip)
+        self.assertEqual(staged, [runtime])
+        self.assertEqual(mp.collect_dlls(staged, [self.d.name], skip), ({}, []))
+        self.assertCountEqual(mp.staged_dlls(self.d.name, out, set()), [runtime, loader])
+
+    def test_reused_destination_cannot_silently_keep_old_loader(self):
+        for folder in ('out', 'out/build'):
+            with self.subTest(folder=folder):
+                os.makedirs(os.path.join(self.d.name, folder), exist_ok=True)
+                loader = self.w(os.path.join(folder, 'VULKAN-1.dll'), make_pe([]))
+                out = os.path.join(self.d.name, 'out')
+                with self.assertRaisesRegex(SystemExit, 'system Vulkan loader'):
+                    mp.staged_dlls(self.d.name, out, {'vulkan-1.dll'})
+                self.assertEqual(mp.staged_dlls(self.d.name, out, set()), [])
+                os.remove(loader)
+
     def test_reports_missing(self):
         exe = self.w('game.exe', make_pe(['nowhere-1.dll']))
         found, missing = mp.collect_dlls([exe], [self.d.name], set())
