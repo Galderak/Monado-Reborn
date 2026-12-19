@@ -23,6 +23,7 @@
 #include "../../ui/menu.h"
 #include "vk.h"
 #include "temporal.h"
+#include "fsr4.h"
 #include "../../render_policy.h"
 #include "../../native_intervals.h"
 #include "gpu_probe.h"
@@ -253,12 +254,8 @@ bool vk_amd_igpu_vendor_driver(void) {
 // then shows the policy's pick, and the restart it asks for checks it.
 static int auto_upscaler(bool verify) {
     extern bool dlss_available(void);
-#if defined(__linux__) || defined(_WIN32)
-    extern bool fsr4_device_ok, fsr4_fp8_ok;
-    extern bool fsr4_available(void);
-#else
+#if !defined(__linux__) && !defined(_WIN32)
     const bool fsr4_device_ok = false, fsr4_fp8_ok = false;
-#define fsr4_available() false
 #endif
     VkDeviceSize vram = 0;
     for (uint32_t i = 0; i < g_vk.memory_props.memoryHeapCount; i++)
@@ -448,6 +445,9 @@ static void create_device(void) {
     bool fsr4_wanted = !legacy && !precompiling &&
                        (g_settings.upscaler == UPSCALE_FSR4_LITE ||
                         (g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && g_vk.props.vendorID != 0x10de));
+    g_vk.fsr4_deferred = !legacy && !precompiling && !fsr4_wanted &&
+        (has_ext(ep, ne, VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME) ||
+         has_ext(ep, ne, VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME));
     bool fsr4_fp8_wanted = fsr4_wanted && g_vk.props.vendorID == 0x1002 &&
                            g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
     VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR fsr4_deriv = {
@@ -493,11 +493,10 @@ static void create_device(void) {
     }
 #endif
 #endif
-    // [XCDE] GH-472 / GH-489: VK_EXT_hdr_metadata was the only device extension added between v21.0.0-pre2 and v21.0.0.
-    // Only request it when HDR is actually enabled at startup (never during --precompile or SDR) so injected Vulkan
-    // layers like older RTSS 7.3.5 do not crash inside nvoglv64.dll during vkCreateDevice on default SDR launches.
-    bool hdr_meta_ext = !precompiling && g_vk.hdr_requested && has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME);
-    if (hdr_meta_ext && n_ext < 64) ext[n_ext++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
+    // F1 can switch an SDR swapchain to HDR without recreating the device.
+    // Enable optional display metadata up front for gameplay only.
+    bool hdr_meta_ext = !precompiling && n_ext < 64 && has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME);
+    if (hdr_meta_ext) ext[n_ext++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
     bool eds3_ext = false;
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_have = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
@@ -2490,6 +2489,11 @@ void ui_window_init(void) {
         g_upscaler_auto_choice = auto_upscaler(g_settings.upscaler_auto);
         if (g_settings.upscaler_auto) {
             g_settings.upscaler = g_upscaler_auto_choice;
+        } else if (g_settings.upscaler == UPSCALE_FSR4_LITE) {
+            if (!fsr4_available()) {
+                g_settings.upscaler = tmp_fsr3_available() ? UPSCALE_FSR3 : UPSCALE_FSR1;
+                LOG("[upscaler] FSR 4 Lite unavailable, using %s\n", xcde_upscaler_name(g_settings.upscaler));
+            }
         } else if (g_settings.upscaler == UPSCALE_DLSS) {
             extern bool dlss_available(void);
             if (!dlss_available()) g_settings.upscaler = UPSCALE_FSR1;

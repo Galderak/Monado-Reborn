@@ -540,5 +540,24 @@ int main(int argc, char **argv) {
     memset(data, 0, sizeof data);
     assert(fread(data, 1, sizeof data - 1, f)); fclose(f);
     assert(strstr(data, "overflow_inventory_stash = 1\n"));
+    set_env("RECOMPLAUNCHER", "1");
+    f = fopen(argv[1], "w"); assert(f);
+    fputs("ultra_preset = essential\nmod_zzzzzzz-ultra-world = 1\nupscaler = auto\n", f); fclose(f);
+    settings_load();
+    assert(!settings_mod_enabled("zzzzzzz-ultra-world"));
+    settings_mod_set("zzzzzzz-ultra-world", true);
+    settings_mod_set("zzzzzzz-ultra-interface", false);
+    g_settings.fsr4_on_restart = true;
+    settings_save();
+    assert(g_settings.upscaler_auto);
+    settings_load();
+    assert(!g_settings.fsr4_on_restart && !g_settings.upscaler_auto && g_settings.upscaler == UPSCALE_FSR4_LITE);
+    assert(settings_mod_enabled("zzzzzzz-ultra-world") && !settings_mod_enabled("zzzzzzz-ultra-interface"));
+    assert(settings_mod_enabled("zzzzzzz-ultra-characters") && settings_mod_enabled("zzzzzzz-ultra-materials"));
+    assert(!settings_mod_enabled("zzzzzzz-ultra-weapons"));
+    g_settings.fsr4_on_restart = true;
+    xcde_quality_apply(&g_settings, QUALITY_BALANCED);
+    assert(!g_settings.fsr4_on_restart);
+    set_env("RECOMPLAUNCHER", NULL);
     assert(!remove(argv[1])); puts("settings round-trip: stable GPU ID, policies, 1.5x, window size, unknown keys and default reset OK"); return 0;
 }

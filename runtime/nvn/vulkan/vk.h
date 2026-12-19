@@ -77,6 +77,7 @@ typedef struct {
     VkFormat sc_format;
     VkColorSpaceKHR sc_color_space;
     bool hdr_requested, hdr_colorspace, hdr_output, hdr_metadata;
+    bool fsr4_deferred; // optional extensions skipped at device creation
     VkExtent2D sc_extent;
     uint32_t sc_count;
     VkImage sc_images[8];

@@ -36,9 +36,7 @@ static bool ultra_ready() {
 static constexpr const char *ultra_labels[] = {"Main characters", "World", "NPCs", "Enemies", "Props", "Weapons", "Interface & fonts", "Character materials"};
 
 static int ultra_index(const std::string &name) {
-    for (int i = 0; i < 8; ++i)
-        if (name == std::string("zzzzzzz-ultra-") + ultra_names[i]) return i;
-    return -1;
+    return ultra_component_index(name.c_str());
 }
 
 static int ultra_saved(const char *file, int fallback = 0) {
@@ -267,15 +265,23 @@ static void ultra_controls(bool other_busy) {
     if (unified && installed && ImGui::CollapsingHeader("Installed  /  Manage components")) {
         ImGui::PushID("installed");
         ImGui::TextWrapped("Ultra loads after other mods and takes priority where files overlap.");
+        auto changed = [&](int bits, bool on) {
+            if (!preflight_dump.empty()) {
+                ultra_set_components(bits, on);
+                mask = ultra_mask();
+                preset = ultra_preset - 1;
+            }
+            sync_mod_order();
+        };
         bool enabled = false;
         for (auto &m : g_mods) if (m.present && ultra_index(m.name) >= 0) enabled |= m.on;
         if (ImGui::Checkbox("Enable Ultra Textures", &enabled)) {
             for (auto &m : g_mods) if (m.present && ultra_index(m.name) >= 0) m.on = enabled;
-            sync_mod_order();
+            changed(installed, enabled);
         }
         for (auto &m : g_mods) {
             int i = ultra_index(m.name);
-            if (m.present && i >= 0 && ImGui::Checkbox(ultra_labels[i], &m.on)) sync_mod_order();
+            if (m.present && i >= 0 && ImGui::Checkbox(ultra_labels[i], &m.on)) changed(1 << i, m.on);
         }
         ImGui::BeginDisabled(!valid);
         if (ImGui::Button("Repair")) request = installed;

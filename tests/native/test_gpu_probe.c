@@ -4,6 +4,11 @@
 #include "../../runtime/nvn/vulkan/dispatch.h"
 static uint32_t api = VK_API_VERSION_1_2;
 static int extensions = 1, features = 1, present_ok = 1, missing_proc;
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice dev, VkPhysicalDeviceMemoryProperties *p) {
+    (void)dev;
+    *p = (VkPhysicalDeviceMemoryProperties){.memoryHeapCount = 3, .memoryHeaps = {
+        {8ull << 30, 0}, {2ull << 30, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT}, {1ull << 30, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT}}};
+}
 VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(VkPhysicalDevice dev, VkPhysicalDeviceProperties2 *p) {
     (void)dev; p->properties.apiVersion = api; p->properties.deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
     strcpy(p->properties.deviceName, "Fake Intel");
@@ -41,6 +46,7 @@ int main(void) {
     XcdeGpu g; XcdeVkDispatch dispatch;
     VkSurfaceKHR surface = (VkSurfaceKHR)(uintptr_t)1;
     assert(xcde_gpu_probe(VK_NULL_HANDLE, surface, 0, &g) && g.info.usable);
+    assert(g.info.vram_mb == 2048);
     api = VK_API_VERSION_1_1; assert(!xcde_gpu_probe(VK_NULL_HANDLE, surface, 0, &g)); api = VK_API_VERSION_1_2;
     assert(!strcmp(g.info.uuid, "42424242424242424242424242424242"));
     assert(xcde_vk_dispatch_load(&dispatch, VK_NULL_HANDLE, api, get_proc));

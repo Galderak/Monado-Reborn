@@ -97,6 +97,7 @@ typedef struct {
     int fps_overlay_style; // GitHub #39: FPS_OVERLAY_DETAILED (default) or FPS_OVERLAY_SIMPLE (xcde.ini fps_overlay_style)
     int fps_overlay_scale; // GitHub #147: overlay size in % (0 = 100; runtime/perf_overlay_opts.h)
     int fps_overlay_pos;   // GitHub #147: PERF_POS_* corner (xcde.ini fps_overlay_position)
+    bool fsr4_on_restart; // save the requested mode without disabling the active upscaler
     bool upscaler_auto;   // T257: by GPU (runtime/upscaler_policy.h): DLSS on RTX, FSR 4 on RDNA 2-4 / Arc, FSR 3 on iGPUs and low end
     int vulkan_api;       // T256: 0 automatic, 12/13/14 requested backend route (restart)
     int fps;  // [XCDE] frame rate target: 30 (the game's own), 60, 120, 144..., custom 15..1000, 0 = unlimited (runtime/hle/framepace.c)

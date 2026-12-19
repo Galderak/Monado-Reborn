@@ -4,6 +4,7 @@ import http.server
 import json
 import os
 import ssl
+import sys
 import subprocess
 import tempfile
 import threading
@@ -86,10 +87,20 @@ with tempfile.TemporaryDirectory(dir=root / "build", prefix="Ultra worker ") as 
         proc = subprocess.run(cmd, env=env, check=False)
         assert (proc.returncode == 0) == success, proc.returncode
 
-    run("ultra-64", success=False)
+    run("ultra-257", success=False)
     assert not calls
-    run(pin="0" * 64, success=False)
+    run("ultra-256", pin="0" * 64, success=False)
     assert not list(cache.glob("*.tar.gz"))
+    if "--smoke" in sys.argv:
+        # Exercise the v2 mask range and the actual bundled interpreter without a dump.
+        run("ultra-256")
+        server.shutdown()
+        server.server_close()
+        assert len(calls) == 2
+        run("ultra-256")
+        assert (work / "status").read_text().startswith("Ultra uninstalled.")
+        print("Passed bad selection, bad digest, HTTPS download and offline uninstall")
+        sys.exit(0)
     catalog = root / "build/area/catalog.json"
     (work / "catalog.json").write_bytes(catalog.read_bytes())
     folder = work / "weapons"

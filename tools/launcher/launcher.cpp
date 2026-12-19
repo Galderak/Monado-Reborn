@@ -565,6 +565,7 @@ static void env_prune() {
     g.nenv = n;
 }
 
+static bool first_run;
 static void load() {
     g.nenv = 0;
     load_env();
@@ -579,7 +580,7 @@ static void load() {
     for (int i = 0; i < NPAD; i++) g.pad[i] = k_def_pad[i];
     for (int i = 0; i < NACT; i++) g.key[i] = k_def_key[i], g.key2[i] = k_def_key2[i];
     FILE *f = xcde_utf8_fopen(path("xcde.ini").c_str(), "r");
-    if (!f) { g.ui_lang = xcde_ui_lang_detect(); return; }  // (first run: follow the OS language)
+    if (!f) { first_run = errno == ENOENT; g.ui_lang = xcde_ui_lang_detect(); return; }  // (first run: follow the OS language)
     bool saw_launcher_lang = false;
     bool saw_cheats_enabled = false;  // [XCDE] master switch key present? (absent + cheats configured = pre-switch ini: see below)
     int layout = 1;  // (bind_layout: an older file's keyboard lines are the old layout - the new defaults replace them)
@@ -2797,6 +2798,12 @@ static void scan_mods() {
     }
 #if defined(__linux__) || defined(_WIN32)
     if (ultra_unified()) {
+        if (!preflight_dump.empty()) {
+            for (Mod &mod : found) {
+                int i = ultra_index(mod.name);
+                if (i >= 0) mod.on = (ultra_mask() & (1 << i)) != 0;
+            }
+        }
         // Keep generated components together after other mods, including legacy bases.
         auto ordinary = [](const Mod &m) { return ultra_index(m.name) < 0; };
         if (!std::is_partitioned(found.begin(), found.end(), ordinary)) {
@@ -3573,7 +3580,7 @@ static int launcher_main(int argc, char **argv) {
         preflight_manage = ultra_manage != 0;
         if (!preflight_manage && !ultra_locked() && (!ultra_mask() || ultra_ready())) return 0;
         scan_mods();
-    } else if (!shot) enable_new_pack();
+    } else if (!shot && !first_run) enable_new_pack();
 #endif
     if (preflight_dump.empty()) check_game_version();  // [XCDE] GitHub #18: refuse launching on another game version's files
     if (!shot && !force_launcher && g.skip_launcher && dump_is_valid(effective_dump_dir()) && have_game_exe() &&
@@ -3591,6 +3598,23 @@ static int launcher_main(int argc, char **argv) {
         llog("SDL_Init with gamepads failed (%s): video only", SDL_GetError());
         if (!SDL_Init(SDL_INIT_VIDEO)) return fail("Could not start SDL (video).");
     }
+    // Play writes xcde.ini before the runtime can detect a first launch.
+    if (first_run && !shot && preflight_dump.empty()) {
+        ensure_adapters();
+        const auto *gpu = xcde_gpu_preference(adapters, adapter_count, g.gpu_uuid, g.gpu_index);
+        if (gpu) {
+            Settings initial = quality_settings();
+            int pick = xcde_quality_default_for_hw(gpu->type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
+                                                   SDL_GetSystemRAM(), gpu->vram_mb);
+            if (pick != QUALITY_BALANCED) {
+                xcde_quality_apply(&initial, pick);
+                quality_from_settings(initial);
+            }
+        }
+    }
+#if defined(__linux__) || defined(_WIN32)
+    if (first_run && !shot && preflight_dump.empty()) enable_new_pack();
+#endif
     SDL_Window *win = SDL_CreateWindow("Monado - Launcher", 1100, 820, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!win) return fail("Could not create the launcher window.");
     if (!preflight_dump.empty() && env_u8("RECOMPLAUNCHER_MODE") == "bigpicture")

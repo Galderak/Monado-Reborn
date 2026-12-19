@@ -12,6 +12,8 @@ root = Path(__file__).resolve().parents[2]
 
 def pins():
     header = (root / "tools/launcher/ultra_release.h").read_text()
+    if "#define MONADO_ULTRA_UNIFIED 1" not in header.splitlines():
+        raise ValueError("RecompLauncher requires unified Ultra worker pins")
     values = re.findall(r'ultra_(?:url|sha|bytes)\[\] = "([^"]+)"', header)
     if len(values) != 6:
         raise ValueError("Missing Ultra worker pins")
