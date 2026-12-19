@@ -61,6 +61,8 @@ BINDINGS_C = r'''
 #include <stdio.h>
 #include <string.h>
 #include "input_bind.h"
+#include "settings.h"
+Settings g_settings = {0};
 int input_pad_family(void) { return 0; }
 int input_face_label_button(int i) { return i; }
 void rt_logf(const char *fmt, ...) { (void)fmt; }
