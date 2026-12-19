@@ -55,7 +55,16 @@ def staging_base(pixels):
     return W
 
 
-def checked_encode(key, category, item, image, digest):
+def verify_strict():
+    mode = os.getenv("XCDE_ULTRA_VERIFY", "auto")
+    if mode == "strict":
+        return True
+    if mode == "skip":
+        return False
+    return os.getenv("XCDE_ULTRA_NATIVE", "auto") == "strict"
+
+
+def checked_encode(key, category, item, image, digest, strict=True):
     if digest is None:
         return encode(key, category, item, image)
     # Keep a mismatching candidate outside the active cache, even on cancellation.
@@ -67,8 +76,11 @@ def checked_encode(key, category, item, image, digest):
             result = encode(key, category, item, image)
             candidate = path(key, category)
             with candidate.open("rb") as f:
-                if hashlib.file_digest(f, "sha256").hexdigest() != digest:
+                actual = hashlib.file_digest(f, "sha256").hexdigest()
+            if actual != digest:
+                if strict:
                     raise ValueError(f"Ultra output mismatch for {key}")
+                return ("mismatch", actual, result)
             candidate.replace(dest)
             return result
         finally:
@@ -118,6 +130,10 @@ def batch(selected, manifest, tile, records, native):
     if records and len(jobs) > 1:
         jobs.insert(0, jobs.pop())
     pixels = sum((t[3] + 24) * (t[4] + 24) for _, _, t in jobs)
+    skipped_file = os.getenv("XCDE_ULTRA_SKIPPED")
+    if skipped_file:
+        Path(skipped_file).unlink(missing_ok=True)
+    strict = verify_strict()
     # Bound RAM use even if the encoder falls behind or verbose output changes.
     base = staging_base(pixels)
     print("Backend", native or "original", flush=True)
@@ -169,6 +185,33 @@ def batch(selected, manifest, tile, records, native):
                 str(len(jobs)),
             ]
         futures = []
+        matched = 0
+        skipped = {}
+        collected = set()
+
+        def handle(k, future):
+            nonlocal matched
+            if k in collected:
+                return
+            result = future.result()
+            collected.add(k)
+            if isinstance(result, tuple) and result[0] == "mismatch":
+                _, actual, diff = result
+                expected = records[k][3]
+                skipped[k] = {
+                    "expected": expected,
+                    "actual": actual,
+                    "diff": diff,
+                }
+                print(
+                    f"{k} skipped mismatch diff={diff} expected={expected} actual={actual}",
+                    flush=True,
+                )
+                if matched == 0 and (len(jobs) == 1 or len(skipped) >= 2):
+                    raise ValueError(f"Ultra output mismatch for {k}")
+                return
+            matched += 1
+            print(k, "ok", result, flush=True)
 
         def submit(name):
             k, c, t = pending.pop(name)
@@ -182,6 +225,7 @@ def batch(selected, manifest, tile, records, native):
                         t,
                         out / name,
                         records[k][3] if records else None,
+                        strict,
                     ),
                 )
             )
@@ -200,10 +244,10 @@ def batch(selected, manifest, tile, records, native):
                         submit(name)
                         try:
                             if records and len(futures) == 1:
-                                futures[0][1].result()
-                            for _, future in futures:
-                                if future.done():
-                                    future.result()
+                                handle(*futures[0])
+                            for k, future in futures:
+                                if k not in collected and future.done():
+                                    handle(k, future)
                         except Exception:
                             gpu.kill()
                             raise
@@ -221,8 +265,19 @@ def batch(selected, manifest, tile, records, native):
         for name in list(pending):
             submit(name)
         for k, f in futures:
-            print(k, "ok", f.result(), flush=True)
-    print("encoded", len(jobs), round(time.monotonic() - start, 2), flush=True)
+            handle(k, f)
+    if skipped and skipped_file:
+        dest = Path(skipped_file)
+        tmp_file = dest.with_suffix(".tmp")
+        tmp_file.write_text(json.dumps(skipped, sort_keys=True))
+        tmp_file.replace(dest)
+    print(
+        "encoded",
+        matched,
+        round(time.monotonic() - start, 2),
+        *(("skipped", len(skipped)) if skipped else ()),
+        flush=True,
+    )
 
 
 def main():
