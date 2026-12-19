@@ -13,19 +13,19 @@ root = Path(__file__).resolve().parents[2]
 win = "--wine" in sys.argv
 platform = "windows" if win else "linux"
 archive = root / f"build/release/monado-ultra-{platform}-x86_64.tar.gz"
-catalog, aliases = json.loads((root / "build/area/catalog.json").read_text())
+
 with tempfile.TemporaryDirectory(prefix="Ultra test ", dir=root / "build") as tmp:
     dest = Path(tmp)
     subprocess.run(["tar", "-xzf", archive, "-C", dest], check=True)
     addon = dest
     area = addon / "build/area"
     assert not (area / "catalog.json").exists()
-    assert json.loads((area / "versions.json").read_text()) == references(
-        catalog, aliases
-    )
+    checks = json.loads((area / "versions.json").read_text())
+    model = addon / "build/texture-model/pack.json"
     mods = dest / "external mods"
     mods.mkdir()
-    (mods / "upscaled-textures").symlink_to(root / "mods/upscaled-textures")
+    if not model.exists():
+        (mods / "upscaled-textures").symlink_to(root / "mods/upscaled-textures")
 
     def native(path):
         return "Z:" + str(path).replace("/", "\\") if win else str(path)
@@ -41,16 +41,21 @@ with tempfile.TemporaryDirectory(prefix="Ultra test ", dir=root / "build") as tm
         native(mods),
     ]
     if "--scan" in sys.argv:
-        # Interrupt at the prerequisite check, after genuine local indexing.
-        (mods / "upscaled-textures").unlink()
-        result = subprocess.run(
-            cmd + ["characters"], cwd=dest, check=False, capture_output=True
+        scan = """import json, sys
+from pathlib import Path
+sys.path.insert(0, "tools/texture_pack")
+from ultra_index import discover
+area = Path("build/area")
+data = discover(Path(sys.argv[1])/"romfs", json.loads((area/"versions.json").read_text()), print)
+(area/"catalog.json").write_text(json.dumps(data))
+"""
+        subprocess.run(
+            py + ["-c", scan, native(root / "targets")], cwd=dest, check=True
         )
-        assert b"Generate the fitted pack" in result.stderr, result.stderr
-        (mods / "upscaled-textures").symlink_to(root / "mods/upscaled-textures")
-        scanned, links = json.loads((area / "catalog.json").read_text())
-        assert links == aliases and scanned.keys() == catalog.keys()
-        print("Full dump indexed", len(scanned), len(links), flush=True)
+        catalog, aliases = json.loads((area / "catalog.json").read_text())
+    else:
+        catalog, aliases = json.loads((root / "build/area/catalog.json").read_text())
+    assert checks == references(catalog, aliases)
     picked = {}
     for k, (_, _, recipe, _) in catalog.items():
         if max(recipe[2][3:5]) <= 512:
@@ -60,6 +65,21 @@ with tempfile.TemporaryDirectory(prefix="Ultra test ", dir=root / "build") as tm
     links = {lo: hi for lo, hi in aliases.items() if hi in keys}
     (area / "catalog.json").write_text(json.dumps([small, links]))
     (area / "versions.json").write_text(json.dumps(references(small, links)))
+    if model.exists():
+        from ultra_worker import component
+
+        rows = json.loads(model.read_text())
+        pc = {k for k, v in small.items() if v[2][0] == "pc"}
+        assert pc <= {r["key"] for r in rows if component(r) == "pc"}
+        subset = [r for r in rows if r["key"] in pc]
+        for name in ("interface", "materials"):
+            subset.append(
+                next(r for r in rows if component(r) == name and "variant" not in r)
+            )
+        model.write_text(json.dumps(subset))
+        subprocess.run(cmd + ["--mask", "192"], cwd=dest, check=True)
+        for name in ("interface", "materials"):
+            assert (mods / ("zzzzzzz-ultra-" + name) / "summary.json").is_file()
     args = cmd + sorted({v[0] for v in small.values()})
     for i in range(2):
         subprocess.run(args, cwd=dest, check=True)

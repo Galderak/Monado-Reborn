@@ -3,11 +3,12 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import tarfile
+import tempfile
 from pathlib import Path
 
 from ultra_index import references
@@ -63,7 +64,7 @@ def runtime(dest, win):
     if any(p.is_symlink() for p in packages.rglob("*")):
         raise ValueError(f"Unexpected link in {packages}")
     if win:
-        shutil.copytree("build/ultra-python", dest, ignore=ignore)
+        shutil.copytree("build/ultra-python", dest, ignore=ignore, dirs_exist_ok=True)
     else:
         py = Path((NATIVE / "python-root").read_text().strip())
         copy(py / "bin/python3.13", dest / "bin/python3.13")
@@ -73,17 +74,90 @@ def runtime(dest, win):
         shutil.copytree(NATIVE / "linux-wheels", lib / "site-packages", ignore=ignore)
 
 
-def stage(output, win):
+def unpack_pin(directory, header, win, dest):
+    # Consume the exact published, platform-specific helpers and their licenses.
+    # No unreviewed development model directories or system libraries are copied.
+    text = (Path("tools/launcher") / header).read_text()
+    hashes = re.findall(r'_sha\[\] = "([0-9a-f]{64})"', text)
+    sha = hashes[0 if win else -1]
+    archive = directory / (sha + ".tar.gz")
+    if digest(archive) != sha:
+        raise ValueError(f"Incorrect digest for {archive}")
+    with tarfile.open(archive) as tar:
+        # The Linux archive has a duplicate glibc license symlink. The
+        # canonical COPYING.LESSERv2 file is already included.
+        members = [
+            m
+            for m in tar
+            if not (
+                m.issym()
+                and m.name == "./licenses/glibc/COPYING.LIB"
+                and m.linkname == "COPYING.LESSERv2"
+            )
+        ]
+        if any(not (m.isfile() or m.isdir()) for m in members):
+            raise ValueError(f"Unexpected link in {archive}")
+        tar.extractall(dest, members=members, filter="data")
+
+
+def stage(output, win, with_fitted=False, inputs=RELEASE, reuse_ultra=False):
     addon = output
-    for name in [
+    if reuse_ultra:
+        unpack_pin(inputs, "ultra_release.h", win, addon)
+    copy("tools/extract/nup.py", addon / TOOLS / "nup.py")
+    scripts = [
+        "texture_rom.py",
         "source.py",
         "ultra_encode.py",
         "ultra_worker.py",
         "ultra_index.py",
         "ultra_stream.py",
-    ]:
+    ]
+    if with_fitted:
+        scripts.extend(
+            [
+                "generate.py",
+                "pack_lock.py",
+                "remove.py",
+                "storage.py",
+                "variants.py",
+                "finish.py",
+                "corrections.py",
+                "hdr.py",
+                "reconstruction.py",
+                "verify.py",
+            ]
+        )
+    for name in scripts:
         copy(TOOLS / name, addon / TOOLS / name)
+    if with_fitted:
+        with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+            src = Path(tmp)
+            unpack_pin(
+                inputs,
+                "texture_release_windows.h" if win else "texture_release.h",
+                win,
+                src,
+            )
+            for name in ("build/texture-model", "licenses"):
+                shutil.copytree(
+                    src / name,
+                    addon / ("licenses/fitted" if name == "licenses" else name),
+                )
+            copy(src / "build/reviewed_keys.txt", addon / "build/reviewed_keys.txt")
+            if win:
+                for name in ("libzlib1.dll", "libzstd.dll"):
+                    copy(src / name, addon / "build/ultra-python" / name)
+            else:
+                for name in ("bin", "lib"):
+                    shutil.copytree(src / name, addon / name)
     copy(TOOLS / "ULTRA.txt", addon / "ULTRA.txt")
+    if not reuse_ultra:
+        native_stage(addon, win)
+    check_stage(output, with_fitted)
+
+
+def native_stage(addon, win):
     for src, name in [
         ("LICENSE", "Monado"),
         ("NOTICE.md", "NOTICE"),
@@ -142,10 +216,19 @@ def stage(output, win):
     versions.parent.mkdir(parents=True)
     versions.write_text(json.dumps(checks, sort_keys=True))
     runtime(addon / "build/ultra-python", win)
+
+
+def check_stage(output, with_fitted):
     subprocess.run(
         [sys.executable, "tools/package/package_guard.py", output], check=True
     )
     for f in output.rglob("*"):
+        if (
+            with_fitted
+            and f == output / "build/texture-model/pack.json"
+            and not f.is_symlink()
+        ):
+            continue
         if f.is_symlink() or f.name.lower().endswith(
             (
                 ".dds",
@@ -168,12 +251,12 @@ def stage(output, win):
             raise ValueError(f"Unexpected content {f}")
 
 
-def package(platform):
+def package(platform, with_fitted=False, inputs=RELEASE, reuse_ultra=False):
     RELEASE.mkdir(parents=True, exist_ok=True)
     archive = RELEASE / f"monado-ultra-{platform}-x86_64.tar.gz"
     with tempfile.TemporaryDirectory(dir=RELEASE) as tmp:
         root = Path(tmp) / "stage"
-        stage(root, platform == "windows")
+        stage(root, platform == "windows", with_fitted, inputs, reuse_ultra)
         candidate = Path(tmp) / archive.name
         subprocess.run(
             [
@@ -203,17 +286,46 @@ def package(platform):
 
 
 if __name__ == "__main__":
-    tag = sys.argv[1]
-    import re
+    import argparse
 
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("tag", help="Worker release tag, e.g. monado-ultra-v2")
+    parser.add_argument(
+        "--with-fitted",
+        action="store_true",
+        help="Bundle Fitted model and scripts so one archive serves both packs",
+    )
+    parser.add_argument(
+        "--inputs",
+        type=Path,
+        default=RELEASE,
+        help="Directory of pinned <sha256>.tar.gz workers",
+    )
+    parser.add_argument(
+        "--reuse-ultra",
+        action="store_true",
+        help="Reuse pinned Ultra native runtime and version checks",
+    )
+    parser.add_argument(
+        "--header", type=Path, default=Path("tools/launcher/ultra_release.h")
+    )
+    args = parser.parse_args()
+    tag = args.tag
     if not re.fullmatch(r"monado-ultra-v[0-9]+", tag):
         raise SystemExit("Pass a new worker release tag, e.g. monado-ultra-v1")
     lines = [
         "// Generated by package_ultra.py. Publish these assets before enabling Ultra.",
-        "#ifdef _WIN32",
     ]
+    if args.with_fitted:
+        lines.append("#define MONADO_ULTRA_UNIFIED 1")
+    lines.append("#ifdef _WIN32")
     for platform in ["windows", "linux"]:
-        name, checksum, size = package(platform)
+        name, checksum, size = package(
+            platform,
+            with_fitted=args.with_fitted,
+            inputs=args.inputs,
+            reuse_ultra=args.reuse_ultra,
+        )
         url = f"https://github.com/Ivanprestef2/Monado-Reborn/releases/download/{tag}/{name}"
         lines.extend(
             [
@@ -223,4 +335,4 @@ if __name__ == "__main__":
                 "#else" if platform == "windows" else "#endif",
             ]
         )
-    Path("tools/launcher/ultra_release.h").write_text("\n".join(lines) + "\n")
+    args.header.write_text("\n".join(lines) + "\n")

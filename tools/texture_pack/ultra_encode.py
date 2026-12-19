@@ -21,7 +21,8 @@ W = Path("build/world")
 
 
 def decode(item, expected):
-    rom = Path(os.getenv("ULTRA_ROMFS", "targets/romfs"))
+    from texture_rom import romfs
+    rom = romfs(os.environ["ULTRA_DUMP"]) if "ULTRA_DUMP" in os.environ else Path(os.getenv("ULTRA_ROMFS", "targets/romfs"))
     key, im = source.decode(rom, item)
     if key != expected and item[0].startswith("chr/pc/"):
         from ultra_index import variant_keys
@@ -51,11 +52,13 @@ source.stream = read_stream
 
 
 def character(key, im, scaled):
-    fitted = (
-        Path(os.environ["ULTRA_MODS"])
-        / "upscaled-textures/textures"
-        / (key + ".dds.zst")
+    fitted_root = Path(
+        os.getenv(
+            "ULTRA_FITTED_DIR",
+            str(Path(os.environ["ULTRA_MODS"]) / "upscaled-textures"),
+        )
     )
+    fitted = fitted_root / "textures" / (key + ".dds.zst")
     raw = zstandard.ZstdDecompressor().decompress(fitted.read_bytes())
     base = Image.open(io.BytesIO(raw)).convert("RGBA")
     size = (512, 512) if key in {"25da97303ebb00ae", "4a8d4f6b8794944e"} else base.size

@@ -161,19 +161,48 @@ def build_status(done, total, size, required, elapsed, stored=None):
 
 def run(args):
     global rom, stage
-    rom=(args.dump/'romfs').resolve()
-    if not rom.is_dir(): raise ValueError('Select the extracted Switch 1 dump containing romfs/')
+    if args.dump.is_file():
+        from texture_rom import romfs
+        rom = romfs(args.dump)
+    else:
+        rom = (args.dump/'romfs').resolve()
+        if not rom.is_dir(): raise ValueError('Missing romfs directory')
     index=(MODEL/'pack.json').read_bytes()
     jobs=[corrections.prepare(r) for r in json.loads(index)]
+    only = getattr(args, 'only', 'all')
+    if only != 'all':
+        from ultra_worker import component
+        jobs = [r for r in jobs if component(r) == only]
+    language = getattr(args, 'language', 'all')
+    excluded = {}
+    if only == 'interface':
+        from ultra_worker import interface_matches
+        excluded = {r['key']: r for r in jobs if not interface_matches(r, language)}
+        jobs = [r for r in jobs if r['key'] not in excluded]
     mods=args.mods.resolve()
     if mods.is_relative_to(args.dump.resolve()):
         raise ValueError('Choose a mods directory outside the game dump')
     if os.name != 'nt' and not shutil.which('nvcompress') and any('hdr' in j for j in jobs):
         raise FileNotFoundError('nvcompress is required for the BC6H texture')
     mods.mkdir(parents=True,exist_ok=True)
-    stage=mods/'.xcde-hd-staging'
-    final=mods/NAME
-    if final.exists() or linked(final): raise FileExistsError(f'Existing mod preserved at {final}')
+    dest = getattr(args, 'dest', None)
+    if dest is not None:
+        if linked(dest) or linked(dest.parent):
+            raise ValueError('Unsafe component path')
+        final = dest.resolve()
+        if final.is_relative_to(args.dump.resolve()):
+            raise ValueError('Choose an output directory outside the game dump')
+        final.parent.mkdir(parents=True, exist_ok=True)
+        stage = final.parent / ('.' + final.name + '-staging')
+    else:
+        stage=mods/'.xcde-hd-staging'
+        final=mods/NAME
+    metadata = final / 'summary.json'
+    repair = (dest is not None and final.is_dir() and not linked(metadata)
+              and metadata.is_file() and json.loads(metadata.read_text()).get('only') == only)
+    if repair:
+        stage = final
+    elif final.exists() or linked(final): raise FileExistsError(f'Existing mod preserved at {final}')
     if linked(stage): raise ValueError('Staging directory cannot be a symbolic link')
     stage.mkdir(exist_ok=True)
     if (stage/'build.lock').is_symlink():
@@ -183,7 +212,7 @@ def run(args):
         stop = stage / '.stop'
         pause.unlink(missing_ok=True)
         stop.unlink(missing_ok=True)
-        allowed = {'.pause', '.stop', 'textures', 'checks', 'romfs', 'summary.json', 'build.lock', '.enable-on-install'}
+        allowed = {'.ultra-ready', '.ultra-files', '.pause', '.stop', '.status', 'textures', 'checks', 'romfs', 'summary.json', 'build.lock', '.enable-on-install'}
         for f in stage.rglob('*'):
             if linked(f):
                 raise ValueError(f'Unexpected staging link: {f}')
@@ -194,7 +223,7 @@ def run(args):
         for sub in ('textures','checks'):
             if (stage/sub).is_symlink(): raise ValueError('Unexpected symbolic link')
             (stage/sub).mkdir(exist_ok=True)
-        status=mods/'.xcde-hd-status'
+        status = (stage / '.status') if dest is not None else (mods / '.xcde-hd-status')
         def progress(msg):
             print(msg,flush=True)
             atomic(status,msg.encode())
@@ -202,9 +231,35 @@ def run(args):
         expected={j['key']+'.dds' for j in jobs}
         if not jobs or len(expected)!=len(jobs):raise ValueError('Invalid pack index')
         compressed = {name+'.zst' for name in expected}
-        allowed = expected | compressed
+        # A previous language may be installed or partially staged. Keep it
+        # until the replacement finishes, and only retire verified outputs.
+        obsolete = {}
+        for key, row in excluded.items():
+            name = key + '.dds.zst'
+            file = stage/'textures'/name
+            tag = stage/'checks'/(key+'.dds.sha256')
+            if file.is_file() and tag.is_file():
+                blob = storage.decode(file.read_bytes())
+                if tag.read_text() == recipe_hash(row)+' '+hashlib.sha256(blob).hexdigest():
+                    obsolete[name] = tag
+        allowed = expected | compressed | obsolete.keys()
         if any(f.name not in allowed for f in (stage/'textures').iterdir()):
             raise ValueError('Staging contains unrelated DDS files')
+        # Seed from a previous full installation. generate() still validates
+        # the source, recipe and decoded digest before accepting any file.
+        legacy = mods / NAME
+        if dest and not repair and legacy.is_dir() and not linked(legacy):
+            for sub, suffix in [('textures', '.dds.zst'), ('checks', '.dds.sha256')]:
+                if linked(legacy/sub):
+                    continue
+                for row in jobs:
+                    src = legacy/sub/(row['key']+suffix)
+                    dst = stage/sub/src.name
+                    if src.is_file() and not linked(src) and not dst.exists():
+                        try:
+                            os.link(src, dst)
+                        except OSError:
+                            pass
         # Preflight the dump before dispatching workers.
         for rel in {j['item'][0] for j in jobs}:
             if not (rom/rel).is_file():raise FileNotFoundError(rel)
@@ -260,16 +315,32 @@ def run(args):
                 if now - last_update >= 0.5 or n == len(jobs):
                     progress(build_status(n, len(jobs), size, need, now - start, stored))
                     last_update = now
-        if size!=need or {p.name for p in (stage/'textures').iterdir()}!=compressed:
+        if size!=need or {p.name for p in (stage/'textures').iterdir()} != compressed | obsolete.keys():
             raise ValueError('Incomplete texture set')
         summary=dict(files=len(jobs),entries=sum(len(j['entries']) for j in jobs),bytes=stored, raw_bytes=size, compression="zstd",
                      index=hashlib.sha256(index).hexdigest())
+        if only != 'all':
+            summary['only'] = only
+        if only == 'interface':
+            summary['language'] = language
+        for name, tag in obsolete.items():
+            (stage/'textures'/name).unlink()
+            tag.unlink()
         atomic(stage/'summary.json',json.dumps(summary,indent=2).encode())
-        if not args.stage:
+        if dest:
+            from ultra_worker import remember
+            files = {'summary.json', 'build.lock', '.status'}
+            files.update('textures/'+name for name in compressed)
+            files.update('checks/'+name+'.sha256' for name in expected)
+            files.update('romfs/'+row['item'][0] for row in jobs if 'variant' in row)
+            remember(stage, files)
+        if not args.stage and not repair:
             if final.exists() or linked(final): raise FileExistsError(final)
             if getattr(args, 'enable', False):
                 atomic(stage/'.enable-on-install', b'upscaled-textures')
             stage.rename(final)
+            if dest is not None:
+                status = final / '.status'
         progress(f"{'Staged' if args.stage else 'Installed'} {len(jobs):,} files for {summary['entries']:,} entries · {stored/2**30:.2f} GiB")
 
 if __name__=='__main__':
@@ -279,4 +350,7 @@ if __name__=='__main__':
     parser.add_argument('--jobs',type=int,default=min(6,os.cpu_count() or 1))
     parser.add_argument('--stage',action='store_true',help='Keep completed mod hidden for review')
     parser.add_argument('--enable', action='store_true', help='Request one-time activation by the launcher')
+    parser.add_argument('--only', choices=('all', 'pc', 'interface', 'materials'), default='all', help='Select the complete pack or one component')
+    parser.add_argument('--language', default='all', help='Interface locale directory code or all')
+    parser.add_argument('--dest', type=Path, default=None, help='Override the output folder (used for internal chr/pc bases)')
     run(parser.parse_args())

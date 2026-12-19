@@ -60,9 +60,9 @@ def dimensions(data, end):
     return w, h, fmt
 
 
-def entries(f, group):
+def entries(f, group, file=None):
     if group == "map":
-        header = Path(f.name).with_suffix(".wismhd").read_bytes()
+        header = (file or Path(f.name)).with_suffix(".wismhd").read_bytes()
         if header[:4] != b"DMSM":
             return
         count, start = struct.unpack_from("<II", header, 0x58)
@@ -151,7 +151,7 @@ def discover(rom, checks, progress):
                 file = file.with_suffix(".wismda")
             relative = file.relative_to(rom).as_posix()
             with file.open("rb") as f:
-                for off, pos, w, h, fmt, high, data in entries(f, group):
+                for off, pos, w, h, fmt, high, data in entries(f, group, file):
                     if fmt not in (37, 66, 68, 77):
                         continue
                     if high:

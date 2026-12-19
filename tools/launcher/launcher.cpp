@@ -16,6 +16,7 @@
 #include <math.h>
 
 #include <string>
+#include "../../runtime/ultra_options.h"
 #include <sys/stat.h>
 #include <algorithm>
 #include <map>
@@ -701,6 +702,7 @@ static void load() {
         else if (!strcmp(k, "language2") && (i = find(k_lang_ini, 10, v)) >= 0) g.lang2 = i;
         else if (!strcmp(k, "textswap")) g.textswap = atoi(v) != 0;
         else if (!strcmp(k, "textswap_notify")) g.textswap_notify = atoi(v) != 0;
+        else if (ultra_parse(k, v)) {}
         else if (!strcmp(k, "mod_order")) {
             g_mod_order.clear();
             const char *p = v;
@@ -825,6 +827,7 @@ static bool save() {
     fprintf(f, "overflow_inventory_stash = %d\n", g.cheats.overflow_inventory_stash);  // [XCDE] GH-379
     fprintf(f, "volume = %d\naudio_channels = %s\naudio_device = %s\nmute_unfocused = %d\nbg_fps = %d\nmovie_audio = %d\nbattle_overworld_subtitles = %d\nlanguage = %s\n",
             g.volume, audio_out_ini[audio_out_valid(g.audio_channels)], g.audio_device, g.mute_unfocused, g.bg_fps, g.movie_audio, g.battle_overworld_subtitles, k_lang_ini[g.lang]);
+    ultra_write(f);
     fprintf(f, "language2 = %s\n", k_lang_ini[g.lang2 >= 0 && g.lang2 < 10 ? g.lang2 : 0]);
     fprintf(f, "textswap = %d\ntextswap_notify = %d\n", g.textswap ? 1 : 0, g.textswap_notify ? 1 : 0);
     fprintf(f, "hotkey_menu = %s\nmenu_pad_combo = %d\nhotkey_party = %s\nhotkey_screenshot = %s\nhotkey_hud_config = %s\nhotkey_hud = %s\n",
@@ -896,8 +899,22 @@ static bool is_nup_package(const std::string &p) {
     fclose(f);
     return ok;
 }
-// [XCDE] GitHub #259: effective dump path (chosen in xcde.ini, else targets/ in the data/install folder).
+// Only update keys controlled by this window. RecompLauncher owns the other settings.
+static bool save_texture_settings() {
+    auto ini = path("xcde.ini");
+    char tmp[4096];
+    FILE *f = xcde_ini_begin(ini.c_str(), tmp, sizeof tmp);
+    if (!f) return false;
+    ultra_write(f);
+    for (const auto &mod : g_mods)
+        if (mod.present && mod.name.rfind("zzzzzzz-ultra-", 0) == 0)
+            fprintf(f, "mod_%s = %d\n", mod.name.c_str(), mod.on);
+    return xcde_ini_commit(f, tmp, ini.c_str());
+}
+static std::string preflight_dump;
+static bool preflight_manage, preflight_play;
 static std::string effective_dump_dir() {
+    if (!preflight_dump.empty()) return preflight_dump;
     if (g.game_dump[0]) return g.game_dump;
     return path("targets");
 }
@@ -996,7 +1013,7 @@ static void dump_poll() {
 #endif
     if (save()) g_dump_saved = true;
     g_mismatch_desc[0] = 0;
-    check_game_version();  // [XCDE] GitHub #18: the version check again, for the new files
+    if (preflight_dump.empty()) check_game_version();  // [XCDE] GitHub #18: the version check again, for the new files
     pc_forget();  // [XCDE] T282: other game files: the precompiled shader cache is not known to be current any more
     g_status = T("Game dump selected and saved to xcde.ini.");
 }
@@ -2728,6 +2745,10 @@ static std::vector<std::string> list_dir(const char *rel, const char *pattern) {
     return out;
 }
 #endif
+#if defined(__linux__) || defined(_WIN32)
+static bool ultra_unified();
+static int ultra_index(const std::string &name);
+#endif
 static void scan_mods() {
     std::vector<Mod> found;
 #ifndef _WIN32
@@ -2774,6 +2795,16 @@ static void scan_mods() {
         for (const Mod &m : found) here |= m.name == o.name;
         if (!here) { Mod k = o; k.present = false; found.push_back(k); }
     }
+#if defined(__linux__) || defined(_WIN32)
+    if (ultra_unified()) {
+        // Keep generated components together after other mods, including legacy bases.
+        auto ordinary = [](const Mod &m) { return ultra_index(m.name) < 0; };
+        if (!std::is_partitioned(found.begin(), found.end(), ordinary)) {
+            std::stable_partition(found.begin(), found.end(), ordinary);
+            g_mod_dirty = true;
+        }
+    }
+#endif
     g_mods = found;
 }
 
@@ -2890,13 +2921,16 @@ static void sync_mod_order() {
 }
 
 #if defined(__linux__) || defined(_WIN32)
-#ifdef _WIN32
+#ifdef MONADO_ULTRA_HEADER
+#include MONADO_ULTRA_HEADER
+#else
 #include "ultra_release.h"
+#endif
+#ifdef _WIN32
 #include "texture_release_windows.h"
 #include "texture_windows.h"
 using TextureJob = HANDLE;
 #else
-#include "ultra_release.h"
 #include "texture_release.h"
 #include "texture_bootstrap.h"
 #include <dlfcn.h>
@@ -3087,7 +3121,11 @@ static void texture_controls() {
         (exists("build/area/catalog.json") && exists("tools/texture_pack/ultra_worker.py"))) {
         ultra_controls(g_texture_job || busy);
         if (ultra_busy) return;
-        if (!g_texture_job && !busy && !ImGui::CollapsingHeader("Fitted texture generator")) return;
+        const bool keep_fitted = !ultra_unified() || g_texture_job || busy ||
+                                 exists("mods/.xcde-hd-staging/build.lock") ||
+                                 exists("mods/upscaled-textures/summary.json");
+        if (!keep_fitted) return;
+        if (!g_texture_job && !busy && !ImGui::CollapsingHeader(ultra_unified() ? "Legacy texture installation" : "Fitted texture generator")) return;
     }
 #endif
     if (g_texture_job || busy) {
@@ -3186,9 +3224,14 @@ static void tab_mods() {
     ImGui::Separator();
     std::vector<size_t> visible;
     for (size_t i = 0; i < g_mods.size(); i++)
-        if (g_mods[i].present && !is_icon_mod(g_mods[i].name)) visible.push_back(i);
+        if (g_mods[i].present && !is_icon_mod(g_mods[i].name)
+#if defined(__linux__) || defined(_WIN32)
+            && !(ultra_unified() && ultra_index(g_mods[i].name) >= 0)
+#endif
+        ) visible.push_back(i);
     if (visible.empty()) {
-        ImGui::TextDisabled("%s", T("No mods installed."));
+        if (std::none_of(g_mods.begin(), g_mods.end(), [](const Mod &m) { return m.present; }))
+            ImGui::TextDisabled("%s", T("No mods installed."));
         return;
     }
     for (size_t vi = 0; vi < visible.size(); vi++) {
@@ -3477,7 +3520,7 @@ static void launcher_header(float scale) {
     ImGui::SetCursorScreenPos(ImVec2(hp.x, hp.y + hh + 14*scale));
 }
 
-int main(int argc, char **argv) {
+static int launcher_main(int argc, char **argv) {
 #ifdef _WIN32
     if (argc > 1 && !strcmp(argv[1], "--texture-worker")) return texture_win::run();
 #endif
@@ -3524,9 +3567,15 @@ int main(int argc, char **argv) {
     load();
 #if defined(__linux__) || defined(_WIN32)
     apply_env();
-    if (!shot) enable_new_pack();
+    if (argc >= 3 && !strcmp(argv[1], "--texture-preflight")) {
+        preflight_dump = argv[2];
+        force_launcher = true;
+        preflight_manage = ultra_manage != 0;
+        if (!preflight_manage && !ultra_locked() && (!ultra_mask() || ultra_ready())) return 0;
+        scan_mods();
+    } else if (!shot) enable_new_pack();
 #endif
-    check_game_version();  // [XCDE] GitHub #18: refuse launching on another game version's files
+    if (preflight_dump.empty()) check_game_version();  // [XCDE] GitHub #18: refuse launching on another game version's files
     if (!shot && !force_launcher && g.skip_launcher && dump_is_valid(effective_dump_dir()) && have_game_exe() &&
         !*g_mismatch_desc && gc_ready()) {
         llog("skip_launcher enabled and gamebuild ready: starting game directly");
@@ -3544,6 +3593,8 @@ int main(int argc, char **argv) {
     }
     SDL_Window *win = SDL_CreateWindow("Monado - Launcher", 1100, 820, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!win) return fail("Could not create the launcher window.");
+    if (!preflight_dump.empty() && env_u8("RECOMPLAUNCHER_MODE") == "bigpicture")
+        SDL_SetWindowFullscreen(win, true);
     monado_apply_window_icon(win);
     SDL_Renderer *ren = SDL_CreateRenderer(win, NULL);
     if (!ren) {  // (an old or missing graphics driver: the CPU renderer still shows the launcher)
@@ -3619,7 +3670,10 @@ int main(int argc, char **argv) {
     // [XCDE] T282 review: answer "shaders prepared?" once before the window appears. The status walk measured 71-72 ms on
     // the full dump, but a cold / network drive can take seconds: do it before the first frame instead of freezing one,
     // and only then show the window. --shot keeps its frames deterministic (and starts the forced run below).
-    if (!shot) { pc_done(); SDL_ShowWindow(win); }
+    if (!shot) {
+        if (preflight_dump.empty()) pc_done();
+        SDL_ShowWindow(win);
+    }
     if (shot_pc) pc_start(false, true);  // [review] the --shot precompile path must show a bar: force a run (the cache is current)
     while (run) {
         SDL_Event e;
@@ -3650,6 +3704,29 @@ int main(int argc, char **argv) {
         ImGui::SetNextWindowPos(vp->WorkPos);
         ImGui::SetNextWindowSize(vp->WorkSize);
         ImGui::Begin("main", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+#if defined(__linux__) || defined(_WIN32)
+        if (!preflight_dump.empty()) {
+            texture_poll();
+            if (preflight_manage && ultra_manage) {
+                ultra_manage = 0;
+                if (!save_texture_settings()) ultra_manage = 1;
+            }
+            ImGui::BeginDisabled(ultra_busy || ultra_locked());
+            if (ImGui::Button(preflight_manage ? "Continue to game" : "Skip and play") || preflight_play) run = false;
+            ImGui::EndDisabled();
+            if (ultra_unified()) {
+                ImGui::SameLine();
+                ImGui::TextWrapped("Keep this window open during generation.");
+                ultra_controls(g_texture_job != 0);
+            } else {
+                ImGui::TextWrapped("This build does not include the unified texture worker. Update Monado to use Ultra Textures.");
+            }
+            if (g_mod_dirty && save_texture_settings()) g_mod_dirty = false;
+            if (ultra_manage || g_mod_dirty) ImGui::TextWrapped("Could not save the one-time setting.");
+            if (ultra_busy) run = true;
+        } else
+#endif
+        {
         launcher_header(scale);
         upd_banner();  // GitHub #119: a newer release
         if (g_dump_pending) {
@@ -3780,6 +3857,7 @@ int main(int argc, char **argv) {
         ImGui::SameLine();
         if (ImGui::Button(T("Quit"))) run=false;
         if (pending) { ImGui::SameLine(); ImGui::TextColored(monado_rgb(0xE4C477),"%s",T("Unsaved")); }
+        }
         ImGui::End();
         ImGui::Render();
         // [XCDE] HiDPI: ImGui's vertices are in window coordinates, the renderer draws in pixels. The SDL renderer backend
@@ -3811,4 +3889,27 @@ int main(int argc, char **argv) {
     SDL_DestroyWindow(win);
     SDL_Quit();
     return 0;
+}
+
+// RecompLauncher starts the Windows launcher as a supervisor. Keep it alive
+// until the game exits so play time, achievements and exit codes follow Play.
+int main(int argc, char **argv) {
+#ifdef _WIN32
+    if (argc >= 3 && !strcmp(argv[1], "--game")) {
+        char mode[] = "--texture-preflight";
+        char *args[] = {argv[0], mode, argv[2], nullptr};
+        int result = launcher_main(3, args);
+        if (result) return result;
+        std::string exe = game_exe();
+        std::vector<const char *> command = {exe.c_str()};
+        for (int i = 1; i < argc; ++i) command.push_back(argv[i]);
+        command.push_back(nullptr);
+        SDL_Process *game = SDL_CreateProcess(command.data(), false);
+        if (!game) return 1;
+        if (!SDL_WaitProcess(game, true, &result)) result = 1;
+        SDL_DestroyProcess(game);
+        return result;
+    }
+#endif
+    return launcher_main(argc, argv);
 }

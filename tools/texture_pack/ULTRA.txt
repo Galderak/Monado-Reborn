@@ -1,32 +1,38 @@
 Monado Ultra | Offline texture generator | x86-64 preview
 
 The standard Monado launcher downloads and verifies this optional worker
-when you click Generate selected textures. It caches the archive for reuse.
+when you start generation. It caches the archive for reuse.
 Linux requires glibc 2.38 or newer, libstdc++ with GLIBCXX_3.4.32, libgomp
 and zlib. Windows requires the x64 Microsoft Visual C++ v14 runtime
 (MSVCP140.dll). Install a Vulkan driver on either platform. No system Python setup
 is needed. This add-on requires the game's compressed DDS mod support.
 
 Select your own extracted game folder with romfs and exefs/main. Open Mods.
-Main characters require the fitted pack from the separate Fitted texture
-generator below the checkboxes. Generate that first or clear Main characters.
-The fitted worker needs internet access on first download. The other categories
-can run offline independently. Allow 8 GiB for all six Ultra packs on a drive
-with hard links, or 15 GiB without hard links. Reserve an additional 3 GiB
-for temporary files and 10 GiB if you also need to generate the fitted pack. Generation can take hours. Keep the game closed.
+With the unified worker, choose Complete for all components, Essential for
+the interface, fonts, main characters and materials, or Custom to pick them
+individually. Main characters automatically prepares its color bases. The
+interface also includes the fitted backdrops and one map image.
+Interface language follows the game's text setting by default. Choose a
+specific language or All languages for multilingual play. Generate again
+after switching to replace the previous localized textures. Shared artwork
+and fallback fonts are kept. Older Ultra
+workers require the separate fitted pack before generating main characters.
 
-Choose categories and press Generate selected textures. The first run indexes
-your game locally. Stop keeps completed files for the next run. Check the
-Ultra packs in Mods and put them after overlapping packs. Keep the fitted
-pack if you want to rebuild Main characters. To uninstall, close the game and
-worker, disable the Ultra packs and remove only the zzzzzzz-ultra-* folders
-you installed. The worker cache is build/ultra-cache.
+Keep the game closed. Allow about 20 GiB for Complete including temporary
+space on a drive supporting hard links. Other filesystems may need more.
+Pause saves verified files. Resume continues the job after a restart.
+Repair verifies installed components. Update also adds selected components
+using the worker pinned by the launcher. Manage components controls activation
+and removal of managed files. Legacy packs are preserved.
+
+Isolated GPU verification mismatches are logged and excluded, leaving the
+next available texture in effect. Retry failed textures checks affected
+components and regenerates missing files. Set XCDE_ULTRA_VERIFY=strict to
+abort on the first mismatch. Repeated early failures still stop the batch.
 
 If generation fails, check build/ultra.log. Different game revisions, fitted
 pack versions or driver rounding can prevent exact verification. Rejected files
-are not installed; isolated mismatches in a working batch are logged to
-build/ultra.log and skipped so the remaining textures finish (set
-XCDE_ULTRA_VERIFY=strict to abort on the first mismatch). See build/ultra.log for Vulkan device indices. Set XCDE_ULTRA_GPU before
+are not installed. See build/ultra.log for Vulkan device indices. Set XCDE_ULTRA_GPU before
 starting the launcher. No dedicated CPU backend is included.
 
 This preview includes the NCNN conversion of Kim2091's 4x-UltraSharp model,

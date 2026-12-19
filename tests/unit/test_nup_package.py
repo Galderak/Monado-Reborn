@@ -120,6 +120,20 @@ class Package(unittest.TestCase):
         files = {rel: size for rel, size, _ in nup.NupPackage(self.path).walk('romfs')}
         self.assertEqual(files, {'menu/a.bin': 11, 'top.txt': 3})
 
+    def test_texture_worker_reads_only_the_selected_member(self):
+        from tools.texture_pack.texture_rom import romfs
+
+        root = romfs(self.path)
+        member, = (root / 'menu').glob('*.bin')
+        self.assertEqual(member.relative_to(root).as_posix(), 'menu/a.bin')
+        self.assertEqual(member.read_bytes(), b'hello romfs')
+        with member.open('rb') as stream:
+            stream.seek(6)
+            self.assertEqual(stream.read(64), b'romfs')
+            self.assertEqual(stream.read(), b'')
+            with self.assertRaises(ValueError):
+                stream.seek(12)
+
     def test_a_file_can_be_read_in_part(self):
         self.assertEqual(nup.NupPackage(self.path).read('romfs/menu/a.bin', 5), b'hello')
 

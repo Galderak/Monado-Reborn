@@ -81,8 +81,8 @@ static int run() {
     try {
         bool ultra = action.native().rfind(L"ultra-", 0) == 0;
         auto mask = ultra ? action.native().substr(6) : L"";
-        if (ultra && (mask.empty() || mask.size() > 2 || mask.find_first_not_of(L"0123456789") != std::wstring::npos ||
-                      std::stoi(mask) < 1 || std::stoi(mask) > 63))
+        if (ultra && (mask.empty() || mask.size() > 3 || mask.find_first_not_of(L"0123456789") != std::wstring::npos ||
+                      std::stoi(mask) < 1 || std::stoi(mask) > 256))
             throw std::runtime_error("Invalid Ultra selection.");
         const char *url = ultra ? ultra_url : texture_url;
         const char *digest = ultra ? ultra_sha : texture_sha;
@@ -90,7 +90,7 @@ static int run() {
         bool build = ultra || action == L"generate";
         if (!build && action != L"upscaled-textures" && action != L".xcde-hd-staging")
             throw std::runtime_error("Invalid texture action.");
-        if (build && (!fs::is_regular_file(dump/L"exefs/main") || !fs::is_directory(dump/L"romfs")))
+        if (build && mask != L"256" && !(ultra && fs::is_regular_file(dump)) && (!fs::is_regular_file(dump/L"exefs/main") || !fs::is_directory(dump/L"romfs")))
             throw std::runtime_error("Select an extracted Switch 1 game first.");
         fs::create_directories(cache);
         fs::create_directories(mods);

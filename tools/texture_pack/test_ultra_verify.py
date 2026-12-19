@@ -60,7 +60,7 @@ class _ImmediatePool:
         try:
             value = fn(*args)
             fut.result.return_value = value
-        except Exception as exc:
+        except ValueError as exc:
             fut.result.side_effect = exc
         fut.done.return_value = True
         return fut
@@ -76,9 +76,8 @@ class UltraVerifyTests(unittest.TestCase):
             ({"XCDE_ULTRA_VERIFY": "auto", "XCDE_ULTRA_NATIVE": "auto"}, False),
         ]
         for env, expected in cases:
-            with self.subTest(env=env):
-                with mock.patch.dict(os.environ, env, clear=True):
-                    self.assertEqual(ultra_stream.verify_strict(), expected)
+            with self.subTest(env=env), mock.patch.dict(os.environ, env, clear=True):
+                self.assertEqual(ultra_stream.verify_strict(), expected)
 
     def test_checked_encode_match_and_mismatch(self):
         with tempfile.TemporaryDirectory() as tmp:
