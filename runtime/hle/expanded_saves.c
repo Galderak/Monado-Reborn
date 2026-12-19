@@ -102,11 +102,21 @@ static uint64_t last_tick, elapsed, retry_at, timed_job;
 static uint16_t timed_file;
 static _Thread_local uint64_t requesting;
 
+// #498: the input thread can only ask. The manager owns eligibility, slot
+// selection and both writes. Allow a short window for the async directory scan.
+static uint64_t quick_until;
+
+void xcde_quick_save_request(void) {
+    if (!menu_is_open() && __atomic_load_n(&play_context, __ATOMIC_RELAXED))
+        __atomic_store_n(&quick_until, plat_now_ns() + 1000000000ull, __ATOMIC_RELEASE);
+}
+
 void xcde_save_timer_reset(void) {
     xcde_save_playing(0);
 }
 
 void xcde_save_playing(uint64_t context) {
+    __atomic_store_n(&quick_until, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&play_context, context, __ATOMIC_RELAXED);
     __atomic_add_fetch(&clock_generation, 1, __ATOMIC_RELEASE);
 }
@@ -119,7 +129,9 @@ void xcde_save_tick(Cpu *c) {
         seen_generation = generation;
         last_tick = elapsed = retry_at = 0;
     }
-    if (!context || !__atomic_load_n(&g_settings.monado_autosave, __ATOMIC_RELAXED)
+    bool timed = __atomic_load_n(&g_settings.monado_autosave, __ATOMIC_RELAXED);
+    uint64_t deadline = __atomic_exchange_n(&quick_until, 0, __ATOMIC_ACQUIRE);
+    if (!context || (!timed && !deadline)
             || LD64(LD64(manager + 8) + 8) != context) {
         last_tick = elapsed = 0;
         return;
@@ -130,7 +142,8 @@ void xcde_save_tick(Cpu *c) {
     if (last_tick && now - last_tick < 1000000000ull) elapsed += now - last_tick;
     last_tick = now;
     int minutes = __atomic_load_n(&g_settings.monado_autosave_minutes, __ATOMIC_RELAXED);
-    if (elapsed < (uint64_t)minutes * 60000000000ull || now < retry_at
+    bool quick = now < deadline;
+    if ((!quick && (!timed || elapsed < (uint64_t)minutes * 60000000000ull || now < retry_at))
             || requesting || (LD32(manager + 0x60c) & 0x40)) return;
     retry_at = now + 1000000000ull;
     if (!(native_call(c, 0x70005373e0ull, manager, 0) & 1)) return;
@@ -142,6 +155,8 @@ void xcde_save_tick(Cpu *c) {
     uint32_t story = xcde_expanded_saves_story(c, LD64(manager + 8) + 8);
     int limit = __atomic_load_n(&g_settings.monado_autosave_count, __ATOMIC_RELAXED);
     if (!xcde_poll_autosave_target(story, limit, generation, &timed_file)) {
+        if (quick && generation == __atomic_load_n(&clock_generation, __ATOMIC_ACQUIRE))
+            __atomic_store_n(&quick_until, deadline, __ATOMIC_RELEASE);
         retry_at = 0; // Recheck eligibility next frame, without waiting for I/O.
         return;
     }

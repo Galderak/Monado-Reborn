@@ -97,6 +97,14 @@ static inline bool xcde_hotkey_taken(int key, const int *self, const int *const 
     return false;
 }
 
+// F9–F12 have fixed debug, recording, window or profiling functions.
+// A hand-edited INI must not add a save to an existing shortcut.
+static inline int xcde_quick_save_key(int key, int menu, int party, int shot, int config, int hud, int text) {
+    if ((key >= XCDE_KEY_F9 && key <= XCDE_KEY_F12) || key == menu || key == party ||
+        key == shot || key == config || key == hud || key == text) return XCDE_KEY_NONE;
+    return key;
+}
+
 static inline int xcde_hotkey_hud_config_resolve(int hud_config, int menu, int party, int screenshot, int hud) {
     if (hud_config != XCDE_KEY_NONE &&
         (hud_config == menu || hud_config == party || hud_config == screenshot || hud_config == hud))

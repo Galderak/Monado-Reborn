@@ -117,6 +117,32 @@ In `xcde.ini`, use `monado_autosave`, `monado_autosave_minutes`, `monado_autosav
 `manual_save_delete` and `save_slots_99`. The game uses `00a.sav`. Monado uses `01a.sav` through
 `10a.sav`, sorted by the timestamp inside each save. Manual files keep their original names.
 
+## Quick save and exploration controls
+
+In the launcher or F1 controls, assign **Quick save key** (for example, F5) or enable
+**Quick save with L2 + R2**. Both shortcuts are off by default. An assigned quick-save
+key takes priority over shader hunting. Clear the shortcut to restore that debug key.
+
+Press the triggers within 80 ms of each other to request one save. Both inputs stay
+suppressed until you release both triggers. A single trigger can take up to 80 ms to
+reach the game while this option is enabled. Holding one longer before pressing the
+other keeps the normal controls. L2 + L1 or R1 still switches party members when enabled.
+
+Quick saves use **Monado autosave** history even with the timer off. Set **Autosaves to keep**
+to retain more than one. Once the history fills, a new quick save or timed save replaces
+the oldest entry. The game's own autosave and manual slots stay separate. The game must
+allow saving at the time of the request. Load the result from **Load → Monado autosave**.
+
+Enable **Swap Auto-Run and Quest Log** to use D-pad Down for Auto-Run and Up for
+the Quest Log during exploration. Shoulder-button combinations retain their usual mapping.
+
+## Damage numbers
+
+Under HUD scaling, **Damage numbers** adjusts damage digits and their impact effects
+from 50% to 100% of the current floating combat text size. For example, an 80% HUD
+with damage numbers at 75% shows numbers at 60% of their original size. The default
+of 100% preserves the existing HUD settings.
+
 ## Dedicated Quick Step gem slot (launcher → Controls)
 
 Off by default (`quickstep_slot = 1` turns it on; turn it on before starting the game). In **Change Equipment**,

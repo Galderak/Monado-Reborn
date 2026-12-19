@@ -457,7 +457,9 @@ static void hud_preview_draw_samples(int lang, ImVec2 lo, ImVec2 hi, bool block_
     for (unsigned i = 0; i < count; ++i) {
         const auto &sample = samples[i];
         const bool custom = hud_scale_group_enabled(hud_preview_disabled, sample.group);
-        const float scale = custom ? hud_preview_scale / 100.f : 1.f;
+        const float base_scale = custom ? hud_preview_scale / 100.f : 1.f;
+        const float scale = sample.art == PreviewDigit1
+            ? hud_damage_scale(base_scale, g_settings.damage_number_scale) : base_scale;
         const ImVec2 anchor = hud_sample_anchor(sample);
         ImVec2 center(lo.x + (anchor.x + (sample.center.x - anchor.x) * scale) * fit,
                             lo.y + (anchor.y + (sample.center.y - anchor.y) * scale) * fit);

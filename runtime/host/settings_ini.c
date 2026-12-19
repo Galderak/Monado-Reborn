@@ -28,7 +28,7 @@ const char *const g_language_names[N_LANGUAGES] = {"Auto", "Japanese", "English"
                                                    "Chinese (Simplified)", "Chinese (Traditional)"};
 int g_upscaler_auto_choice = UPSCALE_FSR1;
 bool g_settings_first_run = false;
-Settings g_settings = {.fps = 30, .fps_overlay = true, .upscaler_auto = true, .volume = 1.0f, .bg_fps = 15, .display_index = -1, .hotkey_menu = XCDE_KEY_F1, .menu_pad_combo = true, .hotkey_party = XCDE_KEY_F2, .hotkey_screenshot = XCDE_KEY_F12, .hotkey_hud_config = XCDE_KEY_F3, .hotkey_hud = XCDE_KEY_F4, .hotkey_textswap = XCDE_KEY_F6, .textswap = false, .textswap_notify = true, .movie_audio = true, .battle_overworld_subtitles = true, .res_mode = RES_MATCH, .upscaler = UPSCALE_FSR1, .upscale_quality = UQ_QUALITY, .upscale_sharpness = -1.0f, .game_blur = false, .taa_off = true, .vsync = true, .ui_lang = XCDE_UI_EN, .gpu_index = -1, .gpu_profile = GPU_PROFILE_AUTO, .gpu_gpl = GPU_GPL_AUTO, .occlusion = OCCL_AUTO, .gpu_memory_budget = true, .input_rumble = true, .grass_lod = GRASS_DEFAULT, .environment_draw_distance = 100, .run_speed = 1.0f, .climb_speed = 1.0f, .ui_scale = 100,
+Settings g_settings = {.fps = 30, .fps_overlay = true, .upscaler_auto = true, .volume = 1.0f, .bg_fps = 15, .display_index = -1, .hotkey_menu = XCDE_KEY_F1, .menu_pad_combo = true, .hotkey_party = XCDE_KEY_F2, .hotkey_screenshot = XCDE_KEY_F12, .hotkey_hud_config = XCDE_KEY_F3, .hotkey_hud = XCDE_KEY_F4, .hotkey_textswap = XCDE_KEY_F6, .textswap = false, .textswap_notify = true, .movie_audio = true, .battle_overworld_subtitles = true, .res_mode = RES_MATCH, .upscaler = UPSCALE_FSR1, .upscale_quality = UQ_QUALITY, .upscale_sharpness = -1.0f, .game_blur = false, .taa_off = true, .vsync = true, .ui_lang = XCDE_UI_EN, .gpu_index = -1, .gpu_profile = GPU_PROFILE_AUTO, .gpu_gpl = GPU_GPL_AUTO, .occlusion = OCCL_AUTO, .gpu_memory_budget = true, .input_rumble = true, .grass_lod = GRASS_DEFAULT, .environment_draw_distance = 100, .run_speed = 1.0f, .climb_speed = 1.0f, .ui_scale = 100, .damage_number_scale = 100,
     .hdr_tonemapper = 1, .hdr_saturation_percent = 100, .hdr_gamma_percent = 120,
     .hdr_peak_nits = 1000, .hdr_ui_nits = 250, .hdr_paper_white_nits = 350,
     .cheat_damage_dealt_percent = 100, .cheat_damage_received_percent = 100, .cheat_exp_percent = 100, .cheat_ap_percent = 100,
@@ -336,6 +336,7 @@ void settings_load(void) {
         else if (!strcmp(k, "skip_launcher")) g_settings.skip_launcher = atoi(v) != 0 || !strcmp(v, "true");
         else if (!strcmp(k, "stick_deadzone")) { int d = atoi(v); g_settings.stick_deadzone = d < 0 ? 0 : d > 30 ? 30 : d; }
         else if (!strcmp(k, "party_switch")) g_party_switch = atoi(v) != 0;  // [XCDE] party mod (runtime/hle/party.c)
+        else if (!strcmp(k, "swap_autorun_quest_log")) g_settings.swap_autorun_quest_log = atoi(v) != 0;
         else if (!strcmp(k, "dpad_left_action")) g_settings.dpad_left_action = xcde_dpad_action_parse(v);    // [XCDE] GitHub #375
         else if (!strcmp(k, "dpad_right_action")) g_settings.dpad_right_action = xcde_dpad_action_parse(v);  // [XCDE] GitHub #375
         else if (!strcmp(k, "run_speed")) {  // [XCDE] GitHub #100: player movement multiplier
@@ -377,6 +378,7 @@ void settings_load(void) {
         else if (!strcmp(k, "hud_scale_overrides"))
             g_settings.hud_scale_disabled = (uint32_t)strtoul(v, NULL, 10) & HUD_SCALE_DISABLED_MASK;
         else if (!strcmp(k, "hud_screen_edges")) g_settings.hud_screen_edges = !strcmp(v, "1");
+        else if (!strcmp(k, "damage_number_scale")) g_settings.damage_number_scale = ui_scale_percent(atoi(v));
         else if (!strcmp(k, "ui_scale")) g_settings.ui_scale = ui_scale_percent(atoi(v));  // [XCDE] GitHub #121
         else if (!strcmp(k, "volume")) g_settings.volume = (float)atof(v) / 100.0f;
         else if (!strcmp(k, "audio_channels")) g_settings.audio_channels = audio_out_parse(v);  // [XCDE]
@@ -386,6 +388,8 @@ void settings_load(void) {
         else if (!strcmp(k, "hotkey_menu")) g_settings.hotkey_menu = xcde_hotkey_parse(v, XCDE_KEY_F1, false);
         else if (!strcmp(k, "menu_pad_combo")) g_settings.menu_pad_combo = atoi(v) != 0;
         else if (!strcmp(k, "hotkey_party")) g_settings.hotkey_party = xcde_hotkey_parse(v, XCDE_KEY_F2, true);
+        else if (!strcmp(k, "hotkey_quick_save")) g_settings.hotkey_quick_save = xcde_hotkey_parse(v, XCDE_KEY_NONE, true);
+        else if (!strcmp(k, "quick_save_triggers")) g_settings.quick_save_triggers = atoi(v) != 0;
         else if (!strcmp(k, "hotkey_screenshot")) g_settings.hotkey_screenshot = xcde_hotkey_parse(v, XCDE_KEY_F12, true);
         else if (!strcmp(k, "hotkey_hud_config")) g_settings.hotkey_hud_config = xcde_hotkey_parse(v, XCDE_KEY_F3, true);
         else if (!strcmp(k, "hotkey_hud")) g_settings.hotkey_hud = xcde_hotkey_parse(v, XCDE_KEY_F4, true);
@@ -417,6 +421,8 @@ void settings_load(void) {
       else if (!saw_launcher_lang) g_settings.ui_lang = xcde_ui_lang_detect(); }  // (first run: follow the OS language)
     g_settings.hotkey_hud_config = xcde_hotkey_hud_config_resolve(g_settings.hotkey_hud_config, g_settings.hotkey_menu,
         g_settings.hotkey_party, g_settings.hotkey_screenshot, g_settings.hotkey_hud);
+    g_settings.hotkey_quick_save = xcde_quick_save_key(g_settings.hotkey_quick_save, g_settings.hotkey_menu,
+        g_settings.hotkey_party, g_settings.hotkey_screenshot, g_settings.hotkey_hud_config, g_settings.hotkey_hud, g_settings.hotkey_textswap);
     g_settings.text_swap = false;  // [XCDE] a restart always shows the boot language
     gfx_fold_effects_off(&g_settings.graphics, &g_settings.effects_off);  // [XCDE] old checkboxes -> the Off choices
     xcde_foliage_configure(g_settings.grass_lod);  // [XCDE] the saved grass preset
@@ -500,6 +506,7 @@ void settings_save(void) {
     fprintf(f, "environment_draw_distance = %d\n", g_settings.environment_draw_distance);
     gfx_save(f, &g_settings.graphics);  // [XCDE]
     fprintf(f, "party_switch = %d\n", g_party_switch);
+    fprintf(f, "swap_autorun_quest_log = %d\n", g_settings.swap_autorun_quest_log);
     fprintf(f, "dpad_left_action = %s\ndpad_right_action = %s\n",
             xcde_dpad_action_ini_name(g_settings.dpad_left_action),
             xcde_dpad_action_ini_name(g_settings.dpad_right_action));  // [XCDE] GitHub #375
@@ -525,6 +532,7 @@ void settings_save(void) {
             g_settings.monado_autosave, g_settings.monado_autosave_minutes, g_settings.monado_autosave_count, g_settings.manual_save_delete);
     fprintf(f, "hud_scale_overrides = %u\n", (unsigned)g_settings.hud_scale_disabled);
     fprintf(f, "hud_screen_edges = %d\n", g_settings.hud_screen_edges);
+    fprintf(f, "damage_number_scale = %d\n", g_settings.damage_number_scale);
     fprintf(f, "ui_scale = %d\n", ui_scale_percent(g_settings.ui_scale));  // [XCDE] GitHub #121
     fprintf(f, "vulkan_api = %s\nfps_overlay = %d\n", g_settings.vulkan_api == 12 ? "1.2" : g_settings.vulkan_api == 13 ? "1.3" : g_settings.vulkan_api == 14 ? "1.4" : "auto", g_settings.fps_overlay);
     fprintf(f, "fps_overlay_style = %s\n", g_settings.fps_overlay_style == FPS_OVERLAY_SIMPLE ? "simple" : "detailed");
@@ -539,6 +547,8 @@ void settings_save(void) {
             audio_out_ini[audio_out_valid(g_settings.audio_channels)], g_settings.audio_device,
             g_settings.mute_unfocused, g_settings.bg_fps, g_settings.movie_audio, g_settings.battle_overworld_subtitles,
             g_settings.show_fps);
+    fprintf(f, "hotkey_quick_save = %s\nquick_save_triggers = %d\n",
+            xcde_hotkey_ini(g_settings.hotkey_quick_save, XCDE_KEY_NONE), g_settings.quick_save_triggers);
     fprintf(f, "hotkey_menu = %s\nmenu_pad_combo = %d\nhotkey_party = %s\nhotkey_screenshot = %s\nhotkey_hud_config = %s\nhotkey_hud = %s\nhotkey_textswap = %s\n",
             xcde_hotkey_ini(g_settings.hotkey_menu, XCDE_KEY_F1), g_settings.menu_pad_combo,
             xcde_hotkey_ini(g_settings.hotkey_party, XCDE_KEY_F2),

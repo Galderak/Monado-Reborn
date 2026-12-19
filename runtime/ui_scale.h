@@ -98,6 +98,11 @@ static inline bool hud_scale_group_enabled(uint32_t disabled, HudScaleGroup grou
 // xcde.ini ui_scale (percent) -> a valid setting: 100 (the game's own size) when missing or out of range below 1
 static inline int ui_scale_percent(int v) { return v <= 0 ? 100 : v < UI_SCALE_MIN ? UI_SCALE_MIN : v > 100 ? 100 : v; }
 
+// #496: digits and their impact art share an anchor and a relative size.
+static inline float hud_damage_scale(float combat_scale, int percent) {
+    return combat_scale * (ui_scale_percent(percent) / 100.f);
+}
+
 // the anchor along one axis for an element spanning [lo, hi] of a frame of the given size. An element near an edge
 // shrinks towards it (the minimap, the party list, the arts palette, the hints keep hugging their edge); any other
 // shrinks in place, around its own centre, and the pieces of a component that end up in different groups keep their

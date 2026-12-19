@@ -283,6 +283,7 @@ struct Cfg {
     int fullscreen_mode = FULLSCREEN_BORDERLESS;
     int display_index = -1;
     int aspect = ASPECT_UNLOCKED;
+    int damage_number_scale = 100;
     int ui_scale = 100;     // GitHub #121: HUD size in % (50..100), runtime/ui_scale.h
     bool hud_screen_edges = false;  // Placement is edited in the in-game HUD Scaling menu.
     int win_w = 1280, win_h = 720;  // window size (xcde.ini "window = WxH"); preserves custom sizes
@@ -306,6 +307,7 @@ struct Cfg {
     int cutscenes = 0;      // T224: 0 at the FPS setting, 1 at 30 (xcde.ini cutscenes = same | 30)
     bool cut_fg = false;    // T224: cutscenes at 30 + frame generation, gameplay without it (xcde.ini cutscenes = 30fg)
     bool party_switch = false;  // party mod: switch the controlled character (F2 / L2 + L1 / R1), runtime/hle/party.c
+    bool swap_autorun_quest_log = false;
     int dpad_left_action = XCDE_DPAD_ACTION_NONE;   // [XCDE] GitHub #375: D-pad Left during exploration
     int dpad_right_action = XCDE_DPAD_ACTION_NONE;  // [XCDE] GitHub #375: D-pad Right during exploration
     bool quickstep_slot = false; // dedicated Quick Step gem slot (Monado II port), runtime/hle/quickstep_*.c
@@ -341,6 +343,9 @@ struct Cfg {
     int hotkey_menu = XCDE_KEY_F1;
     bool menu_pad_combo = true;
     int hotkey_party = XCDE_KEY_F2;
+    int hotkey_textswap = XCDE_KEY_F6;
+    int hotkey_quick_save = XCDE_KEY_NONE;
+    bool quick_save_triggers = false;
     int hotkey_screenshot = XCDE_KEY_F12;
     int hotkey_hud_config = XCDE_KEY_F3;
     int hotkey_hud = XCDE_KEY_F4;
@@ -603,6 +608,7 @@ static void load() {
         else if (!strcmp(k, "display_index")) g.display_index = std::clamp(atoi(v), -1, 15);
         else if (!strcmp(k, "aspect")) g.aspect = !strcmp(v, "original") ? ASPECT_ORIGINAL : ASPECT_UNLOCKED;
         else if (!strcmp(k, "hud_screen_edges")) g.hud_screen_edges = !strcmp(v, "1");
+        else if (!strcmp(k, "damage_number_scale")) g.damage_number_scale = ui_scale_percent(atoi(v));
         else if (!strcmp(k, "ui_scale")) g.ui_scale = ui_scale_percent(atoi(v));
         else if (!strcmp(k, "window")) {
             int w, h;
@@ -633,6 +639,7 @@ static void load() {
         else if (!strcmp(k, "vsync")) g.vsync = atoi(v) != 0;
         else if (!strcmp(k, "cutscenes")) { g.cutscenes = !strcmp(v, "30") || !strcmp(v, "30fg") ? 1 : 0; g.cut_fg = !strcmp(v, "30fg"); }
         else if (!strcmp(k, "party_switch")) g.party_switch = atoi(v) != 0;
+        else if (!strcmp(k, "swap_autorun_quest_log")) g.swap_autorun_quest_log = atoi(v) != 0;
         else if (!strcmp(k, "dpad_left_action")) g.dpad_left_action = xcde_dpad_action_parse(v);    // [XCDE] GitHub #375
         else if (!strcmp(k, "dpad_right_action")) g.dpad_right_action = xcde_dpad_action_parse(v);  // [XCDE] GitHub #375
         else if (!strcmp(k, "quickstep_slot")) g.quickstep_slot = !strcmp(v, "1") || !strcmp(v, "true");
@@ -694,6 +701,9 @@ static void load() {
         else if (!strcmp(k, "hotkey_menu")) g.hotkey_menu = xcde_hotkey_parse(v, XCDE_KEY_F1, false);
         else if (!strcmp(k, "menu_pad_combo")) g.menu_pad_combo = atoi(v) != 0;
         else if (!strcmp(k, "hotkey_party")) g.hotkey_party = xcde_hotkey_parse(v, XCDE_KEY_F2, true);
+        else if (!strcmp(k, "hotkey_textswap")) g.hotkey_textswap = xcde_hotkey_parse(v, XCDE_KEY_F6, true);
+        else if (!strcmp(k, "hotkey_quick_save")) g.hotkey_quick_save = xcde_hotkey_parse(v, XCDE_KEY_NONE, true);
+        else if (!strcmp(k, "quick_save_triggers")) g.quick_save_triggers = atoi(v) != 0;
         else if (!strcmp(k, "hotkey_screenshot")) g.hotkey_screenshot = xcde_hotkey_parse(v, XCDE_KEY_F12, true);
         else if (!strcmp(k, "hotkey_hud_config")) g.hotkey_hud_config = xcde_hotkey_parse(v, XCDE_KEY_F3, true);
         else if (!strcmp(k, "hotkey_hud")) g.hotkey_hud = xcde_hotkey_parse(v, XCDE_KEY_F4, true);
@@ -758,6 +768,8 @@ static void load() {
       else if (!saw_launcher_lang) g.ui_lang = xcde_ui_lang_detect(); }  // (first run: follow the OS language)
     g.hotkey_hud_config = xcde_hotkey_hud_config_resolve(g.hotkey_hud_config, g.hotkey_menu, g.hotkey_party,
                                                          g.hotkey_screenshot, g.hotkey_hud);
+    g.hotkey_quick_save = xcde_quick_save_key(g.hotkey_quick_save, g.hotkey_menu,
+        g.hotkey_party, g.hotkey_screenshot, g.hotkey_hud_config, g.hotkey_hud, g.hotkey_textswap);
     gfx_fold_effects_off(&g.graphics, &g.effects_off);  // [XCDE] the old effect checkboxes -> their Off choices
     if (layout < 2) for (int i = 0; i < NACT; i++) if (!joined[i]) g.key[i] = k_def_key[i], g.key2[i] = k_def_key2[i];
 }
@@ -782,6 +794,7 @@ static bool save() {
             g.fullscreen, g.fullscreen_mode == FULLSCREEN_EXCLUSIVE ? "exclusive" : "borderless", g.display_index,
             g.win_w, g.win_h, k_res_ini[g.res], g.upscaler_auto ? "auto" : k_ups_ini[g.upscaler], xcde_aa_ini_name(g.antialias), g.show_fps);
     fprintf(f, "aspect = %s\n", g.aspect == ASPECT_ORIGINAL ? "original" : "auto");
+    fprintf(f, "damage_number_scale = %d\n", g.damage_number_scale);
     fprintf(f, "ui_scale = %d\n", ui_scale_percent(g.ui_scale));
     fprintf(f, "hud_screen_edges = %d\n", g.hud_screen_edges);
     fprintf(f, "vulkan_api = %s\nfps_overlay = %d\n", g.vulkan_api == 12 ? "1.2" : g.vulkan_api == 13 ? "1.3" : g.vulkan_api == 14 ? "1.4" : "auto", g.fps_overlay);
@@ -801,6 +814,7 @@ static bool save() {
     fprintf(f, "vsync = %d\n", g.vsync);
     fprintf(f, "cutscenes = %s\n", g.cut_fg ? "30fg" : g.cutscenes ? "30" : "same");
     fprintf(f, "party_switch = %d\n", g.party_switch);
+    fprintf(f, "swap_autorun_quest_log = %d\n", g.swap_autorun_quest_log);
     fprintf(f, "dpad_left_action = %s\ndpad_right_action = %s\n",
             xcde_dpad_action_ini_name(g.dpad_left_action),
             xcde_dpad_action_ini_name(g.dpad_right_action));  // [XCDE] GitHub #375
@@ -831,6 +845,9 @@ static bool save() {
     ultra_write(f);
     fprintf(f, "language2 = %s\n", k_lang_ini[g.lang2 >= 0 && g.lang2 < 10 ? g.lang2 : 0]);
     fprintf(f, "textswap = %d\ntextswap_notify = %d\n", g.textswap ? 1 : 0, g.textswap_notify ? 1 : 0);
+    fprintf(f, "hotkey_textswap = %s\n", xcde_hotkey_ini(g.hotkey_textswap, XCDE_KEY_F6));
+    fprintf(f, "hotkey_quick_save = %s\nquick_save_triggers = %d\n",
+            xcde_hotkey_ini(g.hotkey_quick_save, XCDE_KEY_NONE), g.quick_save_triggers);
     fprintf(f, "hotkey_menu = %s\nmenu_pad_combo = %d\nhotkey_party = %s\nhotkey_screenshot = %s\nhotkey_hud_config = %s\nhotkey_hud = %s\n",
             xcde_hotkey_ini(g.hotkey_menu, XCDE_KEY_F1), g.menu_pad_combo,
             xcde_hotkey_ini(g.hotkey_party, XCDE_KEY_F2),
@@ -1693,8 +1710,15 @@ static void fp_section() {
 static int cap_dev = -1, cap_slot = -1;  // dev 0 keyboard, 1 controller, 2 keyboard (second key)
 static Uint64 cap_until, cap_since;
 
+static bool launcher_key_bound(int key) {
+    for (int i = 0; i < NACT; ++i)
+        if (key && (key == g.key[i] || key == g.key2[i])) return true;
+    return false;
+}
+
 // a key / mouse input for the slot being captured: one already in use elsewhere (either column) takes the slot's old one
 static void capture_key(int k) {
+    if (k && k == g.hotkey_quick_save) return;
     int *t = cap_dev == 2 ? g.key2 : g.key, *o = cap_dev == 2 ? g.key : g.key2;
     for (int i = 0; i < NACT; i++) {
         if (t[i] == k && i != cap_slot) t[i] = t[cap_slot];
@@ -2369,6 +2393,8 @@ static void tab_graphics() {
     g.ui_scale = ui_scale_percent(g.ui_scale);
     ImGui::SetItemTooltip("%s", T("Shrinks the field and battle HUD towards its corners. Menus keep the game's own size.\nAlso in the game's F1 menu, Graphics tab (applies at once)."));
     ImGui::SetNextItemWidth(260 * g_scale);
+    ImGui::SliderInt(T("Damage numbers"), &g.damage_number_scale, UI_SCALE_MIN, 100, "%d %%", ImGuiSliderFlags_AlwaysClamp);
+    ImGui::SetNextItemWidth(260 * g_scale);
     {
         int wi = xcde_window_size_index(g.win_w, g.win_h);
         char current[48];
@@ -2620,6 +2646,7 @@ static void tab_controls() {
         monado_combo(T("Exploration D-pad Right"), &g.dpad_right_action, dp_labels, XCDE_DPAD_ACTION_COUNT);
         ImGui::SetItemTooltip("%s", T("Action triggered by pressing D-pad Right during normal field exploration (e.g. Change Time).\nBattle Arts navigation, menus, and L/R/ZL/ZR combos stay unchanged."));
     }
+    ImGui::Checkbox(T("Swap Auto-Run and Quest Log"), &g.swap_autorun_quest_log);
     if (ImGui::CollapsingHeader(T("Overlay, Party Switch, Screenshot & HUD Hotkeys"))) {
         auto hk_combo = [](const char *label, int *sc, int fb, bool allow_none, int lang) {
             (void)lang;  // (texts go through T(), which reads g.ui_lang)
@@ -2628,9 +2655,11 @@ static void tab_controls() {
                 for (int i = allow_none ? 0 : 1; i < XCDE_HOTKEY_COUNT; i++) {
                     const char *txt = i == 0 ? (T("None")) : xcde_hotkey_choices[i].label;
                     bool sel = (*sc == xcde_hotkey_choices[i].scancode);
-                    const int *const all[] = {&g.hotkey_menu, &g.hotkey_party, &g.hotkey_screenshot,
-                                              &g.hotkey_hud_config, &g.hotkey_hud};
-                    ImGui::BeginDisabled(xcde_hotkey_taken(xcde_hotkey_choices[i].scancode, sc, all, 5));
+                    const int *const all[] = {&g.hotkey_menu, &g.hotkey_party, &g.hotkey_screenshot, &g.hotkey_quick_save,
+                                              &g.hotkey_hud_config, &g.hotkey_hud, &g.hotkey_textswap};
+                    const int key = xcde_hotkey_choices[i].scancode;
+                    ImGui::BeginDisabled(xcde_hotkey_taken(key, sc, all, IM_ARRAYSIZE(all)) ||
+                        (sc == &g.hotkey_quick_save && (launcher_key_bound(key) || (key >= XCDE_KEY_F9 && key <= XCDE_KEY_F12))));
                     if (ImGui::Selectable(txt, sel)) *sc = xcde_hotkey_choices[i].scancode;
                     ImGui::EndDisabled();
                     if (sel) ImGui::SetItemDefaultFocus();
@@ -2644,6 +2673,8 @@ static void tab_controls() {
         ImGui::Checkbox(T("Start + Select opens overlay"), &g.menu_pad_combo);
         hk_combo(T("Party switch key"), &g.hotkey_party, XCDE_KEY_F2, true, lang);
         ImGui::SameLine();
+        hk_combo(T("Quick save key"), &g.hotkey_quick_save, XCDE_KEY_NONE, true, lang);
+        ImGui::Checkbox(T("Quick save with L2 + R2"), &g.quick_save_triggers);
         hk_combo(T("Screenshot key"), &g.hotkey_screenshot, XCDE_KEY_F12, true, lang);
         hk_combo(T("HUD Scaling menu key"), &g.hotkey_hud_config, XCDE_KEY_F3, true, lang);
         hk_combo(T("Toggle field HUD key"), &g.hotkey_hud, XCDE_KEY_F4, true, lang);
@@ -2725,6 +2756,8 @@ static void tab_qol() {
     ImGui::Checkbox(T("Monado autosave"), &g.monado_autosave);
     if (g.monado_autosave) {
         ImGui::SliderInt(T("Autosave interval"), &g.monado_autosave_minutes, 1, 60, "%d min", ImGuiSliderFlags_AlwaysClamp);
+    }
+    if (g.monado_autosave || g.hotkey_quick_save || g.quick_save_triggers) {
         ImGui::SliderInt(T("Autosaves to keep"), &g.monado_autosave_count, 1, MONADO_AUTOSAVE_MAX, "%d", ImGuiSliderFlags_AlwaysClamp);
     }
     ImGui::Checkbox(T("Allow manual save deletion"), &g.manual_save_delete);
