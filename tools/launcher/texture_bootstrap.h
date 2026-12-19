@@ -13,13 +13,22 @@ fi
 mkdir -p -- "$cache" "$mods"
 exec 9>"$cache/job.lock"
 flock -n 9 || fail "Another texture job is running."
-rm -f -- "$cache/cancel"
+cancel="$cache/cancel"
+report="$mods/.xcde-hd-status"
+if [[ $action == ultra-* ]]; then
+    [[ $action =~ ^ultra-([1-9]|[1-5][0-9]|6[0-3])$ ]] || fail "Invalid Ultra selection."
+    [[ -d "$dump/romfs" && -f "$dump/exefs/main" ]] || fail "Select an extracted game first."
+    mkdir -p -- "$mods/.ultra-work"
+    cancel="$mods/.ultra-work/stop"
+    report="$mods/.ultra-work/status"
+fi
+rm -f -- "$cancel"
 bundle="$cache/$digest.tar.gz"
 work=$(mktemp -d "$cache/job.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 status() {
-    printf '%s\n' "$1" >"$mods/.xcde-hd-status.$$"
-    mv -fT -- "$mods/.xcde-hd-status.$$" "$mods/.xcde-hd-status"
+    printf '%s\n' "$1" >"$report.$$"
+    mv -fT -- "$report.$$" "$report"
 }
 verified() {
     [[ -f $1 && ! -L $1 && $(stat -c %s -- "$1") == "$bytes" ]] &&
@@ -33,7 +42,7 @@ if [[ $action == generate ]]; then
     fi
 fi
 if ! verified "$bundle"; then
-    [[ $action == generate ]] || fail "The cached upscaler needed for safe removal is missing or damaged."
+    [[ $action == generate || $action == ultra-* ]] || fail "The cached upscaler needed for safe removal is missing or damaged."
     command -v curl >/dev/null || fail "The system downloader (curl) is unavailable."
     free=$(df -Pk -- "$cache" | awk 'END {print $4}')
     ((free >= 640*1024)) || fail "Allow 640 MiB free in the launcher data folder."
@@ -43,7 +52,7 @@ if ! verified "$bundle"; then
          --speed-limit 1024 --speed-time 90 --max-filesize "$bytes" -o "$part" "$url" &
     child=$!
     while kill -0 "$child" 2>/dev/null; do
-        if [[ -f "$cache/cancel" ]]; then
+        if [[ -f "$cancel" ]]; then
             kill "$child" 2>/dev/null || :
             wait "$child" || :
             status "Download stopped. Click Upscale textures to retry."
@@ -58,8 +67,13 @@ if ! verified "$bundle"; then
     verified "$part" || fail "Upscaler checksum mismatch. The download was discarded. Retry."
     mv -fT -- "$part" "$bundle"
 fi
-[[ $action != generate ]] || status "P|Preparing the verified upscaler..."
+[[ $action != generate && $action != ultra-* ]] || status "P|Preparing the verified upscaler..."
 tar -xzf "$bundle" --no-same-owner -C "$work" || fail "Could not unpack the upscaler. Check free disk space."
+if [[ $action == ultra-* ]]; then
+    [[ ! -f "$cancel" ]] || { status "Ultra stopped."; exit 0; }
+    "$work/build/ultra-python/bin/python3.13" -EsB "$work/tools/texture_pack/ultra_worker.py" "$dump" "$mods" --mask "${action#ultra-}"
+    exit 0
+fi
 export PATH="$work/bin:$PATH"
 python="$work/runtime/bin/python3.13"
 if [[ $action == generate ]]; then

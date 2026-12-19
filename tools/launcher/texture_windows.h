@@ -10,7 +10,7 @@ namespace texture_win {
 namespace fs = std::filesystem;
 using Path = fs::path;
 
-static HANDLE spawn(const Path &exe, std::initializer_list<Path> args, HANDLE log) {
+static HANDLE spawn(const Path &exe, const std::vector<Path>& args, HANDLE log, const wchar_t* cwd = nullptr) {
     std::wstring cmd = L"\"" + exe.native() + L"\"";
     for (const auto &arg : args) {
         auto s = arg.native();
@@ -24,7 +24,7 @@ static HANDLE spawn(const Path &exe, std::initializer_list<Path> args, HANDLE lo
     si.hStdOutput = si.hStdError = log;
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-                        nullptr, nullptr, &si, &pi)) return nullptr;
+                        nullptr, cwd, &si, &pi)) return nullptr;
     CloseHandle(pi.hThread);
     return pi.hProcess;
 }
@@ -42,10 +42,10 @@ static HANDLE start(const char *action, const std::string &dump, const std::stri
     return child;
 }
 
-static bool verified(const Path &file) {
+static bool verified(const Path &file, const char *digest, const char *size_str) {
     DWORD attr = GetFileAttributesW(file.c_str());
     if (attr == INVALID_FILE_ATTRIBUTES || (attr & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) ||
-        fs::file_size(file) != std::stoull(texture_bytes)) return false;
+        fs::file_size(file) != std::stoull(size_str)) return false;
     HCRYPTPROV provider = 0;
     HCRYPTHASH hash = 0;
     if (!CryptAcquireContextW(&provider, nullptr, nullptr, PROV_RSA_AES, CRYPT_VERIFYCONTEXT)) return false;
@@ -64,7 +64,7 @@ static bool verified(const Path &file) {
     if (!ok) return false;
     char hex[65];
     for (int i = 0; i < 32; ++i) snprintf(hex + i*2, 3, "%02x", bytes[i]);
-    return !strcmp(hex, texture_sha);
+    return !strcmp(hex, digest);
 }
 
 static int run() {
@@ -79,7 +79,15 @@ static int run() {
     struct DownloadStopped {};
     int result = 1;
     try {
-        bool build = action == L"generate";
+        bool ultra = action.native().rfind(L"ultra-", 0) == 0;
+        auto mask = ultra ? action.native().substr(6) : L"";
+        if (ultra && (mask.empty() || mask.size() > 2 || mask.find_first_not_of(L"0123456789") != std::wstring::npos ||
+                      std::stoi(mask) < 1 || std::stoi(mask) > 63))
+            throw std::runtime_error("Invalid Ultra selection.");
+        const char *url = ultra ? ultra_url : texture_url;
+        const char *digest = ultra ? ultra_sha : texture_sha;
+        const char *size_str = ultra ? ultra_bytes : texture_bytes;
+        bool build = ultra || action == L"generate";
         if (!build && action != L"upscaled-textures" && action != L".xcde-hd-staging")
             throw std::runtime_error("Invalid texture action.");
         if (build && (!fs::is_regular_file(dump/L"exefs/main") || !fs::is_directory(dump/L"romfs")))
@@ -88,14 +96,17 @@ static int run() {
         fs::create_directories(mods);
         lock = CreateFileW((cache/L"job.lock").c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, 0, nullptr);
         if (lock == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot lock cache. Check for another job.");
-        if (build && fs::exists(mods/L"upscaled-textures")) throw std::runtime_error("Existing mod preserved.");
-        if (build && !fs::exists(mods/L".xcde-hd-staging") && fs::space(mods).available < (9ULL<<30))
+        if (build && !ultra && fs::exists(mods/L"upscaled-textures")) throw std::runtime_error("Existing mod preserved.");
+        if (build && !ultra && !fs::exists(mods/L".xcde-hd-staging") && fs::space(mods).available < (9ULL<<30))
             throw std::runtime_error("Allow 9 GiB free for textures.");
         if (build && fs::space(cache).available < (640ULL<<20)) throw std::runtime_error("Allow 640 MiB free in the launcher folder.");
         auto dir = cache / (L"job-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
         if (!fs::create_directory(dir)) throw std::runtime_error("Cannot create worker directory.");
         work = dir;
-        auto cancel = cache/L"cancel", bundle = cache/(std::string(texture_sha)+".tar.gz");
+        if (ultra) fs::create_directories(mods/L".ultra-work");
+        auto cancel = ultra ? mods/L".ultra-work/stop" : cache/L"cancel";
+        auto report = ultra ? mods/L".ultra-work/status" : mods/L".xcde-hd-status";
+        auto bundle = cache/(std::string(digest)+".tar.gz");
         fs::remove(cancel);
         auto status = [&](const std::string &s) {
             if (!build) return;
@@ -105,7 +116,7 @@ static int run() {
             DWORD written;
             WriteFile(f, s.data(), (DWORD)s.size(), &written, nullptr);
             CloseHandle(f);
-            if (!MoveFileExW(tmp.c_str(), (mods/L".xcde-hd-status").c_str(), MOVEFILE_REPLACE_EXISTING))
+            if (!MoveFileExW(tmp.c_str(), report.c_str(), MOVEFILE_REPLACE_EXISTING))
                 DeleteFileW(tmp.c_str());
         };
         wchar_t system[MAX_PATH];
@@ -121,7 +132,7 @@ static int run() {
                     }
                     std::error_code ec;
                     auto size = fs::file_size(work/L"download", ec);
-                    if (!ec) status("D|" + std::to_string(size*1000/std::stoull(texture_bytes)) + "|Downloading upscaler from GitHub...");
+                    if (!ec) status("D|" + std::to_string(size*1000/std::stoull(size_str)) + "|Downloading upscaler from GitHub...");
                 }
             }
             DWORD code = 1;
@@ -133,15 +144,15 @@ static int run() {
         };
         try {
             status("P|Checking the upscaler cache...");
-            if (!verified(bundle)) {
+            if (!verified(bundle, digest, size_str)) {
                 if (!build) throw std::runtime_error("Cached worker missing or damaged. Cannot safely delete.");
                 auto part = work/L"download";
                 status("D|0|Downloading upscaler from GitHub...");
                 execute(spawn(Path(system)/L"curl.exe", {"-q","--proto","=https","--proto-redir","=https","-fsSL",
                     "--retry","2","--connect-timeout","20","--speed-limit","1024","--speed-time","90",
-                    "--max-filesize",texture_bytes,"-o",part,texture_url}, log), "GitHub download failed. Check connection and Windows curl.", true);
+                    "--max-filesize",size_str,"-o",part,url}, log), "GitHub download failed. Check connection and Windows curl.", true);
                 status("P|Verifying upscaler download...");
-                if (!verified(part)) throw std::runtime_error("Upscaler checksum failed.");
+                if (!verified(part, digest, size_str)) throw std::runtime_error("Upscaler checksum failed.");
                 if (!MoveFileExW(part.c_str(), bundle.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
                     throw std::runtime_error("Cannot replace damaged upscaler cache.");
             }
@@ -149,7 +160,11 @@ static int run() {
             execute(spawn(Path(system)/L"tar.exe", {"-xzf",bundle,"-C",work}, log), "Extraction failed. Check Windows tar and disk space.");
             auto python = work/L"python.exe", scripts = work/L"tools/texture_pack";
             if (build && fs::exists(cancel)) throw DownloadStopped{};
-            execute(build ? spawn(python, {"-X","utf8","-B",scripts/L"generate.py",dump,"--mods",mods,"--enable"}, log)
+            if (ultra) {
+                execute(spawn(work/L"build/ultra-python/python.exe",
+                              {"-X","utf8","-B",scripts/L"ultra_worker.py",dump,mods,"--mask",mask}, log, work.c_str()),
+                        "Ultra generation failed. See preceding log entry.");
+            } else execute(build ? spawn(python, {"-X","utf8","-B",scripts/L"generate.py",dump,"--mods",mods,"--enable"}, log)
                           : spawn(python, {"-X","utf8","-B",scripts/L"remove.py",mods,dump,action}, log),
                     "Texture worker failed. See preceding log entry.");
         } catch (const DownloadStopped &) {
