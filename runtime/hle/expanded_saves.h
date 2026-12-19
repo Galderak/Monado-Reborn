@@ -23,6 +23,7 @@ enum {
 
 AutosaveHistory xcde_save_history(unsigned story);
 unsigned xcde_save_manual_count(void);
+void xcde_quick_save_request(void);
 void xcde_save_timer_reset(void);
 void xcde_save_playing(uint64_t context);
 

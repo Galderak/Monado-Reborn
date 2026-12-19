@@ -20,6 +20,10 @@ static void frame(const float (*b)[4], int n, float *ax, float *ay) {
 static bool all_(int i0, int n, bool v) { for (int i = i0; i < n; i++) if (sc[i] != v) return false; return true; }
 
 int main(void) {
+    assert(near_(hud_damage_scale(1.f, 60), .6f));
+    assert(near_(hud_damage_scale(.8f, 75), .6f));
+    assert(near_(hud_damage_scale(.8f, 100), .8f));
+    assert(near_(hud_damage_scale(1.f, 20), .5f));
     float ax, ay, box[4];
 
     // settings: missing / 0 = the game's size, clamped to 50..100

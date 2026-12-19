@@ -151,6 +151,10 @@ int main(int argc, char **argv) {
     settings_load();
     assert(g_settings.battle_overworld_subtitles && subtitles_enabled);
     assert(g_settings.monado_autosave_count == MONADO_AUTOSAVE_MAX);
+    g_settings.swap_autorun_quest_log = true;
+    g_settings.damage_number_scale = 65;
+    g_settings.hotkey_quick_save = XCDE_KEY_F5;
+    g_settings.quick_save_triggers = true;
     g_settings.monado_autosave_count = 4;
     assert(!g_settings.hud_screen_edges);  // Missing key keeps the original placement.
     assert(g_cheats_reported == 1);  // [XCDE] damage dealt at 250 %: the achievements session goes Casual
@@ -224,8 +228,16 @@ int main(int argc, char **argv) {
     g_settings.gpu_uuid[0] = 0; g_settings.gpu_index = -1; g_settings.fps_overlay_style = FPS_OVERLAY_DETAILED;
     g_settings.cheat_damage_dealt = false; g_settings.cheat_damage_dealt_percent = 100; g_settings.cheat_enemy_health = false;
     g_settings.cheat_sp = false; g_settings.cheat_sp_percent = 0; g_settings.cheat_no_fall_damage = false;
+    g_settings.swap_autorun_quest_log = false;
+    g_settings.damage_number_scale = 100;
+    g_settings.hotkey_quick_save = XCDE_KEY_NONE;
+    g_settings.quick_save_triggers = false;
     g_settings.monado_autosave_count = 1;
     g_settings.cheat_high_jump = false; g_settings.camera_follow_jump = false; settings_load();
+    assert(g_settings.swap_autorun_quest_log);
+    assert(g_settings.damage_number_scale == 65);
+    assert(g_settings.hotkey_quick_save == XCDE_KEY_F5);
+    assert(g_settings.quick_save_triggers);
     assert(g_settings.monado_autosave_count == 4);
     assert(g_settings.fps_overlay_style == FPS_OVERLAY_SIMPLE);  // [XCDE] GitHub #39
     assert(g_settings.gpu_uuid[0] && g_settings.gpu_index == 1 && g_settings.stick_deadzone == 0);
@@ -377,6 +389,10 @@ int main(int argc, char **argv) {
     assert(g_settings.hotkey_party == XCDE_KEY_F3 && g_settings.hotkey_screenshot == XCDE_KEY_PRINTSCREEN);
     assert(g_settings.hotkey_hud_config == XCDE_KEY_F8);
     // An older xcde.ini with F3 on another hotkey: the HUD Scaling key yields instead of stealing it.
+    assert(xcde_quick_save_key(XCDE_KEY_F5, 0, 0, 0, 0, 0, 0) == XCDE_KEY_F5);
+    assert(xcde_quick_save_key(XCDE_KEY_F5, 0, XCDE_KEY_F5, 0, 0, 0, 0) == XCDE_KEY_NONE);
+    assert(xcde_quick_save_key(XCDE_KEY_F6, 0, 0, 0, 0, 0, XCDE_KEY_F6) == XCDE_KEY_NONE);
+    assert(xcde_quick_save_key(XCDE_KEY_F10, 0, 0, 0, 0, 0, 0) == XCDE_KEY_NONE);
     assert(xcde_hotkey_hud_config_resolve(XCDE_KEY_F3, XCDE_KEY_F1, XCDE_KEY_F3, XCDE_KEY_F12, XCDE_KEY_F4) == XCDE_KEY_NONE);
     assert(xcde_hotkey_hud_config_resolve(XCDE_KEY_F3, XCDE_KEY_F1, XCDE_KEY_F2, XCDE_KEY_F12, XCDE_KEY_F4) == XCDE_KEY_F3);
     {

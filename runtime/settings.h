@@ -82,10 +82,13 @@ typedef struct {
     int hotkey_menu;     // [XCDE] overlay menu key (default XCDE_KEY_F1)
     bool menu_pad_combo; // [XCDE] Start + Select opens the overlay menu (default true)
     int hotkey_party;    // [XCDE] party switch key (default XCDE_KEY_F2)
+    int hotkey_quick_save;
+    bool quick_save_triggers;
     int hotkey_screenshot; // [XCDE] screenshot key (default XCDE_KEY_F12)
     int hotkey_hud_config; // [XCDE] HUD Scaling menu key (default XCDE_KEY_F3)
     int hotkey_hud;      // [XCDE] toggle field HUD visibility key (default XCDE_KEY_F4)
     int hotkey_textswap; // [XCDE] live text-language swap key (default XCDE_KEY_F6; runtime/hle/textswap.c)
+    bool swap_autorun_quest_log;
     int dpad_left_action;  // [XCDE] GitHub #375: XCDE_DPAD_ACTION_* for D-pad Left during exploration
     int dpad_right_action; // [XCDE] GitHub #375: XCDE_DPAD_ACTION_* for D-pad Right during exploration
     bool hide_hud;       // [XCDE] live runtime toggle (not saved): hide field/battle HUD for screenshots
@@ -107,6 +110,7 @@ typedef struct {
     bool run_speed_combat_default; // [XCDE] GitHub #365: keep default 1x movement speed during combat
     uint32_t hud_scale_disabled; // HUD scaling overrides relative to each group’s default.
     bool hud_screen_edges; // Move edge HUD groups to the screen edges on non-16:9 displays (default: centered).
+    int damage_number_scale;  // Percent of floating combat text size
     int ui_scale;        // [XCDE] GitHub #121: HUD size in % of the game's (50..100; xcde.ini ui_scale): runtime/ui_scale.h
     int language;        // LANG_AUTO or an index into g_language_codes: the game's text language
     int language2;       // LANG_AUTO or an index into g_language_codes: live-swap target (runtime/hle/textswap.c)

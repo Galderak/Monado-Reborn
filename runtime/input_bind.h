@@ -5,6 +5,7 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 #include <stdio.h>
 
 #ifdef __cplusplus
@@ -34,6 +35,18 @@ enum {
     BIND_PARTY_UP, BIND_PARTY_DOWN,
     BIND_KEY_COUNT                                       // keyboard: buttons + both sticks + actions
 };
+
+// #454: latch the mapping until release. Opening the quest log while holding
+// Up must not generate a second, opposite press in the menu.
+static inline uint64_t input_swap_field_dpad(uint64_t buttons, bool exploring, bool *held, bool *swap) {
+    const uint64_t vertical = (1ull << BIND_UP) | (1ull << BIND_DOWN);
+    const uint64_t modifiers = (1ull << BIND_L) | (1ull << BIND_R) | (1ull << BIND_ZL) | (1ull << BIND_ZR);
+    if (!*held) *swap = exploring && !(buttons & modifiers);
+    *held = (buttons & vertical) != 0;
+    if (*swap && *held && (buttons & vertical) != vertical) buttons ^= vertical;
+    return buttons;
+}
+
 enum { BIND_DEV_PAD, BIND_DEV_KEY, BIND_DEV_KEY2 };  // (KEY2: each keyboard input's second key)
 // [XCDE] Mouse buttons and the wheel bind like keys: values from BIND_MOUSE_BASE (above every SDL_Scancode)
 enum {
@@ -70,6 +83,40 @@ enum {
     PADB_LABEL_A, PADB_LABEL_B, PADB_LABEL_X, PADB_LABEL_Y,
     PADB_HOST_COUNT
 };
+// #498: after a chord, releasing one trigger must not start a fresh press.
+// Once a single trigger has reached the game it cannot become a chord.
+enum { QUICK_CHORD_MS = 80, QUICK_LT = 1u << PADB_LTRIGGER, QUICK_RT = 1u << PADB_RTRIGGER,
+       QUICK_TRIGGERS = QUICK_LT | QUICK_RT };
+typedef struct {
+    uint64_t deadline;
+    uint32_t first;
+    bool consumed, passthrough;
+} QuickChord;
+
+static inline bool quick_chord_update(QuickChord *s, uint32_t buttons, uint64_t now, bool allowed) {
+    uint32_t down = buttons & QUICK_TRIGGERS;
+    if (!down) {
+        memset(s, 0, sizeof *s);
+        return false;
+    }
+    if (s->consumed || s->passthrough) return false;
+    if (!allowed || (s->first && (now >= s->deadline || !(down & s->first)))) {
+        s->passthrough = true;
+        s->first = 0;
+        return false;
+    }
+    if (down == QUICK_TRIGGERS) {
+        s->consumed = true;
+        s->first = 0;
+        return true;
+    }
+    if (!s->first) {
+        s->first = down;
+        s->deadline = now + QUICK_CHORD_MS;
+    }
+    return false;
+}
+
 // The SDL face button (south / east / west / north) that carries label PADB_LABEL_A + i on the open pad
 int input_face_label_button(int i);
 // host -> the SDL button (or trigger) it is on the open pad: a PADB_LABEL_* resolved, the rest as they are
@@ -78,6 +125,12 @@ int bind_pad_physical(int host);
 extern int16_t g_bind_pad[BIND_PAD_COUNT];  // PADB value per Switch button
 extern int16_t g_bind_key[BIND_KEY_COUNT];  // SDL_Scancode (or BIND_MOUSE_*) per input (0 = none)
 extern int16_t g_bind_key2[BIND_KEY_COUNT]; // its second key
+
+static inline bool input_key_bound(int key) {
+    for (int i = 0; i < BIND_KEY_COUNT; ++i)
+        if (key && (key == g_bind_key[i] || key == g_bind_key2[i])) return true;
+    return false;
+}
 
 const char *bind_input_name(int slot);         // "A", "D-pad Up", "Left stick Up"
 const char *bind_pad_label(int host, int fam); // controller button in the pad family's own words (fam: input_pad_family)

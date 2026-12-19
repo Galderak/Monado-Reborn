@@ -548,9 +548,11 @@ static void hotkey_combo(const char *label, int *scancode, int fallback, bool al
         for (int i = allow_none ? 0 : 1; i < XCDE_HOTKEY_COUNT; i++) {
             const char *txt = i == 0 ? (T("None")) : xcde_hotkey_choices[i].label;
             bool sel = (*scancode == xcde_hotkey_choices[i].scancode);
-            const int *const all[] = {&g_settings.hotkey_menu, &g_settings.hotkey_party, &g_settings.hotkey_screenshot,
+            const int *const all[] = {&g_settings.hotkey_menu, &g_settings.hotkey_party, &g_settings.hotkey_screenshot, &g_settings.hotkey_quick_save,
                                       &g_settings.hotkey_hud_config, &g_settings.hotkey_hud, &g_settings.hotkey_textswap};
-            ImGui::BeginDisabled(xcde_hotkey_taken(xcde_hotkey_choices[i].scancode, scancode, all, 6));
+            const int key = xcde_hotkey_choices[i].scancode;
+            ImGui::BeginDisabled(xcde_hotkey_taken(key, scancode, all, IM_ARRAYSIZE(all)) ||
+                (scancode == &g_settings.hotkey_quick_save && (input_key_bound(key) || (key >= XCDE_KEY_F9 && key <= XCDE_KEY_F12))));
             if (ImGui::Selectable(txt, sel)) *scancode = xcde_hotkey_choices[i].scancode;
             ImGui::EndDisabled();
             if (sel) ImGui::SetItemDefaultFocus();
@@ -1240,6 +1242,7 @@ static void ui(void) {
                     g_settings.ui_scale = ui_scale_percent(hs);
                 overlay_preview_zone = false;
                 ImGui::SetItemTooltip("%s", T("Shrinks the field and battle HUD towards its corners (minimap, party, arts palette, hints).\nMenus keep the game's own size. Applies at once."));
+                overlay_slider(T("Damage numbers"), &g_settings.damage_number_scale, UI_SCALE_MIN, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp);
                 if (overlay_button(T("Configure HUD scaling")))
                     hud_preview_begin();
                 overlay_preview_zone = true;
@@ -1263,6 +1266,7 @@ static void ui(void) {
             overlay_slider(T("Stick deadzone (%)"), &g_settings.stick_deadzone, 0, 30, "%d", 0);
             ImGui::SeparatorText(T("Exploration D-pad Shortcuts"));
             {
+                overlay_checkbox(T("Swap Auto-Run and Quest Log"), &g_settings.swap_autorun_quest_log);
                 const char *dp_labels[XCDE_DPAD_ACTION_COUNT];
                 for (int i = 0; i < XCDE_DPAD_ACTION_COUNT; i++) dp_labels[i] = xcde_ui_text(lang, xcde_dpad_action_label(i));
                 g_settings.dpad_left_action = xcde_dpad_action_valid(g_settings.dpad_left_action);
@@ -1286,6 +1290,8 @@ static void ui(void) {
             hotkey_combo(T("Overlay menu key"), &g_settings.hotkey_menu, XCDE_KEY_F1, false, lang);
             overlay_checkbox(T("Open overlay with Start + Select"), &g_settings.menu_pad_combo);
             hotkey_combo(T("Party switch key"), &g_settings.hotkey_party, XCDE_KEY_F2, true, lang);
+            hotkey_combo(T("Quick save key"), &g_settings.hotkey_quick_save, XCDE_KEY_NONE, true, lang);
+            overlay_checkbox(T("Quick save with L2 + R2"), &g_settings.quick_save_triggers);
             hotkey_combo(T("Screenshot key"), &g_settings.hotkey_screenshot, XCDE_KEY_F12, true, lang);
             hotkey_combo(T("HUD Scaling menu key"), &g_settings.hotkey_hud_config, XCDE_KEY_F3, true, lang);
             hotkey_combo(T("Hide HUD"), &g_settings.hotkey_hud, XCDE_KEY_F4, true, lang);
@@ -1339,7 +1345,8 @@ static void ui(void) {
             if (timed && overlay_slider(T("Autosave interval"), &minutes, 1, 60, "%d min", ImGuiSliderFlags_AlwaysClamp))
                 __atomic_store_n(&g_settings.monado_autosave_minutes, minutes, __ATOMIC_RELAXED);
             int count = g_settings.monado_autosave_count;
-            if (timed && overlay_slider(T("Autosaves to keep"), &count, 1, int(MONADO_AUTOSAVE_MAX), "%d", ImGuiSliderFlags_AlwaysClamp))
+            if ((timed || g_settings.hotkey_quick_save || g_settings.quick_save_triggers) &&
+                overlay_slider(T("Autosaves to keep"), &count, 1, int(MONADO_AUTOSAVE_MAX), "%d", ImGuiSliderFlags_AlwaysClamp))
                 __atomic_store_n(&g_settings.monado_autosave_count, count, __ATOMIC_RELAXED);
             if (overlay_checkbox(T("Allow manual save deletion"), &deletion))
                 __atomic_store_n(&g_settings.manual_save_delete, deletion, __ATOMIC_RELAXED);

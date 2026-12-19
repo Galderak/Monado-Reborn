@@ -12882,7 +12882,7 @@ extern bool party_subtitle_native_active(void);
 extern const char *party_subtitle_row(unsigned row);
 
 static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax, float *ay,
-                             HudScaleGroup *group, bool *party_spell_draw, int *subtitle_row, bool subtitle_layout, float hit_box[4]) {
+                             HudScaleGroup *group, bool *damage_draw, bool *party_spell_draw, int *subtitle_row, bool subtitle_layout, float hit_box[4]) {
     *subtitle_row = -1;
     *party_spell_draw = false;
     static uint64_t hud_draw_serial;
@@ -13695,6 +13695,7 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
         }
         *ax = impact_x;
         *ay = impact_y;
+        *damage_draw = impact;
         *group = impact ? HUD_SCALE_COMBAT_TEXT : HUD_SCALE_ENEMY_EFFECTS;
         return true;
     }
@@ -13759,6 +13760,7 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
             *ax = digit_x;
             *ay = digit_y;
         }
+        *damage_draw = battle_digits;
         *group = HUD_SCALE_COMBAT_TEXT;
         return true;
     }
@@ -15829,8 +15831,9 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
         }
     }
 
+    const bool resize_damage = g_settings.damage_number_scale != 100;
     bool ui_classify = !ui_stretch && presented &&
-        (fabsf(pass_sx - pass_sy) > 0.01f * pass_sy || ui_s != 1.0f ||
+        (fabsf(pass_sx - pass_sy) > 0.01f * pass_sy || resize_damage || ui_s != 1.0f ||
          g_settings.hide_hud || preview || live_subtitles);
     // The battle timing flare draws into the scene before the Layout HUD.
     // The timing streak follows its 32 px disk. Standalone 64 px scene
@@ -16146,11 +16149,12 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
                 hud_shift_x = box_ox;
             }
             // [XCDE] #121: the HUD only - menus are whole-screen layouts and stay as the game draws them
-            if (!loading_logo && ((ui_s != 1.0f || g_settings.hide_hud || preview || edge_hud || live_subtitles) && (!ui_menu || live_subtitles))) {
+            if (!loading_logo && ((resize_damage || ui_s != 1.0f || g_settings.hide_hud || preview || edge_hud || live_subtitles) && (!ui_menu || live_subtitles))) {
                 bool party_spell_draw;
                 int subtitle_row;
+                bool damage_draw = false;
                 bool hud_draw = ui_scale_element(r, indexed, pr->fi, &ui_s_ax, &ui_s_ay, &preview_group,
-                                                 &party_spell_draw, &subtitle_row, live_subtitles, preview ? preview_box : NULL);
+                                                 &damage_draw, &party_spell_draw, &subtitle_row, live_subtitles, preview ? preview_box : NULL);
                 if (native_plate_row >= 0) {
                     subtitle_row = native_plate_row;
                     ui_s_ax = ui_s_ay = 0.f;
@@ -16182,6 +16186,10 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
                 }
                 uint32_t disabled = preview ? menu_hud_preview_disabled() : g_settings.hud_scale_disabled;
                 ui_s_draw = hud_draw && ui_s != 1.0f && hud_scale_group_enabled(disabled, preview_group);
+                if (damage_draw && resize_damage) {
+                    ui_s = hud_damage_scale(ui_s_draw ? ui_s : 1.f, g_settings.damage_number_scale);
+                    ui_s_draw = ui_s != 1.f;
+                }
                 // Bubble vertices can extend beyond the guest's right edge.
                 // Keep the scaled geometry in the clip volume and let the
                 // physical target bounds clip it.
