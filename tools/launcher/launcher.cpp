@@ -3900,7 +3900,7 @@ int main(int argc, char **argv) {
         char *args[] = {argv[0], mode, argv[2], nullptr};
         int result = launcher_main(3, args);
         if (result) return result;
-        std::string exe = g_exe_dir + "/xcde.exe";
+        std::string exe = game_exe();
         std::vector<const char *> command = {exe.c_str()};
         for (int i = 1; i < argc; ++i) command.push_back(argv[i]);
         command.push_back(nullptr);
