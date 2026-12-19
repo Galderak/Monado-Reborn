@@ -68,6 +68,10 @@ def run(dump, mods, names):
             "outputs",
             "catalog.json",
             "catalog.tmp",
+            "skipped.json",
+            "skipped.tmp",
+            "batch-skipped.json",
+            "batch-skipped.tmp",
         )
     ):
         raise ValueError("Unsafe Ultra work file")
@@ -115,6 +119,7 @@ def run(dump, mods, names):
         catalog, aliases = json.loads(catalog_file.read_text())
     total = sum(v[0] in names for v in catalog.values())
     done = reused = 0
+    skipped_all = {}
 
     def progress(label, count=0):
         current = done + count
@@ -188,9 +193,12 @@ def run(dump, mods, names):
                     (scratch / (k + SUFFIX)).unlink(missing_ok=True)
                 spec = work / "batch.json"
                 spec.write_text(json.dumps(batch))
+                batch_skipped = work / "batch-skipped.json"
+                batch_skipped.unlink(missing_ok=True)
                 env = dict(
                     os.environ,
                     XCDE_AREA_OUTPUT=str(scratch),
+                    XCDE_ULTRA_SKIPPED=str(batch_skipped),
                     OPENBLAS_NUM_THREADS="1",
                     ULTRA_ROMFS=str(rom),
                     ULTRA_MODS=str(mods),
@@ -238,12 +246,23 @@ def run(dump, mods, names):
                         else:
                             os.killpg(proc.pid, signal.SIGTERM)
                         proc.wait()
+                if not proc.returncode and batch_skipped.is_file() and not linked(batch_skipped):
+                    reported = json.loads(batch_skipped.read_text())
+                    for k, info in reported.items():
+                        if k in pending and info.get("expected") == catalog[k][3]:
+                            pending.remove(k)
+                            skipped_all[k] = dict(info, category=name)
+                batch_skipped.unlink(missing_ok=True)
                 if proc.returncode or pending:
                     raise RuntimeError(f"Incomplete {name} batch. See build/ultra.log")
         for low, k in aliases.items():
             if catalog[k][0] != name:
                 continue
             src, dst = out / (k + SUFFIX), out / (low + SUFFIX)
+            if not src.is_file():
+                if k in skipped_all:
+                    continue
+                raise FileNotFoundError(f"Missing Ultra texture {src}")
             if dst.exists() and dst.samefile(src):
                 continue
             tmp = dst.with_suffix(".part")
@@ -255,10 +274,19 @@ def run(dump, mods, names):
             tmp.replace(dst)
         if folder == stage:
             stage.rename(final)
-    publish(
-        status,
-        f"Ultra ready. {done} textures, {reused} reused. Changes apply on next launch.",
-    )
+    skipped_record = work / "skipped.json"
+    if skipped_all:
+        publish(skipped_record, json.dumps(skipped_all, sort_keys=True))
+        publish(
+            status,
+            f"Ultra ready. {done} textures, {reused} reused, {len(skipped_all)} skipped. See build/ultra.log.",
+        )
+    else:
+        skipped_record.unlink(missing_ok=True)
+        publish(
+            status,
+            f"Ultra ready. {done} textures, {reused} reused. Changes apply on next launch.",
+        )
 
 
 if __name__ == "__main__":

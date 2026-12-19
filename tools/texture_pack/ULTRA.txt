@@ -24,7 +24,9 @@ you installed. The worker cache is build/ultra-cache.
 
 If generation fails, check build/ultra.log. Different game revisions, fitted
 pack versions or driver rounding can prevent exact verification. Rejected files
-are not installed. See build/ultra.log for Vulkan device indices. Set XCDE_ULTRA_GPU before
+are not installed; isolated mismatches in a working batch are logged to
+build/ultra.log and skipped so the remaining textures finish (set
+XCDE_ULTRA_VERIFY=strict to abort on the first mismatch). See build/ultra.log for Vulkan device indices. Set XCDE_ULTRA_GPU before
 starting the launcher. No dedicated CPU backend is included.
 
 This preview includes the NCNN conversion of Kim2091's 4x-UltraSharp model,
