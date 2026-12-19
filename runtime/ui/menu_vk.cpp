@@ -1032,13 +1032,35 @@ static void ui(void) {
                 const char *tone_mappers[] = {"Neutwo", "PsychoV35"};
                 overlay_choices(T("HDR tone mapper"),
                              &g_settings.hdr_tonemapper, tone_mappers, IM_ARRAYSIZE(tone_mappers));
+                HdrGrading &grade = g_settings.hdr_grading;
+                const char *display_modes[] = {T("Custom"), "sRGB", "2.2", "BT.1886"};
+                overlay_choices(T("Scene gamma"), &grade.display_gamma, display_modes, IM_ARRAYSIZE(display_modes));
                 float gamma = g_settings.hdr_gamma_percent / 100.0f;
-                if (overlay_slider(T("HDR gamma"), &gamma, 0.50f, 2.00f,
+                if (overlay_slider(grade.display_gamma ? T("UI gamma") : T("HDR gamma"), &gamma, 0.50f, 2.00f,
                                        "%.2f", ImGuiSliderFlags_AlwaysClamp))
                     g_settings.hdr_gamma_percent = (int)lroundf(gamma * 100.0f);
-                ImGui::SetItemTooltip("%s", T("Above 1.00 darkens HDR scene and UI midtones. Black and reference whites are preserved."));
+                if (!grade.display_gamma) ImGui::SetItemTooltip("%s", T("Above 1.00 darkens HDR scene and UI midtones. Black and reference whites are preserved."));
+                overlay_slider(T("Highlight hue correction"),
+                                 &g_settings.hdr_hue_percent, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+                ImGui::SetItemTooltip("%s", T("Shifts bright colors toward their SDR hue. Compare 0% and 100% on orange flames or blue glows. White stays white."));
+                overlay_slider(T("Highlight desaturation"),
+                                 &g_settings.hdr_blowout_percent, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+                ImGui::SetItemTooltip("%s", T("Fades bright colors toward white where the SDR image loses color."));
+                const char *saturation_modes[] = {"RGB", "OKLab"};
+                overlay_choices(T("Saturation mode"), &grade.perceptual, saturation_modes, IM_ARRAYSIZE(saturation_modes));
                 overlay_slider(T("HDR saturation"),
                                  &g_settings.hdr_saturation_percent, 0, 200, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+                auto grade_slider = [](const char *name, int &value, int low, int high) {
+                    overlay_slider(name, &value, low, high, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+                };
+                grade_slider(T("Highlight saturation"), grade.highlight_saturation, 0, 200);
+                grade_slider(T("Exposure"), grade.exposure, 0, 200);
+                grade_slider(T("Highlights"), grade.highlights, 25, 175);
+                grade_slider(T("Shadow brightness"), grade.shadows, 25, 175);
+                grade_slider(T("Contrast"), grade.contrast, 50, 150);
+                grade_slider(T("Glare compensation"), grade.flare, 0, 100);
+                grade_slider(T("LUT strength"), grade.lut, 0, 100);
+                grade_slider(T("Bloom intensity"), grade.bloom, 0, 100);
                 if (overlay_slider(T("Maximum brightness"),
                                      &g_settings.hdr_peak_nits, 400, 4000, "%d nits", 0)) {
                     if (g_settings.hdr_peak_nits < g_settings.hdr_paper_white_nits)

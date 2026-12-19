@@ -40,6 +40,7 @@
 #include "../../runtime/window_size.h"  // [XCDE] window size presets, shared with the F1 menu
 #include "../../runtime/perf_overlay_opts.h"  // GitHub #147
 #include "../../runtime/grass_lod.h"
+#include "../../runtime/hdr_grading.h"
 #include "../../runtime/autosave_history.h"
 #include "../../runtime/graphics_options.h"
 #include "../../runtime/audio_options.h"  // [XCDE] audio output channel policy (auto / stereo / 5.1)
@@ -300,6 +301,9 @@ struct Cfg {
     int hdr_tonemapper = 1;
     int hdr_gamma_percent = 120;
     int hdr_saturation_percent = 100;
+    HdrGrading hdr_grading = HDR_GRADING_DEFAULTS;
+    int hdr_hue_percent = 50;
+    int hdr_blowout_percent = 50;
     int hdr_peak_nits = 1000;
     int hdr_paper_white_nits = 350;
     int hdr_ui_nits = 250;
@@ -586,6 +590,7 @@ static void load() {
     for (int i = 0; i < NACT; i++) g.key[i] = k_def_key[i], g.key2[i] = k_def_key2[i];
     FILE *f = xcde_utf8_fopen(path("xcde.ini").c_str(), "r");
     if (!f) { first_run = errno == ENOENT; g.ui_lang = xcde_ui_lang_detect(); return; }  // (first run: follow the OS language)
+    bool old_gamma = false, old_saturation = false, display_mode = false, saturation_mode = false;
     bool saw_launcher_lang = false;
     bool saw_cheats_enabled = false;  // [XCDE] master switch key present? (absent + cheats configured = pre-switch ini: see below)
     int layout = 1;  // (bind_layout: an older file's keyboard lines are the old layout - the new defaults replace them)
@@ -629,10 +634,16 @@ static void load() {
         else if (!strcmp(k, "depth_of_field")) g.dof = atoi(v) != 0;
         else if (!strcmp(k, "game_blur")) g.game_blur = atoi(v) != 0;
         else if (!strcmp(k, "taa")) g.taa = atoi(v) != 0;
+        else if (hdr_grading_load(&g.hdr_grading, k, v)) {
+            display_mode |= !strcmp(k, "hdr_display_gamma");
+            saturation_mode |= !strcmp(k, "hdr_perceptual_saturation");
+        }
         else if (!strcmp(k, "hdr_enabled")) g.hdr_enabled = atoi(v) != 0;
         else if (!strcmp(k, "hdr_tonemapper")) g.hdr_tonemapper = atoi(v);
-        else if (!strcmp(k, "hdr_gamma_percent")) g.hdr_gamma_percent = atoi(v);
-        else if (!strcmp(k, "hdr_saturation_percent")) g.hdr_saturation_percent = atoi(v);
+        else if (!strcmp(k, "hdr_gamma_percent")) { old_gamma = true; g.hdr_gamma_percent = atoi(v); }
+        else if (!strcmp(k, "hdr_hue_percent")) { int n = atoi(v); g.hdr_hue_percent = n < 0 ? 0 : n > 100 ? 100 : n; }
+        else if (!strcmp(k, "hdr_blowout_percent")) { int n = atoi(v); g.hdr_blowout_percent = n < 0 ? 0 : n > 100 ? 100 : n; }
+        else if (!strcmp(k, "hdr_saturation_percent")) { old_saturation = true; g.hdr_saturation_percent = atoi(v); }
         else if (!strcmp(k, "hdr_peak_nits")) g.hdr_peak_nits = atoi(v);
         else if (!strcmp(k, "hdr_paper_white_nits")) g.hdr_paper_white_nits = atoi(v);
         else if (!strcmp(k, "hdr_ui_nits")) g.hdr_ui_nits = atoi(v);
@@ -752,6 +763,9 @@ static void load() {
         else if (!strcmp(k, "game_dump")) snprintf(g.game_dump, sizeof g.game_dump, "%s", v);
         else if (!strcmp(k, "gamebuild_in_dump")) g.gamebuild_in_dump = atoi(v) != 0;
     }
+    // Keep saved grades from before the display and saturation selectors.
+    if (old_gamma && !display_mode) g.hdr_grading.display_gamma = 0;
+    if (old_saturation && !saturation_mode) g.hdr_grading.perceptual = 0;
     fclose(f);
     if (!saw_cheats_enabled && !g.cheats.cheats_enabled) {
         // [XCDE] Migration (as in the game, settings_ini.c): a pre-switch ini with cheats already on keeps them on,
@@ -807,6 +821,9 @@ static bool save() {
     fprintf(f, "depth_of_field = %d\n", g.dof);
     fprintf(f, "game_blur = %d\n", g.game_blur);
     fprintf(f, "taa = %d\n", g.taa);
+    hdr_grading_save(f, &g.hdr_grading);
+    fprintf(f, "hdr_hue_percent = %d\n", g.hdr_hue_percent);
+    fprintf(f, "hdr_blowout_percent = %d\n", g.hdr_blowout_percent);
     fprintf(f, "hdr_enabled = %d\nhdr_tonemapper = %d\nhdr_gamma_percent = %d\nhdr_saturation_percent = %d\n",
             g.hdr_enabled, g.hdr_tonemapper, g.hdr_gamma_percent, g.hdr_saturation_percent);
     fprintf(f, "hdr_peak_nits = %d\nhdr_paper_white_nits = %d\nhdr_ui_nits = %d\n",

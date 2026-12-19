@@ -149,6 +149,11 @@ int main(int argc, char **argv) {
           "future_plugin = preserve this\n", f); fclose(f);
     g_settings.hud_screen_edges = true;
     settings_load();
+    assert(g_settings.hdr_tonemapper == 1 && g_settings.hdr_saturation_percent == 100);
+    assert(g_settings.hdr_hue_percent == 50 && g_settings.hdr_blowout_percent == 50);
+    assert(g_settings.hdr_grading.display_gamma == 2 && g_settings.hdr_grading.perceptual == 1);
+    assert(g_settings.hdr_grading.highlight_saturation == 90 && g_settings.hdr_grading.bloom == 85);
+    assert(g_settings.hdr_grading.lut == 100 && g_settings.hdr_grading.flare == 0);
     assert(g_settings.battle_overworld_subtitles && subtitles_enabled);
     assert(g_settings.monado_autosave_count == MONADO_AUTOSAVE_MAX);
     g_settings.swap_autorun_quest_log = true;
@@ -575,5 +580,22 @@ int main(int argc, char **argv) {
     xcde_quality_apply(&g_settings, QUALITY_BALANCED);
     assert(!g_settings.fsr4_on_restart);
     set_env("RECOMPLAUNCHER", NULL);
+    // Existing profiles keep the old curve until an explicit mode is saved.
+    f = fopen(argv[1], "w"); assert(f);
+    fputs("hdr_gamma_percent = 115\nhdr_saturation_percent = 110\n"
+          "hdr_hue_percent = 0\nhdr_blowout_percent = 120\n", f); fclose(f);
+    settings_load();
+    assert(!g_settings.hdr_grading.display_gamma && !g_settings.hdr_grading.perceptual);
+    assert(g_settings.hdr_hue_percent == 0 && g_settings.hdr_blowout_percent == 100);
+    g_settings.hdr_grading = (HdrGrading){3, 1, 120, 110, 105, 95, 10, 80, 65, 75};
+    settings_save();
+    g_settings.hdr_grading = (HdrGrading){0};
+    g_settings.hdr_hue_percent = g_settings.hdr_blowout_percent = 50;
+    settings_load();
+    const HdrGrading *grade = &g_settings.hdr_grading;
+    assert(grade->display_gamma == 3 && grade->perceptual == 1 && grade->exposure == 120);
+    assert(grade->highlights == 110 && grade->shadows == 105 && grade->contrast == 95);
+    assert(grade->flare == 10 && grade->highlight_saturation == 80 && grade->lut == 65 && grade->bloom == 75);
+    assert(g_settings.hdr_hue_percent == 0 && g_settings.hdr_blowout_percent == 100);
     assert(!remove(argv[1])); puts("settings round-trip: stable GPU ID, policies, 1.5x, window size, unknown keys and default reset OK"); return 0;
 }

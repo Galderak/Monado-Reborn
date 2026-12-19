@@ -86,6 +86,7 @@ Monado adapts the PsychoV35 tone mapper from [NX2navi](https://github.com/tanger
 | Upstream adaptation | Source and copyright | License | Where |
 |---|---|---|---|
 | RenoDX scene mapper for this game and its PsychoV35 tone mapper: the finite cone response in LMS with its mean, deficit and midpoint chroma, the highlights, shadows and purity grading, the exact fit to the target gamut, the mid grey anchor and tone slope of the game's curve, and the hue clip emulation, ported from HLSL and Slang to GLSL (the paths its scene mapper takes; without eye adaptation) | [https://github.com/clshortfuse/renodx](https://github.com/clshortfuse/renodx) @ `59bd6f606a5d105bc6de52627332703c840443be` (`src/shaders/tonemap/psychov/test35.hlsl`, `src/games/zelda-oot-oz/scene_tonemap.slangi`, `shared.h`; setting names, ranges and defaults of its `addon.cpp`), Copyright (C) 2026 Carlos Lopez | MIT | `tools/hdr/72c28b6200_fs.glsl` (embedded by `runtime/nvn/vulkan/exec.c`) |
+| HDR luminance grading, display gamma, OKLab saturation, SDR blowout, hue correction, color transforms and AP1 clamp | [RenoDX](https://github.com/clshortfuse/renodx/tree/bfdb52d3c75a943690ab8eb9e6716bc2ed509492/src/shaders) (colorgrade.hlsl, colorcorrect.hlsl, color/oklab.hlsl, color/rgb.hlsl, color/clamp.hlsl), Copyright (c) 2025 Carlos Lopez Jr. | MIT | `tools/hdr/72c28b6200_fs.glsl` |
 
 ## Optional texture upscaler (T286)
 

@@ -11268,12 +11268,13 @@ static VkDescriptorSet stage_set_ex(Prog *p, VkDescriptorSetLayout layout, uint3
         } else if (bt == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && set == 1 && bb == 21) {
             // [HDR experiment] Per-draw controls keep the HDR tone-map sliders live without
             // recompiling the guest program or invalidating its graphics pipeline.
-            const float hdr_values[12] = {
+            const HdrGrading *grade = &g_settings.hdr_grading;
+            const float hdr_values[24] = {
                 (float)g_settings.hdr_paper_white_nits, (float)g_settings.hdr_peak_nits,
                 (float)g_settings.hdr_ui_nits, g_vk.hdr_output && !hdr_clock_sky_grade() &&
                     (!(hdr_portrait_target() || hdr_equipment_grade()) || vk_hdr_float_hud_supported())
                     ? (float)g_settings.hdr_tonemapper : -1.0f,
-                1.0f, g_settings.hdr_saturation_percent / 100.0f,
+                g_settings.hdr_hue_percent / 100.0f, g_settings.hdr_saturation_percent / 100.0f,
                 g_settings.hdr_gamma_percent / 100.0f,
                 draw_hdr_portrait && pass_hdr_hud &&
                     pass_hdr_hud->format == VK_FORMAT_R16G16B16A16_SFLOAT ? 1.0f : 0.0f,
@@ -11281,6 +11282,12 @@ static VkDescriptorSet stage_set_ex(Prog *p, VkDescriptorSetLayout layout, uint3
                 (draw_hdr_menu_blur & 1) != 0,
                 (draw_hdr_menu_blur & 2) != 0,
                 (draw_hdr_menu_blur & 4) != 0 || (draw_hdr_vision_white && !pass_hdr_hud) || draw_hdr_save_thumbnail,
+                g_settings.hdr_blowout_percent / 100.0f, grade->lut / 100.0f,
+                (float)grade->display_gamma, (float)grade->perceptual,
+                grade->exposure / 100.0f, grade->highlights / 100.0f,
+                grade->shadows / 100.0f, grade->contrast / 100.0f,
+                grade->highlight_saturation / 100.0f, 0.1f * powf(grade->flare / 100.0f, 10.0f),
+                0.0f, 0.0f,
             };
             // [XCDE] #359: uniform buffers must satisfy minUniformBufferOffsetAlignment (256 B on NVIDIA Pascal).
             uint64_t ubo_align = g_vk.props.limits.minUniformBufferOffsetAlignment > 256
@@ -11343,9 +11350,11 @@ static VkDescriptorSet stage_set_ex(Prog *p, VkDescriptorSetLayout layout, uint3
                     rs[129][2] = p->bloom_combine ? enhanced_bloom_combine_spread : 1.0f;
                 rs[129][3] = enhanced_bloom ? enhanced_bloom_vertical_spread : 1.0f;
             }
-            if (bloom && p->bloom_prefilter)
+            if (bloom && p->bloom_prefilter) {
+                rs[129][1] = g_vk.hdr_output ? g_settings.hdr_grading.bloom / 100.0f : 1.0f;
                 rs[129][0] = vk_bloom_half_res() && st.rt.ncolor == 1 && st.rt.color[0] &&
                              st.rt.color[0]->backend && ((TexBackend *)st.rt.color[0]->backend)->bloom_target;
+            }
             if (enhanced_bloom && p->bloom_downsample && st.rt.ncolor == 1 && st.rt.color[0]) {
                 // Compare guest sizes: render scaling caps can differ across the pyramid.
                 uint32_t mip = st.rt.has_cview[0] && (st.rt.cview[0].setmask & 1) ? st.rt.cview[0].base_level : 0;

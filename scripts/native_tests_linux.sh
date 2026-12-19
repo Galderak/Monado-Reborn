@@ -86,9 +86,11 @@ run_test test_fs_commit -std=gnu11 -w tests/native/test_fs_commit.c -lpthread
 
 if pkg-config --exists shaderc 2>/dev/null || echo '#include <shaderc/shaderc.h>' | "$CC" -x c -E - >/dev/null 2>&1; then
   SHADERC_LIBS="$(pkg-config --libs shaderc 2>/dev/null || echo -lshaderc_shared)"
+  python3 tools/build/gen_smaa_inc.py tools/hdr/72c28b6200_fs.glsl "$OUT/hdr_lut.inc"
+  run_test test_hdr_shaders -std=gnu11 -I"$OUT" tests/native/test_hdr_shaders.c $SHADERC_LIBS
   run_test test_translate_cfg -std=gnu11 -w tests/native/test_translate_cfg.c runtime/nvn/maxwell/translate.c $SHADERC_LIBS -lm
 else
-  echo "=== test_translate_cfg: SKIPPED (shaderc headers missing) ==="
+  echo "=== test_hdr_shaders and test_translate_cfg: SKIPPED (shaderc headers missing) ==="
 fi
 
 if echo '#include <vk_mem_alloc.h>' | "$CC" $INC -x c -E - >/dev/null 2>&1 && pkg-config --exists sdl3 2>/dev/null; then

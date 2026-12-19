@@ -30,6 +30,8 @@ int g_upscaler_auto_choice = UPSCALE_FSR1;
 bool g_settings_first_run = false;
 Settings g_settings = {.fps = 30, .fps_overlay = true, .upscaler_auto = true, .volume = 1.0f, .bg_fps = 15, .display_index = -1, .hotkey_menu = XCDE_KEY_F1, .menu_pad_combo = true, .hotkey_party = XCDE_KEY_F2, .hotkey_screenshot = XCDE_KEY_F12, .hotkey_hud_config = XCDE_KEY_F3, .hotkey_hud = XCDE_KEY_F4, .hotkey_textswap = XCDE_KEY_F6, .textswap = false, .textswap_notify = true, .movie_audio = true, .battle_overworld_subtitles = true, .res_mode = RES_MATCH, .upscaler = UPSCALE_FSR1, .upscale_quality = UQ_QUALITY, .upscale_sharpness = -1.0f, .game_blur = false, .taa_off = true, .vsync = true, .ui_lang = XCDE_UI_EN, .gpu_index = -1, .gpu_profile = GPU_PROFILE_AUTO, .gpu_gpl = GPU_GPL_AUTO, .occlusion = OCCL_AUTO, .gpu_memory_budget = true, .input_rumble = true, .grass_lod = GRASS_DEFAULT, .environment_draw_distance = 100, .run_speed = 1.0f, .climb_speed = 1.0f, .ui_scale = 100, .damage_number_scale = 100,
     .hdr_tonemapper = 1, .hdr_saturation_percent = 100, .hdr_gamma_percent = 120,
+    .hdr_grading = HDR_GRADING_DEFAULTS,
+    .hdr_hue_percent = 50, .hdr_blowout_percent = 50,
     .hdr_peak_nits = 1000, .hdr_ui_nits = 250, .hdr_paper_white_nits = 350,
     .cheat_damage_dealt_percent = 100, .cheat_damage_received_percent = 100, .cheat_exp_percent = 100, .cheat_ap_percent = 100,
     .cheat_sp_percent = 100, .cheat_gold_percent = 100, .cheat_enemy_health_percent = 100,
@@ -259,6 +261,7 @@ void settings_load(void) {
     g_settings_first_run = false;
     FILE *f = xcde_utf8_fopen(ini_path(), "r");
     if (!f) { g_settings_first_run = true; g_settings.ui_lang = xcde_ui_lang_detect(); xcde_cheats_publish(&g_settings); return; }  // (first run: OS language)
+    bool old_gamma = false, old_saturation = false, display_mode = false, saturation_mode = false;
     bool saw_launcher_lang = false;
     bool saw_cheats_enabled = false;  // [XCDE] master switch key present? (absent + cheats configured = pre-switch ini: see below)
     char line[1200];
@@ -324,10 +327,16 @@ void settings_load(void) {
         else if (!strcmp(k, "game_blur")) g_settings.game_blur = atoi(v) != 0;
         else if (!strcmp(k, "taa")) g_settings.taa_off = atoi(v) == 0;  // [XCDE] taa = 0 removes the game's temporal AA only
         else if (!strcmp(k, "vsync")) g_settings.vsync = atoi(v) != 0;
+        else if (hdr_grading_load(&g_settings.hdr_grading, k, v)) {
+            display_mode |= !strcmp(k, "hdr_display_gamma");
+            saturation_mode |= !strcmp(k, "hdr_perceptual_saturation");
+        }
         else if (!strcmp(k, "hdr_enabled")) g_settings.hdr_enabled = atoi(v) != 0;
         else if (!strcmp(k, "hdr_tonemapper")) g_settings.hdr_tonemapper = atoi(v) == 1;
-        else if (!strcmp(k, "hdr_gamma_percent")) { int n = atoi(v); g_settings.hdr_gamma_percent = n < 50 ? 50 : n > 200 ? 200 : n; }
-        else if (!strcmp(k, "hdr_saturation_percent")) { int n = atoi(v); g_settings.hdr_saturation_percent = n < 0 ? 0 : n > 200 ? 200 : n; }
+        else if (!strcmp(k, "hdr_gamma_percent")) { old_gamma = true; int n = atoi(v); g_settings.hdr_gamma_percent = n < 50 ? 50 : n > 200 ? 200 : n; }
+        else if (!strcmp(k, "hdr_hue_percent")) { int n = atoi(v); g_settings.hdr_hue_percent = n < 0 ? 0 : n > 100 ? 100 : n; }
+        else if (!strcmp(k, "hdr_blowout_percent")) { int n = atoi(v); g_settings.hdr_blowout_percent = n < 0 ? 0 : n > 100 ? 100 : n; }
+        else if (!strcmp(k, "hdr_saturation_percent")) { old_saturation = true; int n = atoi(v); g_settings.hdr_saturation_percent = n < 0 ? 0 : n > 200 ? 200 : n; }
         else if (!strcmp(k, "hdr_peak_nits")) { int n = atoi(v); g_settings.hdr_peak_nits = n < 400 ? 400 : n > 4000 ? 4000 : n; }
         else if (!strcmp(k, "hdr_ui_nits")) { int n = atoi(v); g_settings.hdr_ui_nits = n < 80 ? 80 : n > 500 ? 500 : n; }
         else if (!strcmp(k, "hdr_visions_paper_white")) g_settings.hdr_visions_paper_white = atoi(v) != 0;
@@ -415,6 +424,9 @@ void settings_load(void) {
         else if (!strcmp(k, "gamebuild_in_dump")) g_gamebuild_in_dump = atoi(v) != 0;
         else if (!gfx_load_key(&g_settings.graphics, k, v)) bind_settings_load(k, v);  // [XCDE] graphics options
     }
+    // Keep saved grades from before the display and saturation selectors.
+    if (old_gamma && !display_mode) g_settings.hdr_grading.display_gamma = 0;
+    if (old_saturation && !saturation_mode) g_settings.hdr_grading.perceptual = 0;
     fclose(f);
     { const char *env_lang = getenv("XCDE_UI_LANG"); int parsed = xcde_ui_lang_find(env_lang);
       if (parsed >= 0) g_settings.ui_lang = parsed;  // ($XCDE_UI_LANG overrides the file, for tests and support)
@@ -484,6 +496,9 @@ void settings_save(void) {
     fprintf(f, "game_blur = %d\n", g_settings.game_blur);
     fprintf(f, "taa = %d\n", !g_settings.taa_off);
     fprintf(f, "vsync = %d\n", g_settings.vsync);
+    hdr_grading_save(f, &g_settings.hdr_grading);
+    fprintf(f, "hdr_hue_percent = %d\n", g_settings.hdr_hue_percent);
+    fprintf(f, "hdr_blowout_percent = %d\n", g_settings.hdr_blowout_percent);
     fprintf(f, "hdr_enabled = %d\nhdr_tonemapper = %d\n",
             g_settings.hdr_enabled, g_settings.hdr_tonemapper);
     fprintf(f, "hdr_saturation_percent = %d\nhdr_gamma_percent = %d\n",

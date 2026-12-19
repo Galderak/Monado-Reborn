@@ -65,7 +65,7 @@
     " float al=min(a.a,a.a*f)*K(2,3);\n" \
     " vec3 m=max(g.rgb*(4.0*K(1,2)),c);\n" \
     " float l=fma(m.b,uintBitsToFloat(cb1[0].y),fma(m.g,uintBitsToFloat(cb1[0].x),m.r*0.29899999));\n" \
-    " c0=vec4(m*(1.0/fma(l,K(1,3),1.0)),max(al,g.a));\n" \
+    " c0=vec4(m*(rscale[129].y/fma(l,K(1,3),1.0)),max(al,g.a));\n" \
     "}\n"
 
 static const char monado_bloom_prefilter_karis_glsl[] = "#version 460\n#define KARIS 1\n#define MAX_TAPS 8\n" MONADO_BLOOM_PREFILTER_BODY;

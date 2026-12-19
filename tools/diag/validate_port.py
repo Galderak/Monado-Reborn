@@ -72,6 +72,9 @@ def main():
             print((output / f'{name}.log').read_text(encoding='utf-8', errors='replace')[-3000:])
         return code == 0
 
+    (ROOT / 'build/inc').mkdir(parents=True, exist_ok=True)
+    run('hdr_lut', [sys.executable, 'tools/build/gen_smaa_inc.py', 'tools/hdr/72c28b6200_fs.glsl',
+                    'build/inc/hdr_lut.inc'])
     sources = ['host/settings_ini.c', 'hle/framepace.c', 'hle/party.c', 'hle/bindings.c', 'hle/collision_bvh.c', 'services/fs.c', 'diag/diag.c', 'log.c', 'nvn/objects.c', 'services/romfs_virtual.c', 'services/game_files.c', 'nvn/output_scale.c',
                'nvn/vulkan/device.c', 'nvn/vulkan/exec.c', 'nvn/vulkan/post.c', 'nvn/vulkan/shaders.c',
                'nvn/vulkan/textures.c', 'nvn/vulkan/precompile.c', 'nvn/vulkan/precompile_sig.c', 'nvn/vulkan/temporal.c', 'nvn/vulkan/vkq.c', 'nvn/vulkan/fsr4.c',
@@ -96,6 +99,7 @@ def main():
         'test_translate_tex': ['runtime/nvn/maxwell/translate.c'],
         'test_translate_ldc': ['runtime/nvn/maxwell/translate.c'],
         'test_translate_xfb': ['runtime/nvn/maxwell/translate.c'],
+        'test_hdr_shaders': [str(sdk / 'lib/libshaderc_shared.dll.a')],
         'test_translate_cfg': ['runtime/nvn/maxwell/translate.c', str(sdk / 'lib/libshaderc_shared.dll.a')],
         # [XCDE] T282 review: parallel translations must match the serial one (the precompile is multi-threaded).
         'test_translate_threads': ['runtime/nvn/maxwell/translate.c', str(sdk / 'lib/libwinpthread.dll.a')],
