@@ -1854,6 +1854,51 @@ PATCHES[0x70006959dc] = Patch(0xbd784101, _scene_step_dt_scaled(8, 1), 'T-RAIN-S
                               'ldr s1, [x8, #0x3840] -> cloud-shadow scroll step scaled by Scene+0x37e0')
 
 
+# GH-483: wnd::World registers a probe even when its free list is empty
+# (0x797644). The next wind update then dereferences a null overlap cache
+# at +0x210. Keep the 128 original slots and append another bank to the
+# same allocation. Both constructor loops must skip the world metadata
+# at 0x111b8..0x111ef. Native registration, recycling and teardown stay intact.
+_WIND_WORLD_SIZE = 0x111f0
+_WIND_BANK_SIZE = 128 * 0x220
+
+
+WIND_CACHE_CONTEXT = {
+    0x700004480c: 0x52823e00,  # low half of the world size
+    0x700004483c: 0x941d490d,  # call wnd::World constructor
+    0x7000796ce4: 0x9106e2c8,  # first cache at world + 0x1b8
+    0x7000796d20: 0x9106e2da,  # same base for free-list insertion
+    0x7000796d4c: 0xf140477f,  # cmp x27, #0x11000
+}
+
+
+def _wind_world_size(gen, addr):
+    for site, word in WIND_CACHE_CONTEXT.items():
+        if gen.word(site) != word:
+            raise ValueError(f'{site:#x}: GH-483 wind cache layout changed')
+    return f'c->x[0] = {_WIND_WORLD_SIZE + _WIND_BANK_SIZE:#x}ull;'
+
+
+def _wind_init_next(gen, addr):
+    # x8 walks pairs of caches, x9 is the exclusive end of this bank.
+    return (_plain(gen, addr) +
+            ' if (c->x[8] == c->x[22] + 0x111b8ull) {'
+            f' c->x[8] = c->x[22] + {_WIND_WORLD_SIZE:#x}ull;'
+            f' c->x[9] = c->x[8] + {_WIND_BANK_SIZE:#x}ull; }}')
+
+
+def _wind_link_next(gen, addr):
+    # Restart the native free-list insertion loop once, with the new base.
+    return (_plain(gen, addr) +
+            f' if (c->x[27] == {_WIND_BANK_SIZE:#x}ull && c->x[26] == c->x[22] + 0x1b8ull) {{'
+            f' c->x[26] = c->x[22] + {_WIND_WORLD_SIZE:#x}ull; c->x[27] = 0; }}')
+
+
+PATCHES[0x7000044810] = Patch(0x72a00020, _wind_world_size, 'GH-483', 'allocate a second wind overlap cache bank')
+PATCHES[0x7000796d04] = Patch(0x91110108, _wind_init_next, 'GH-483', 'initialize the extra wind caches')
+PATCHES[0x7000796d48] = Patch(0x9108837b, _wind_link_next, 'GH-483', 'link the extra wind caches')
+
+
 # Native C replacements for hot math/culling kernels (runtime/hle/collision_bvh.c)
 PATCHES[0x70006f5460] = Patch(
     0xb9400828,
