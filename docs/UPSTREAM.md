@@ -373,3 +373,9 @@ and `audren:u` always downmixed to a 2-channel SDL stream.
   k+1's sample, replaying only the known index selectors and setters (discrete `node[0x6b]` values stay stepped).
   30 FPS and integer times are untouched. `XCDE_UI_ANIM_FPS=0` turns it off; `XCDE_UI_ANIM_TRACE=1` logs
   `[ui-anim]` counts once per second.
+
+## 2026-12-17 — T286
+
+Windows and Linux texture overrides accept a single Zstandard frame per `.dds.zst` file.
+The loader links Zstandard statically on Windows, resolves it on demand on Linux and validates the restored DDS through
+the existing codec. See `runtime/nvn/vulkan/tex_override{.c,_codec.h,_zstd.h}`.

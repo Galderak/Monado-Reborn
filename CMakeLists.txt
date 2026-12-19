@@ -317,7 +317,7 @@ if(WIN32)
 
   set(GAME_LINK_LIBS)
   foreach(l SDL3.dll shaderc_shared.dll vulkan-1.dll opus.dll avcodec.dll avformat.dll avutil.dll swscale.dll
-            z)
+            z zstd)
     list(APPEND GAME_LINK_LIBS "${MSYS2_PREFIX}/lib/lib${l}.a")
   endforeach()
   list(APPEND GAME_LINK_LIBS winmm dbghelp)
@@ -354,7 +354,7 @@ if(WIN32)
   set(SAVE_EDITOR_NAME xcde_save_editor)
   list(APPEND LAUNCHER_SOURCES "${WIN_ICON_OBJ}")
   set(LAUNCHER_FLAGS -O2 ${MARCH} -std=c++17 "SHELL:-idirafter \"${MSYS2_PREFIX}/include\"")
-  set(LAUNCHER_LIBS "${MSYS2_PREFIX}/lib/libSDL3.dll.a" "${MSYS2_PREFIX}/lib/libvulkan-1.dll.a")
+  set(LAUNCHER_LIBS "${MSYS2_PREFIX}/lib/libSDL3.dll.a" "${MSYS2_PREFIX}/lib/libvulkan-1.dll.a" advapi32 shell32)
   set(LAUNCHER_LINK_OPTIONS ${MARCH} -Wl,--subsystem,windows -static-libstdc++)
 
   # Windows FSR 4.1.2 uses AMD's signed amd_fidelityfx_upscaler_vk.dll (FidelityFX SDK 2.4.0, scripts/build_fsr4_windows.sh).
