@@ -1025,9 +1025,7 @@ static void ui(void) {
             ImGui::SeparatorText("HDR");
             overlay_checkbox(T("Enable HDR"), &g_settings.hdr_enabled);
             if (g_settings.hdr_enabled) {
-                if (g_vk.hdr_metadata_deferred)
-                    ImGui::TextWrapped("%s", T("Save settings and restart to enable HDR with display metadata."));
-                else if (!g_vk.hdr_output)
+                if (!g_vk.hdr_output)
                     ImGui::TextDisabled("%s", T("Current output is SDR"));
                 const char *tone_mappers[] = {"Neutwo", "PsychoV35"};
                 overlay_choices(T("HDR tone mapper"),

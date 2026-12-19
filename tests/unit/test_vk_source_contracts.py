@@ -455,8 +455,9 @@ class VulkanSourceContracts(unittest.TestCase):
     def test_deferred_device_features_and_launcher_defaults(self):
         menu = (ROOT / "runtime/ui/menu_vk.cpp").read_text()
         launcher = (ROOT / "tools/launcher/launcher.cpp").read_text()
-        self.assertIn("g_settings.hdr_enabled && !g_vk.hdr_metadata_deferred", DEVICE)
-        self.assertIn("if (g_vk.hdr_metadata_deferred)", menu)
+        self.assertIn('bool hdr_requested = g_settings.hdr_enabled && !getenv("XCDE_PRECOMPILING");', DEVICE)
+        self.assertIn("g_vk.hdr_requested = hdr_requested;\n        recreate_swapchain();", DEVICE)
+        self.assertIn("if (hdr_output) vk_hdr_apply_metadata();", DEVICE)
         self.assertIn("g_settings.fsr4_on_restart = restart", menu)
         first = launcher.split("if (first_run && !shot && preflight_dump.empty()) {", 1)[1].split("enable_new_pack();", 1)[0]
         self.assertLess(launcher.index("SDL_Init(SDL_INIT_VIDEO"), launcher.index("if (first_run && !shot"))
@@ -464,7 +465,7 @@ class VulkanSourceContracts(unittest.TestCase):
         self.assertIn("quality_from_settings(initial)", first)
 
     def test_precompile_and_unused_fsr4_extensions_are_gated(self):
-        """#472 / #489: --precompile skips FG and HDR/FSR4 extensions; SDR skips VK_EXT_hdr_metadata; FP8 stays on discrete AMD."""
+        """#472 / #489: --precompile skips FG and HDR/FSR4 extensions; live HDR needs metadata even on SDR startup; FP8 stays on discrete AMD."""
         fg = (ROOT / "runtime/nvn/vulkan/temporal_fg.inc").read_text(encoding="utf-8")
         wanted = fg.split("bool tmp_frame_gen_wanted(void) {", 1)[1].split("\n}\n", 1)[0]
         self.assertIn('!getenv("XCDE_PRECOMPILING")', wanted)
@@ -483,7 +484,7 @@ class VulkanSourceContracts(unittest.TestCase):
         self.assertIn("bool fsr4_fp8_wanted = fsr4_wanted && g_vk.props.vendorID == 0x1002", dev)
         self.assertIn("if (fsr4_fp8_wanted && has_ext(ep, ne, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME))", dev)
         self.assertIn("if (fsr4_fp8_wanted && has_ext(ep, ne, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME))", dev)
-        self.assertIn("bool hdr_meta_ext = !precompiling && g_vk.hdr_requested && has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME);", dev)
+        self.assertIn("bool hdr_meta_ext = !precompiling && n_ext < 64 && has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME);", dev)
 
         sc = DEVICE.split("static void create_swapchain(void) {", 1)[1].split("static void create_swapchain_views(", 1)[0]
         self.assertIn("g_vk.hdr_metadata ? &sc_set_hdr_metadata : NULL", sc)

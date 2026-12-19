@@ -493,13 +493,10 @@ static void create_device(void) {
     }
 #endif
 #endif
-    // [XCDE] GH-472 / GH-489: VK_EXT_hdr_metadata was the only device extension added between v21.0.0-pre2 and v21.0.0.
-    // Only request it when HDR is actually enabled at startup (never during --precompile or SDR) so injected Vulkan
-    // layers like older RTSS 7.3.5 do not crash inside nvoglv64.dll during vkCreateDevice on default SDR launches.
-    bool hdr_meta_ext = !precompiling && g_vk.hdr_requested && has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME);
-    g_vk.hdr_metadata_deferred = !precompiling && !g_vk.hdr_requested &&
-                                 has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME);
-    if (hdr_meta_ext && n_ext < 64) ext[n_ext++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
+    // F1 can switch an SDR swapchain to HDR without recreating the device.
+    // Enable optional display metadata up front for gameplay only.
+    bool hdr_meta_ext = !precompiling && n_ext < 64 && has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME);
+    if (hdr_meta_ext) ext[n_ext++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
     bool eds3_ext = false;
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_have = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
@@ -2107,8 +2104,7 @@ void backend_present(NvnTexture *t) {
     }
     extern void vk_prof_frame(uint64_t frame, uint64_t present_ns);
     // Complete all presents of the old frame before changing its output encoding.
-    // Keep SDR until restart if enabling HDR now would omit supported display metadata.
-    bool hdr_requested = g_settings.hdr_enabled && !g_vk.hdr_metadata_deferred && !getenv("XCDE_PRECOMPILING");
+    bool hdr_requested = g_settings.hdr_enabled && !getenv("XCDE_PRECOMPILING");
     bool previous_hdr_output = g_vk.hdr_output;
     if (hdr_requested != g_vk.hdr_requested) {
         g_vk.hdr_requested = hdr_requested;
