@@ -446,6 +446,23 @@ class VulkanSourceContracts(unittest.TestCase):
         self.assertIn("Cannot have undefined format", sl_log)
         self.assertIn("if (++undef_count > 1) return;", sl_log)
 
+    def test_vrs_resize_retires_pending_draw_resources(self):
+        src = (ROOT / "runtime/nvn/vulkan/exec.c").read_text()
+        resize = src.split("static bool vrs_ensure_image(", 1)[1].split("VkImageCreateInfo", 1)[0]
+        self.assertLess(resize.index("vk_defer_view(vrs_view)"), resize.index("vk_defer_image(vrs_img, vrs_mem)"))
+        self.assertNotIn("vk_wait_seq(submit_seq)", resize)
+
+    def test_deferred_device_features_and_launcher_defaults(self):
+        menu = (ROOT / "runtime/ui/menu_vk.cpp").read_text()
+        launcher = (ROOT / "tools/launcher/launcher.cpp").read_text()
+        self.assertIn("g_settings.hdr_enabled && !g_vk.hdr_metadata_deferred", DEVICE)
+        self.assertIn("if (g_vk.hdr_metadata_deferred)", menu)
+        self.assertIn("g_settings.fsr4_on_restart = restart", menu)
+        first = launcher.split("if (first_run && !shot && preflight_dump.empty()) {", 1)[1].split("enable_new_pack();", 1)[0]
+        self.assertLess(launcher.index("SDL_Init(SDL_INIT_VIDEO"), launcher.index("if (first_run && !shot"))
+        self.assertIn("xcde_quality_default_for_hw", first)
+        self.assertIn("quality_from_settings(initial)", first)
+
     def test_precompile_and_unused_fsr4_extensions_are_gated(self):
         """#472 / #489: --precompile skips FG and HDR/FSR4 extensions; SDR skips VK_EXT_hdr_metadata; FP8 stays on discrete AMD."""
         fg = (ROOT / "runtime/nvn/vulkan/temporal_fg.inc").read_text(encoding="utf-8")

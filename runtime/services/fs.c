@@ -1109,7 +1109,13 @@ bool xcde_delete_manual_save(unsigned story, unsigned file) {
 rollback:
     for (unsigned i = 0; i < 4; ++i)
         if (moved[i] && xcde_utf8_rename(staged[i], paths[i])) {
-            LOG("[save] failed restoring %s after cancelled deletion\n", paths[i]);
+            // Never let a later Commit retire the only complete copy.
+            SaveJournal *sj = &g_journals[j];
+            ++sj->generation;
+            sj->cancelled = sj->restore_pending = true;
+            quickstep_save_clear_pending(sj->root);
+            if (journal_restore_locked(sj))
+                LOG("[save] deletion rollback blocked for %s; retaining snapshot\n", paths[i]);
             goto done;
         }
     rm_rf(temp, false);

@@ -12,6 +12,20 @@ static inline int ultra_mask(void) {
     return ultra_preset == 1 ? 193 : ultra_preset == 2 ? 255 : ultra_preset == 3 ? ultra_custom : 0;
 }
 
+static inline int ultra_component_index(const char *name) {
+    if (!name || strncmp(name, "zzzzzzz-ultra-", 14)) return -1;
+    for (int i = 0; i < 8; ++i)
+        if (!strcmp(name + 14, ultra_names[i])) return i;
+    return -1;
+}
+
+// Editing an installed component turns the effective preset into a Custom selection.
+static inline void ultra_set_components(int bits, int enabled) {
+    ultra_custom = enabled ? ultra_mask() | bits : ultra_mask() & ~bits;
+    ultra_preset = 3;
+    ultra_configured = 1;
+}
+
 static inline int ultra_parse(const char *key, const char *value) {
     if (strncmp(key, "ultra_", 6)) return 0;
     key += 6;

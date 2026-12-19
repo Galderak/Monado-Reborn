@@ -2945,9 +2945,9 @@ static bool vrs_ensure_image(uint32_t w, uint32_t h) {
     uint32_t th = (h + g_vk.vrs_tile_h - 1) / g_vk.vrs_tile_h;
     if (vrs_img && vrs_w == tw && vrs_h == th) return true;
     if (vrs_img) {
-        vk_wait_seq(submit_seq);
-        vkDestroyImageView(g_vk.dev, vrs_view, NULL);
-        vmaDestroyImage(g_vk.vma, vrs_img, vrs_mem);
+        // An earlier draw in the current command buffer can still reference both.
+        vk_defer_view(vrs_view);
+        vk_defer_image(vrs_img, vrs_mem);
         vrs_img = VK_NULL_HANDLE; vrs_view = VK_NULL_HANDLE; vrs_mem = NULL;
     }
     VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,

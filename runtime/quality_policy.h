@@ -133,6 +133,7 @@ static inline bool xcde_quality_equal(XcdeQuality a, XcdeQuality b) {
 static inline void xcde_quality_apply(Settings *s, int p) {
     if (p < 0 || p >= QUALITY_CUSTOM) return;
     XcdeQuality q=xcde_quality_values(p);
+    s->fsr4_on_restart=false;
     s->quality_preset=p; s->gpu_performance=xcde_quality_is_performance(p);
     s->res_mode=q.resolution; s->upscaler=q.upscaler; s->antialias=q.aa;
     s->dynamic_min_height=q.min_h; s->dynamic_max_height=q.max_h;

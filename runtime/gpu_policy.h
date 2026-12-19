@@ -11,6 +11,7 @@ typedef struct {
     uint32_t index, vendor, type, api, driver, max_storage_range;
     uint32_t vulkan_routes; // T256: supported backend routes (1.2 KHR, 1.3/1.4 core)
     bool usable;
+    uint32_t vram_mb;
 } XcdeGpuInfo;
 
 static inline bool xcde_gpu_uuid_valid(const char *s) {

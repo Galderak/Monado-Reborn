@@ -78,6 +78,8 @@ static void mod_set(const char *name, bool on) {
 }
 // [XCDE] F1 Mods tab (runtime/ui/menu_vk.cpp): the same keys as the launcher's Mods tab; they apply at the next start.
 void settings_mod_set(const char *name, bool on) {
+    int index = ultra_component_index(name);
+    if (index >= 0 && getenv("RECOMPLAUNCHER")) ultra_set_components(1 << index, on);
     if (name && *name && strlen(name) < sizeof g_mods[0].name) mod_set(name, on);
 }
 void settings_mod_order_set(const char *const *names, int n) {  // (entries not named keep their order, after these)
@@ -126,10 +128,8 @@ static int recomplauncher_icon_pack(const char *name) {
 }
 bool settings_mod_enabled(const char *name) {
     if (!name) return false;
-    if (getenv("RECOMPLAUNCHER") && !strncmp(name, "zzzzzzz-ultra-", 14)) {
-        for (int i = 0; i < 8; ++i)
-            if (!strcmp(name + 14, ultra_names[i])) return (ultra_mask() & (1 << i)) != 0;
-    }
+    int index = ultra_component_index(name);
+    if (index >= 0 && getenv("RECOMPLAUNCHER")) return (ultra_mask() & (1 << index)) != 0;
     if (!strncmp(name, "icons_", 6)) {
         int pack = recomplauncher_icon_pack(name);
         if (pack >= 0) return pack != 0;
@@ -246,6 +246,7 @@ static int lang_index(const char *v) {
 }
 
 void settings_load(void) {
+    g_settings.fsr4_on_restart = false;
     g_settings.hud_screen_edges = false;
     g_settings.environment_draw_distance = 100;
     xcde_set_prop_lod_percent(g_settings.environment_draw_distance);
@@ -466,8 +467,9 @@ void settings_save(void) {
     fprintf(f, "resolution = %s\n", g_settings.res_mode >= 0 && g_settings.res_mode <= RES_1_5 ? res[g_settings.res_mode] : "match");
     static const char *up[] = {"bilinear", "bilinear", "fsr", "fsr3", "dlss", "fsr4lite"};
     static const char *uq[] = {"native", "quality", "balanced", "performance", "ultra"};
-    fprintf(f, "upscaler = %s\nantialias = %s\n", g_settings.upscaler_auto ? "auto" : up[g_settings.upscaler >= 0 && g_settings.upscaler <= 5 ? g_settings.upscaler : 0],
-            xcde_aa_ini_name(g_settings.antialias));
+    const char *upscaler = g_settings.fsr4_on_restart ? "fsr4lite" : g_settings.upscaler_auto ? "auto" :
+                           up[g_settings.upscaler >= 0 && g_settings.upscaler <= 5 ? g_settings.upscaler : 0];
+    fprintf(f, "upscaler = %s\nantialias = %s\n", upscaler, xcde_aa_ini_name(g_settings.antialias));
     if (g_settings.upscale_sharpness < 0.0f) fprintf(f, "upscale_sharpness = default\n");  // [XCDE]
     else fprintf(f, "upscale_sharpness = %.3f\n", g_settings.upscale_sharpness);
     fprintf(f, "upscale_quality = %s\nframe_gen = %d\n",

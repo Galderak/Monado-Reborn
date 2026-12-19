@@ -29,6 +29,7 @@
 
 extern "C" {
 #include "../nvn/vulkan/vk.h"
+#include "../nvn/vulkan/fsr4.h"
 #include "../settings.h"
 #include "../upscaler_policy.h"
 #include "../hle/foliage_distance.h"
@@ -1024,7 +1025,9 @@ static void ui(void) {
             ImGui::SeparatorText("HDR");
             overlay_checkbox(T("Enable HDR"), &g_settings.hdr_enabled);
             if (g_settings.hdr_enabled) {
-                if (!g_vk.hdr_output)
+                if (g_vk.hdr_metadata_deferred)
+                    ImGui::TextWrapped("%s", T("Save settings and restart to enable HDR with display metadata."));
+                else if (!g_vk.hdr_output)
                     ImGui::TextDisabled("%s", T("Current output is SDR"));
                 const char *tone_mappers[] = {"Neutwo", "PsychoV35"};
                 overlay_choices(T("HDR tone mapper"),
@@ -1069,22 +1072,32 @@ static void ui(void) {
             char auto_preview[96];  // [XCDE] runtime/upscaler_policy.h: what Automatic picked on this GPU
             snprintf(auto_preview, sizeof auto_preview, T("Automatic (%s)"),
                      xcde_upscaler_name(g_upscaler_auto_choice));
-            const char *preview = g_settings.upscaler_auto ? auto_preview : T(ups[ui_]);
+            const char *preview = g_settings.fsr4_on_restart ? T("FSR 4 Lite (restart)") :
+                                  g_settings.upscaler_auto ? auto_preview : T(ups[ui_]);
             if (overlay_field_combo(T("Upscaling / anti-aliasing"), preview)) {
-                if (ImGui::Selectable(T("Automatic (restart)"), g_settings.upscaler_auto)) {
+                if (ImGui::Selectable(T("Automatic (restart)"), !g_settings.fsr4_on_restart && g_settings.upscaler_auto)) {
+                    g_settings.fsr4_on_restart = false;
                     g_settings.upscaler_auto = true;
                     g_settings.upscaler = g_upscaler_auto_choice;
                 }
                 for (int i = 0; i < nups; ++i) {
-                    bool unavailable = i == 3 && !dlss_available();
+                    bool restart = upv[i] == UPSCALE_FSR4_LITE && g_vk.fsr4_deferred;
+                    bool unavailable = (upv[i] == UPSCALE_DLSS && !dlss_available()) ||
+                                       (upv[i] == UPSCALE_FSR4_LITE && !restart && !fsr4_available());
                     ImGui::BeginDisabled(unavailable);
-                    if (ImGui::Selectable(T(ups[i]), !g_settings.upscaler_auto && ui_ == i)) { g_settings.upscaler_auto = false; g_settings.upscaler = upv[i]; }
+                    bool selected = g_settings.fsr4_on_restart ? restart : !g_settings.upscaler_auto && ui_ == i;
+                    if (ImGui::Selectable(restart ? T("FSR 4 Lite (restart)") : T(ups[i]), selected)) {
+                        g_settings.fsr4_on_restart = restart;
+                        if (!restart) { g_settings.upscaler_auto = false; g_settings.upscaler = upv[i]; }
+                    }
                     ImGui::EndDisabled();
                     if (unavailable && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_ForTooltip))
-                        ImGui::SetTooltip("%s", dlss_status());
+                        ImGui::SetTooltip("%s", i == 3 ? dlss_status() : T("Unavailable on the selected GPU / driver."));
                 }
                 ImGui::EndCombo();
             }
+            if (g_settings.fsr4_on_restart)
+                ImGui::TextWrapped("%s", T("Save settings and restart to try FSR 4 Lite. The current upscaler stays active until then."));
             if (g_settings.upscaler == UPSCALE_FSR1 || g_settings.upscaler == UPSCALE_FSR3 || g_settings.upscaler == UPSCALE_FSR4_LITE) {  // [XCDE] RCAS strength, live
                 float sharp = xcde_sharpness(&g_settings);
                 if (overlay_slider(T("Sharpening (RCAS)"), &sharp, 0.0f, 1.0f, "%.2f", 0))

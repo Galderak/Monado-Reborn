@@ -61,7 +61,13 @@ ssize_t mock_pwrite(int fd, const void *buf, size_t n, off_t off) {
 }
 #include "../../runtime/host/utf8_path.h"
 static int rename_failures, rename_calls, rename_error;
+static bool block_delete_restore;
 static int mock_rename(const char *from, const char *to) {
+    if (block_delete_restore && (strstr(from, ".journal.tmp/0") ||
+                                 (!strstr(from, ".journal") && strstr(to, ".journal.tmp") && !strstr(to, ".journal.tmp/")))) {
+        errno = EACCES;
+        return -1;
+    }
     if (++rename_calls <= rename_failures) { errno = rename_error; return -1; }
     return xcde_utf8_rename(from, to);
 }
@@ -722,6 +728,16 @@ static void test_manual_delete(void) {
     for (int i = 0; i < 7; ++i)
         CHECK(read_text(paths[i], got, sizeof got) == 0 && !strcmp(got, "original"));
     CHECK(journal_commit(0) == 0);
+    // Fail both the staged rename and the fallback directory restore.
+    qs_flush_fail = block_delete_restore = 1;
+    CHECK(!xcde_delete_manual_save(0, 0));
+    qs_flush_fail = block_delete_restore = 0;
+    CHECK(g_journals[0].restore_pending && exists(journal));
+    CHECK(journal_commit(0) && journal_touch(0));
+    CHECK(!journal_restore_locked(&g_journals[0]));
+    CHECK(journal_commit(0) && errno == ECANCELED);
+    for (int i = 0; i < 7; ++i)
+        CHECK(read_text(paths[i], got, sizeof got) == 0 && !strcmp(got, "original"));
     CHECK(xcde_delete_manual_save(0, 0));
     for (int i = 0; i < 7; ++i) CHECK(exists(paths[i]) == (i >= 4));
     CHECK(!exists(journal));
