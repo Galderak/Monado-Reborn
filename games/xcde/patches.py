@@ -2161,3 +2161,51 @@ PATCHES[0x70002990a0] = SyncedOpPatch(0xd10283ff, 'textswap_itemname_enter', 'T-
                                       'f_70002990a0 entry: live text swap item-name box wrapper capture (set + icon position)')
 PATCHES[0x70002925d0] = SyncedOpPatch(0xd10303ff, 'textswap_sortbar_enter', 'T-TEXTSWAP',
                                       'f_70002925d0 entry: live text swap sort/filter bar layout capture (measure + pill scale)')
+
+
+# T-FV96 (crash 2026-12-20, actor_distance 3x boss fight): the game's inlined fixed_vector<T, 96>::push_back only
+# asserts `size() < capacity()`, and that assert is compiled out (f_70005ab020 returns). With more live actors than
+# the original radius ever produced, a full list wrote its 97th element over its own size and the next push went to
+# a wild address (f_70003eb990, write to 0x1f60de7b7f8). The patch is the last plain instruction of the overflow-only
+# assert block (`mov w2, #0xe3`): runtime/hle/fixed_vector.c logs the site and the jump lands past the size store, so
+# the push is skipped and the list stays intact (XCDE_FIXED_VECTOR_SKIP=0 keeps the original overflow). Sites come
+# from fixed_vector_sites.py (each proven: 96-entry check, args, size + 1 store, skipped registers dead after it).
+class _FixedVectorFull(SyncedOpPatch):
+    def __init__(self, word, target, function):
+        super().__init__(word, 'xcde_fixed_vector_full', 'T-FV96',
+                         f'f_{function:x}: fixed_vector<96> push overflow, skip past the size store', target=target)
+
+        def emit(gen, addr):
+            return ('extern _Bool xcde_fixed_vector_full(Cpu *, uint64_t); '
+                    f'_Bool take_patch_branch = xcde_fixed_vector_full(c, 0x{addr:x}ull);')
+        self.emit = emit
+
+
+# Printed by `python games/xcde/fixed_vector_sites.py` (tests/unit/test_fixed_vector_sites.py keeps them equal).
+# (patch site, its expected word, jump target past the size store, the capacity check, lifted function)
+_FV96_SITES = (
+    (0x70003eacd4, 0x52801c62, 0x70003eacf8, 0x70003eacc0, 0x70003eaa90),
+    (0x70003eadec, 0x52801c62, 0x70003eae10, 0x70003eadd8, 0x70003ead10),
+    (0x70003eaf10, 0x52801c62, 0x70003eaf34, 0x70003eaefc, 0x70003eae50),
+    (0x70003eb0fc, 0x52801c62, 0x70003eb120, 0x70003eb0e8, 0x70003eaf70),
+    (0x70003eb458, 0x52801c62, 0x70003eb47c, 0x70003eb444, 0x70003eb360),
+    (0x70003eb880, 0x52801c62, 0x70003eb8a4, 0x70003eb86c, 0x70003eb810),
+    (0x70003eb93c, 0x52801c62, 0x70003eb960, 0x70003eb928, 0x70003eb8f0),
+    (0x70003eba6c, 0x52801c62, 0x70003eba90, 0x70003eba58, 0x70003eb990),
+    (0x70003ed8ec, 0x52801c62, 0x70003ed910, 0x70003ed8d8, 0x70003ed890),
+    (0x70004a0f60, 0x52801c62, 0x70004a0f80, 0x70004a0f4c, 0x70004a0da0),
+    (0x70004a1a2c, 0x52801c62, 0x70004a1a4c, 0x70004a1a18, 0x70004a10b0),
+    (0x70004a1d68, 0x52801c62, 0x70004a1e14, 0x70004a1d54, 0x70004a10b0),
+    (0x70004a1df4, 0x52801c62, 0x70004a1e14, 0x70004a1de0, 0x70004a10b0),
+    (0x70004a1e4c, 0x52801c62, 0x70004a1e6c, 0x70004a1e38, 0x70004a10b0),
+    (0x70004a1f1c, 0x52801c62, 0x70004a1f3c, 0x70004a1f08, 0x70004a10b0),
+    (0x70004a5bf0, 0x52801c62, 0x70004a5c0c, 0x70004a5bdc, 0x70004a1f40),
+    (0x70004a5c94, 0x52801c62, 0x70004a5cb4, 0x70004a5c80, 0x70004a1f40),
+    (0x70004addcc, 0x52801c62, 0x70004addec, 0x70004addb8, 0x70004adc00),
+    (0x700052affc, 0x52801c62, 0x700052b024, 0x700052afe8, 0x700052ab80),
+)
+
+for _site, _word, _target, _check, _function in _FV96_SITES:
+    if _site in PATCHES:
+        raise ValueError(f'T-FV96 site {_site:#x} already patched')
+    PATCHES[_site] = _FixedVectorFull(_word, _target, _function)
