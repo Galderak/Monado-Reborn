@@ -12887,6 +12887,20 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
          fs == 0xb46dac89bce794eaull && ntex == 1 && sprite_w == 384 && sprite_h == 192));
     bool command_sheen = indexed && sprite && count == 6 && inst == 1 &&
         sprite_w == 320 && sprite_h == 40 && ui_scale_command_sheen(box, fw, fh);
+    // (the field HUD's legend, never a menu's: an Area Map label in that box - right of 0.8 of the width, 0.30..0.48 of
+    // the height - went to the top-right edge without its panel, 60 px above it, as the map was panned through it:
+    // 16:10, the user's screenshots, Viliera Hill / Raguel Lake. As the minimap's rules above)
+    if (menu && (command_legend || command_sheen)) {
+        static uint64_t cl_logged = UINT64_MAX;
+        uint64_t cnow = renderer_present_count();
+        if (edge_log && el_lines < 20000 && (cl_logged == UINT64_MAX || cnow - cl_logged >= 30)) {
+            el_lines++;
+            cl_logged = cnow;
+            LOG("[ui-edge] f %llu menu draw in the command legend's box left to the menu | box %.0f %.0f %.0f %.0f\n",
+                (unsigned long long)cnow, box[0], box[1], box[2], box[3]);
+        }
+        command_legend = command_sheen = false;
+    }
     if (command_legend || command_sheen) {
         *ax = fw;
         *ay = 0;
