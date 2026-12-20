@@ -868,3 +868,24 @@ Lessons (also in `handoff-hud-menu-edges` notes and recomp-knowledge §11.2):
   `f_70003e7930`'s loop): a sorted range sweep over the same 0x110-byte objects (stops past `+0x70`, skips past
   `+0x78`, pushes overlaps), full thousands of times per second in places. Before the fix that list overflowed
   silently (its size became an index, no crash), so 3x had been corrupting it without anyone seeing it.
+
+## 2026-12-20 — custom: 16:10 Area Map with the ZL quest panel; HUD shape rules never take menu draws
+
+- **Bug** (the user, 16:10): with the ZL quest panel open behind the Area Map, map icons and labels flipped 60 px as the
+  map was panned - the same kind of bug as the minimap corner and command legend (`00522ea`, `4aedc2d`).
+- **Cause:** `ui_scale_element` (exec.c) runs the HUD's shape rules before the per-object code, and in a menu a rule
+  that returns a top or bottom anchor moves the piece to that edge. Twelve such rules still ran for menu draws:
+  route dots, Warning, affinity, Arts strip, enemy plate and effects, auto-save, party gauge, Chance, Vision cards and
+  the story memo / Area bubble (the quest panel at the bottom right: "any piece in the memo's box").
+- **Fix** (`007d720`): all of them are HUD-only (`hud_rules`), so every menu draw goes to the per-object menu code. The
+  HUD's own pieces under a menu keep their edge through `ui_scale_hud_object_held`. The subtitle rows still run in
+  menus (upstream's live subtitles). User confirmed the map fixed.
+- Also in it: world-anchored groups (markers, names, interaction, combat text, `hud_scale_group_world`) never get the
+  edge shift: their anchor is their own centre, and above the frame's top `ui_scale_edge_shift` took it for the top
+  edge. That was a guess for the "!" bubbles over NPCs jumping 60 px; it did not fix them. The user then saw the
+  flips at 3840x2160 16:9, where the edge code does not run, only while the NPC or enemy was behind a tree: not a
+  16:10 bug. Lead: the T139 occlusion counters (reported "visible" until resolved), under test.
+- Edge log (`0aaaf0a`): the "menu draw of HUD object held" line once per object a second (it filled the 20000 lines
+  in 10 s of Area Map), and a line for each HUD object draw that changes edge, with its texture, shaders and counts.
+- Lesson: before a fix for a "jump", check the resolution of the user's run - the same symptom at 16:9 rules the
+  16:10 code out at once.
