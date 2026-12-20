@@ -12,6 +12,7 @@
 
 #include "../../paths.h"
 #include "../../settings.h"
+#include "../../display_pick.h"  // [XCDE] Display / Monitor by name, exclusive fullscreen mode
 #include "../../ui/i18n.h"  // [XCDE] screenshot toast in the player's UI language
 #include "vkq.h"  // [XCDE] T-LINUX-THREE
 #include "../../ui/menu.h"
@@ -2266,38 +2267,85 @@ static void quick_exit_handler(void) {
 #endif
 }
 
-// [XCDE] Pick the native 1:1 physical-pixel fullscreen display mode (avoiding scaled logical modes from
-// SDL_GetDesktopDisplayMode on HiDPI / Wayland fractional scaling, which would make exclusive fullscreen blurry).
+// [XCDE] The display chosen in Display / Monitor (xcde.ini display_name + display_index, runtime/display_pick.h), or 0
+// for automatic (the window's current display). A named display that is not connected now (a streaming host's
+// virtual display outside a session) is automatic too.
+SDL_DisplayID xcde_chosen_display(void) {
+    if (g_settings.display_index < 0) return 0;
+    int n = 0;
+    SDL_DisplayID *disps = SDL_GetDisplays(&n);
+    const char *names[16] = {0};
+    for (int i = 0; disps && i < n && i < 16; i++) names[i] = SDL_GetDisplayName(disps[i]);
+    int k = xcde_display_resolve(names, n < 16 ? n : 16, g_settings.display_name, g_settings.display_index);
+    SDL_DisplayID did = k >= 0 ? disps[k] : 0;
+    static int last_k = -2;
+    if (k != last_k) {
+        last_k = k;
+        if (k >= 0) LOG("[window] display: %d: %s (saved: %d \"%s\")\n", k + 1, names[k] ? names[k] : "?",
+                        g_settings.display_index + 1, g_settings.display_name);
+        else LOG("[window] display: \"%s\" (saved place %d) not connected: automatic\n", g_settings.display_name,
+                 g_settings.display_index + 1);
+    }
+    SDL_free(disps);
+    return did;
+}
+
+// [XCDE] Put the window, centred, on display did (no-op for 0), and wait until the move has happened: fullscreen
+// (borderless, or an exclusive mode picked for that display) then opens there, not on the display it was on.
+// A fullscreen window leaves fullscreen first; the caller enters it again.
+void xcde_window_to_display(SDL_Window *win, SDL_DisplayID did) {
+    if (!win || !did) return;
+    SDL_Rect r;
+    if (!SDL_GetDisplayBounds(did, &r)) return;
+    if (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN) {
+        SDL_SetWindowFullscreen(win, false);
+        SDL_SyncWindow(win);
+    }
+    int ww = g_window_w, wh = g_window_h;
+    SDL_GetWindowSize(win, &ww, &wh);
+    if (ww > r.w) ww = r.w;
+    if (wh > r.h) wh = r.h;
+    SDL_SetWindowPosition(win, r.x + (r.w - ww) / 2, r.y + (r.h - wh) / 2);
+    SDL_SyncWindow(win);
+    int x = 0, y = 0;
+    SDL_GetWindowPosition(win, &x, &y);
+    LOG("[window] moved to display %u (%d,%d %dx%d): window at %d,%d, now on display %u\n", (unsigned)did, r.x, r.y,
+        r.w, r.h, x, y, (unsigned)SDL_GetDisplayForWindow(win));
+}
+
+// [XCDE] The exclusive fullscreen mode for the chosen display (else the window's): its desktop size at its desktop
+// refresh rate, in physical pixels (runtime/display_pick.h xcde_exclusive_mode_index). The largest listed mode is only
+// the fallback now: a Sunshine virtual display lists modes far larger than the stream, which shrank the picture.
 const SDL_DisplayMode *xcde_pick_exclusive_mode(SDL_Window *win, SDL_DisplayMode *out) {
     if (!win || !out) return NULL;
-    SDL_DisplayID did = SDL_GetDisplayForWindow(win);
+    SDL_DisplayID did = xcde_chosen_display();
+    if (!did) did = SDL_GetDisplayForWindow(win);
     if (!did) return NULL;
     const SDL_DisplayMode *desk = SDL_GetDesktopDisplayMode(did);
+    int dw = 0, dh = 0;
+    if (desk) {
+        float dpd = desk->pixel_density > 0.0f ? desk->pixel_density : 1.0f;
+        dw = (int)lroundf(desk->w * dpd);
+        dh = (int)lroundf(desk->h * dpd);
+    }
     int n = 0;
     SDL_DisplayMode **modes = SDL_GetFullscreenDisplayModes(did, &n);
-    const SDL_DisplayMode *best = NULL;
-    int64_t best_area = -1;
-    bool best_1x = false;
-    float best_hz = -1.0f;
-    for (int i = 0; modes && i < n; i++) {
+    XcdeModeInfo *info = n > 0 ? calloc((size_t)n, sizeof *info) : NULL;
+    for (int i = 0; info && i < n; i++) {
         const SDL_DisplayMode *m = modes[i];
         if (!m) continue;
         float pd = m->pixel_density > 0.0f ? m->pixel_density : 1.0f;
-        int64_t pw = (int64_t)llroundf(m->w * pd);
-        int64_t ph = (int64_t)llroundf(m->h * pd);
-        int64_t area = pw * ph;
-        bool is_1x = fabsf(pd - 1.0f) < 0.01f;
-        bool better = false;
-        if (area > best_area) better = true;
-        else if (area == best_area && is_1x != best_1x) better = is_1x;
-        else if (area == best_area && is_1x == best_1x && m->refresh_rate > best_hz) better = true;
-        if (better) { best = m; best_area = area; best_1x = is_1x; best_hz = m->refresh_rate; }
+        info[i] = (XcdeModeInfo){(int)lroundf(m->w * pd), (int)lroundf(m->h * pd), m->refresh_rate,
+                                 fabsf(pd - 1.0f) < 0.01f};
     }
-    if (best) {
-        *out = *best;
+    int k = info ? xcde_exclusive_mode_index(info, n, dw, dh, desk ? desk->refresh_rate : 0.0f) : -1;
+    free(info);
+    if (k >= 0 && modes[k]) {
+        *out = *modes[k];
         SDL_free(modes);
-        LOG("[window] exclusive fullscreen mode: %dx%d (density %.2f) @ %.2f Hz\n",
-            out->w, out->h, out->pixel_density, out->refresh_rate);
+        LOG("[window] exclusive fullscreen mode on display %u: %dx%d (density %.2f) @ %.2f Hz (desktop %dx%d @ %.2f Hz)\n",
+            (unsigned)did, out->w, out->h, out->pixel_density, out->refresh_rate, dw, dh,
+            desk ? desk->refresh_rate : 0.0f);
         return out;
     }
     SDL_free(modes);
@@ -2327,19 +2375,8 @@ void ui_window_init(void) {
     window = SDL_CreateWindow("Xenoblade Chronicles: Definitive Edition (Recomp)", win_w, win_h, wflags);
     if (!window) FATAL("SDL_CreateWindow: %s\n", SDL_GetError());
     rt_window_icon(window);
-    // [XCDE] preferred monitor placement
-    if (g_settings.display_index >= 0 && !getenv("LARECOMP_HIDDEN")) {
-        int ndisp = 0;
-        SDL_DisplayID *disps = SDL_GetDisplays(&ndisp);
-        if (disps && g_settings.display_index < ndisp) {
-            SDL_Rect r;
-            if (SDL_GetDisplayBounds(disps[g_settings.display_index], &r)) {
-                int x = r.x + (r.w - win_w) / 2, y = r.y + (r.h - win_h) / 2;
-                SDL_SetWindowPosition(window, x, y);
-            }
-        }
-        SDL_free(disps);
-    }
+    // [XCDE] preferred monitor placement (by name: runtime/display_pick.h), settled before fullscreen opens on it
+    if (g_settings.display_index >= 0 && !getenv("LARECOMP_HIDDEN")) xcde_window_to_display(window, xcde_chosen_display());
     // the Fullscreen setting applies from the start screen on (not only once the game runs); test windows stay windows
     // [XCDE] Steam Deck Game Mode (gamescope): a window there is only ever scaled to fit the screen, so the default
     // 1280x720 one showed as 16:9 with bars on the Deck's 16:10 panel. Under gamescope the game always goes fullscreen
@@ -2368,19 +2405,20 @@ void ui_window_init(void) {
             SDL_SetWindowFullscreenMode(window, NULL);
         }
         SDL_SetWindowFullscreen(window, true);
+        SDL_SyncWindow(window);
+        {
+            SDL_DisplayID d = SDL_GetDisplayForWindow(window);
+            const char *dn = d ? SDL_GetDisplayName(d) : NULL;
+            LOG("[window] fullscreen (%s) on display %u: %s\n",
+                g_settings.fullscreen_mode == FULLSCREEN_EXCLUSIVE ? "exclusive" : "borderless", (unsigned)d, dn ? dn : "?");
+        }
     }
     bool precompiling = getenv("XCDE_PRECOMPILING") != NULL;
     if (precompiling) {
         g_precompile_target_w = win_w > 0 ? (uint32_t)win_w : 1280u;
         g_precompile_target_h = win_h > 0 ? (uint32_t)win_h : 720u;
         if ((g_settings.fullscreen || forced_fs) && !getenv("LARECOMP_WINDOW")) {
-            SDL_DisplayID disp = 0;
-            if (g_settings.display_index >= 0) {
-                int ndisp = 0;
-                SDL_DisplayID *disps = SDL_GetDisplays(&ndisp);
-                if (disps && g_settings.display_index < ndisp) disp = disps[g_settings.display_index];
-                SDL_free(disps);
-            }
+            SDL_DisplayID disp = xcde_chosen_display();
             if (!disp) disp = SDL_GetDisplayForWindow(window);
             if (!disp) disp = SDL_GetPrimaryDisplay();
             const SDL_DisplayMode *dm = disp ? SDL_GetDesktopDisplayMode(disp) : NULL;

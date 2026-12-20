@@ -283,7 +283,15 @@ void plat_thread_realtime(uint64_t period_ns) {
 static char g_log_path[4096];  // (UTF-8: the exe folder may need 3 bytes per UTF-16 unit)
 
 static void log_to_file_without_console(void) {
-    if (GetStdHandle(STD_ERROR_HANDLE) && GetStdHandle(STD_ERROR_HANDLE) != INVALID_HANDLE_VALUE) return;  // console / pipe
+    HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
+    if (err && err != INVALID_HANDLE_VALUE) {  // console / pipe / file
+        // [XCDE] a Steam shortcut (Steam sets SteamGameId / SteamClientLaunch) hands the game an output handle nobody
+        // reads, so a Steam start left no log at all: log to the file anyway, unless the output already goes to a
+        // file (Steam Monado.bat's 2> build\last_steam.log) or to a console.
+        DWORD type = GetFileType(err), cmode;
+        bool steam = getenv("SteamGameId") || getenv("SteamClientLaunch");
+        if (!steam || type == FILE_TYPE_DISK || (type == FILE_TYPE_CHAR && GetConsoleMode(err, &cmode))) return;
+    }
     wchar_t exe[XCDE_PATH_W], log[XCDE_PATH_W], prev[XCDE_PATH_W];
     DWORD n = GetModuleFileNameW(NULL, exe, XCDE_PATH_W);
     size_t el;

@@ -266,6 +266,7 @@ void settings_load(void) {
         if (!strcmp(k, "fullscreen")) g_settings.fullscreen = atoi(v) != 0;
         else if (!strcmp(k, "fullscreen_mode")) g_settings.fullscreen_mode = !strcmp(v, "exclusive") ? FULLSCREEN_EXCLUSIVE : FULLSCREEN_BORDERLESS;
         else if (!strcmp(k, "display_index")) { int d = atoi(v); g_settings.display_index = d < -1 ? -1 : d > 15 ? 15 : d; }
+        else if (!strcmp(k, "display_name")) snprintf(g_settings.display_name, sizeof g_settings.display_name, "%s", v);
         else if (!strcmp(k, "aspect")) g_settings.aspect = !strcmp(v, "original") ? ASPECT_ORIGINAL : ASPECT_UNLOCKED;
         else if (!strcmp(k, "window")) sscanf(v, "%dx%d", &g_window_w, &g_window_h);
         else if (!strcmp(k, "resolution")) {  // match | 1x..8x | 1.5x | 75% | 50% | 25% | dynamic
@@ -448,6 +449,7 @@ void settings_save(void) {
     fprintf(f, "fullscreen = %d\nfullscreen_mode = %s\ndisplay_index = %d\nwindow = %dx%d\n",
             g_settings.fullscreen, g_settings.fullscreen_mode == FULLSCREEN_EXCLUSIVE ? "exclusive" : "borderless",
             g_settings.display_index, g_window_w, g_window_h);
+    fprintf(f, "display_name = %s\n", g_settings.display_index >= 0 ? g_settings.display_name : "");
     fprintf(f, "aspect = %s\n", g_settings.aspect == ASPECT_ORIGINAL ? "original" : "auto");
     fprintf(f, "resolution = %s\n", g_settings.res_mode >= 0 && g_settings.res_mode <= RES_1_5 ? res[g_settings.res_mode] : "match");
     static const char *up[] = {"bilinear", "bilinear", "fsr", "fsr3", "dlss", "fsr4lite"};

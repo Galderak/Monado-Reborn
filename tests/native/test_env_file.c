@@ -70,6 +70,7 @@ int main(void) {
     mkdir_("build/test/envf/inst");
     mkdir_("build/test/envf/inst/build");
     mkdir_("build/test/envf/ini");
+    remove("build/test/envf/inst/xcde_env.ini");  // (the last run's, written below: the "no file there" check needs none)
     const char *f1 = "build/test/envf/ini/xcde_env.ini";
     write_file(f1, "\xEF\xBB\xBF# comment\r\nTEST_ENVF_A=1\r\nTEST_ENVF_B = two \r\nTEST_ENVF_KEEP=new\r\nTEST_ENVF_EMPTY=x\r\nbad-name=1\r\n");
     env_put("TEST_ENVF_A", NULL);
