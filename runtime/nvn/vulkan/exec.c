@@ -12229,6 +12229,9 @@ static bool menu_blur_vertex_opacity(const CmdRec *draw, float *opacity) {
 // HUD's rules (before its backdrop) switch no piece in either frame state, so the switch lines cannot show them
 static uint64_t ui_edge_trace_until;
 static bool ui_menu_fill_hit;  // (the last UI draw spans the frame's height: stretched to the window's, ui_scale.h)
+// (the last UI draw is a menu's, and its game object reaches past the frame's top or bottom: laid out past the screen
+// on purpose - the Area Map - so a taller window shows more of it: draw_ widens its viewport along y, GitHub #97)
+static bool ui_menu_obj_past_y;
 static bool world_hp_fill(CmdRec *r, bool indexed, unsigned w0, unsigned h0,
                           unsigned w1, unsigned h1) {
     return indexed && r->x[0] == 7 && r->x[2] == 4 && r->x[6] == 1 &&
@@ -12262,6 +12265,7 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
     *subtitle_row = -1;
     *party_spell_draw = false;
     ui_menu_fill_hit = false;
+    ui_menu_obj_past_y = false;
     static uint64_t hud_draw_serial;
     uint64_t serial = ++hud_draw_serial;
     int ntex = fi->ntex;
@@ -12813,29 +12817,43 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
     if (caption_icon) minimap_caption_frame = frame;
     bool caption_text = (minimap_caption_frame == frame || expanded_minimap_frame == frame) &&
                         caption_bounds && layout_text && glyph_text;
+    bool compact_minimap_active = expanded_minimap_frame != frame &&
+        minimap_frame != UINT64_MAX && frame - minimap_frame <= 1;
+    bool minimap_side = compact_minimap_active && indexed && inst == 1 && (sprite && count == 6) &&
+        sprite_w == 88 && sprite_h == 88 && ui_scale_minimap_side_icon(box, minimap_left, fw, fh);
+    bool minimap_area = minimap_frame == frame &&
+        box[0] >= minimap_left - 0.015f * fw && box[2] <= fw + 0.025f * fw &&
+        box[1] >= -0.04f * fh && box[3] <= minimap_bottom + 0.045f * fh;
+    // (the minimap's rules are the HUD's: a menu's draws in the minimap's corner are not the minimap's. With the minimap
+    // drawn behind the Area Map, every map icon and label in that corner - right of 0.8 of the width, above the
+    // minimap's bottom - went to the top-right edge in the frames the minimap's frame was drawn: 60 px up and back as
+    // the map was panned (16:10, the user's screenshots, Raguel Lake). The minimap's own draws in a menu - it fades out
+    // as the map opens - keep its edge by its object: ui_scale_hud_object_held below)
+    if (menu && (caption_icon || caption_text || minimap_side || minimap_area)) {
+        static uint64_t mm_logged = UINT64_MAX;
+        uint64_t mnow = renderer_present_count();
+        if (edge_log && el_lines < 20000 && (mm_logged == UINT64_MAX || mnow - mm_logged >= 30)) {
+            const uint64_t *mo = (const uint64_t *)r->extra;
+            bool mob = r->size >= sizeof(CmdRec) + 24 && mo[0] == 0x55494f42ull;
+            el_lines++;
+            mm_logged = mnow;
+            LOG("[ui-edge] f %llu menu draw in the minimap's corner left to the menu (%s) | box %.0f %.0f %.0f %.0f object %llx\n",
+                (unsigned long long)mnow, minimap_area ? "area" : minimap_side ? "side icon" : "caption", box[0], box[1],
+                box[2], box[3], (unsigned long long)(mob ? mo[1] : 0));
+        }
+        caption_icon = caption_text = minimap_side = minimap_area = false;
+    }
     if (caption_icon || caption_text) {
         *ax = fw;
         *ay = 0;
         *group = HUD_SCALE_MAP;
         return true;
     }
-    bool compact_minimap_active = expanded_minimap_frame != frame &&
-        minimap_frame != UINT64_MAX && frame - minimap_frame <= 1;
-    if (compact_minimap_active && indexed && inst == 1 && (sprite && count == 6) &&
-        sprite_w == 88 && sprite_h == 88 && ui_scale_minimap_side_icon(box, minimap_left, fw, fh)) {
+    if (minimap_side || minimap_area) {
         *ax = fw;
         *ay = 0;
         *group = HUD_SCALE_MAP;
         return true;
-    }
-    if (minimap_frame == frame) {
-        if (box[0] >= minimap_left - 0.015f * fw && box[2] <= fw + 0.025f * fw &&
-            box[1] >= -0.04f * fh && box[3] <= minimap_bottom + 0.045f * fh) {
-            *ax = fw;
-            *ay = 0;
-            *group = HUD_SCALE_MAP;
-            return true;
-        }
     }
     // Vision cards can be centred above the scene or stacked at the right edge.
     static uint64_t vision_frame = UINT64_MAX;
@@ -12873,6 +12891,20 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
          fs == 0xb46dac89bce794eaull && ntex == 1 && sprite_w == 384 && sprite_h == 192));
     bool command_sheen = indexed && sprite && count == 6 && inst == 1 &&
         sprite_w == 320 && sprite_h == 40 && ui_scale_command_sheen(box, fw, fh);
+    // (the field HUD's legend, never a menu's: an Area Map label in that box - right of 0.8 of the width, 0.30..0.48 of
+    // the height - went to the top-right edge without its panel, 60 px above it, as the map was panned through it:
+    // 16:10, the user's screenshots, Viliera Hill / Raguel Lake. As the minimap's rules above)
+    if (menu && (command_legend || command_sheen)) {
+        static uint64_t cl_logged = UINT64_MAX;
+        uint64_t cnow = renderer_present_count();
+        if (edge_log && el_lines < 20000 && (cl_logged == UINT64_MAX || cnow - cl_logged >= 30)) {
+            el_lines++;
+            cl_logged = cnow;
+            LOG("[ui-edge] f %llu menu draw in the command legend's box left to the menu | box %.0f %.0f %.0f %.0f\n",
+                (unsigned long long)cnow, box[0], box[1], box[2], box[3]);
+        }
+        command_legend = command_sheen = false;
+    }
     if (command_legend || command_sheen) {
         *ax = fw;
         *ay = 0;
@@ -13256,7 +13288,7 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
     // start - ui_scale.h ui_scale_menu_object_keeps)
     static UiScaleObjExts obj_ext;
     float oext[4];
-    if (any_obj) ui_scale_objext_note(&obj_ext, uo[1], box, renderer_present_count(), oext);
+    int oslot = any_obj ? ui_scale_objext_note(&obj_ext, uo[1], box, renderer_present_count(), oext) : -1;
     // (a menu's draw of a HUD object established on an edge - the minimap fading out as the Area Map opens - keeps the
     // HUD's edge and stays out of the menu's groups: ui_scale.h ui_scale_hud_object_held)
     if (menu && any_obj && !ui_menu_fill_hit && ui_scale_hud_object_held(&ufs[0], uo[1], box, fw, fh, ax, ay)) {
@@ -13268,12 +13300,36 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
         }
         return true;
     }
+    // (a menu's draw of one of the game's objects: the object's own edge, one for all its pieces, as on the HUD -
+    // ui_scale.h ui_scale_menu_object_edge. The box rules below are left to the draws with no object)
+    if (menu && any_obj) {
+        ui_menu_obj_past_y = oext[1] < -1.0f || oext[3] > fh + 1.0f;
+        uint64_t mnow = renderer_present_count();
+        int mfps = xcde_present_fps();
+        uint64_t mhold = mfps > 0 ? (uint64_t)mfps * UI_SCALE_MENU_OBJ_HOLD_MS / 1000 : 60;  // (unlimited: 60 frames)
+        int8_t mwas = obj_ext.e[oslot].m_decided ? obj_ext.e[oslot].m_edge : -1;
+        int8_t me = ui_scale_menu_object_edge(&obj_ext, oslot, oext, fh, mnow, mhold, uo[2] != 0);
+        if (edge_log && me != mwas && el_lines < 20000) {  // (every switch, the whole session: XCDE_UI_EDGE_LOG)
+            static const char *const men[3] = {"none", "bottom", "top"};
+            el_lines++;
+            LOG("[ui-edge] f %llu menu object %llx screen %d %s -> %s | box %.0f %.0f %.0f %.0f ext %.0f %.0f %.0f %.0f\n",
+                (unsigned long long)mnow, (unsigned long long)uo[1], (int)(uo[2] != 0), mwas < 0 ? "new" : men[mwas],
+                men[me], box[0], box[1], box[2], box[3], oext[0], oext[1], oext[2], oext[3]);
+        }
+        if (!me || ui_menu_fill_hit || world_panel || action_dot) return false;
+        float mx, my;
+        bool minx, miny;
+        ui_scale_hud_anchor(oext, fw, fh, &mx, &my, &minx, &miny);
+        *ax = mx;
+        *ay = me == 2 ? 0 : fh;
+        return true;
+    }
     int el_n0 = uf->ncur;
     bool ok = !world_panel && !action_dot &&
               (has_obj ? ui_scale_object_anchor(uf, box, fw, fh, uo[1], uo[2] != 0, ax, ay)
                        : ui_scale_frame_anchor(uf, box, fw, fh, ax, ay));
     // (its object reaches out of the band; a piece spanning the height is stretched instead: draw_ ui_fill_y)
-    if (ok && (ui_menu_fill_hit || (menu && any_obj && ui_scale_menu_object_keeps(oext, fw, fh)))) {
+    if (ok && ui_menu_fill_hit) {
         ok = false;
         if (uf->ncur > el_n0) uf->cur[uf->ncur - 1].scaled = false;
     }
@@ -15626,6 +15682,14 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
                                                  &subtitle_row, live_subtitles,
                                                  preview && !menu_route ? preview_box : NULL, menu_route);
                 ui_fill_y = edge_pad > 0 && ui_menu_fill_hit && !hud_draw;
+                // (a menu keeps its draws in the box - its glow past the frame, above - except an object laid out past
+                // the frame's top or bottom: the Area Map's icons and labels were cut at the 16:9 box's top on a taller
+                // window while the map under them reached the window's (16:10, the user's Deck). Along y only)
+                if (menu_route && ui_menu_obj_past_y && along_y && !clip169 && f > 1.004 && !wide_ui && !ui_fill_y) {
+                    int n = (int)ceil((f - 1.0) * 32.0 - 1e-6);
+                    if (n < 1) n = 1;
+                    if (n <= 127) wide_ui = (uint8_t)(n | 0x80);
+                }
                 if (native_plate_row >= 0) {
                     subtitle_row = native_plate_row;
                     ui_s_ax = ui_s_ay = 0.f;
@@ -15685,10 +15749,11 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
             // leave edge-shifted HUD and widened world overlays unclipped.
             // [XCDE] (merge) and the 16:10 edge draws: moved to the window's edge (ui_e_dy) or stretched over the
             // band (ui_fill_y), they lie outside the box on purpose
-            if (menu_open && hud_shift_x == 0 && ui_e_dy == 0 && !ui_fill_y && !wide_ui) {
+            // [XCDE] (merge) sideways only: the glow is an ultrawide case (box_ox). On a taller frame (16:10, box_oy) the
+            // clip cut the Area Map at the 16:9 box's top edge - the map reaches past it and is drawn there on purpose,
+            // as before the merge (the user's Steam Deck, 1920x1200)
+            if (menu_open && hud_shift_x == 0 && ui_e_dy == 0 && !ui_fill_y && !wide_ui)
                 menu_inset_x = (int)floorf(fmaxf(box_ox, 0));
-                menu_inset_y = (int)floorf(fmaxf(box_oy, 0));
-            }
         }
         }  // (if !ui_stretch ...)
     }

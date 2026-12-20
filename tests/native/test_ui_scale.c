@@ -1126,6 +1126,65 @@ int main(void) {
             ui_scale_objext_note(&amx, P, corner, 6000, ex);
             assert(!ui_scale_menu_object_keeps(ex, W, H));
         }
+        // Menus by object (ui_scale_menu_object_edge): the user's Area Map at 1920x1200, 90 fps, boxes from the log. The
+        // map is one object (72d7fbf508): its layers reach far out of the bands, its icons and labels lie in the top band
+        // anywhere across (here in the right third, where they flipped). The title (72d7f819b8) and the button bar
+        // (72d7f969a8) are objects of their own. Hold 500 ms at 90 fps = 45 frames. Screen layouts (cmdbuf.c record_draw,
+        // route boot_area_map_scroll's log): the title and the button bar are; the map and the left panel are not.
+        {
+            const bool SCR = true, NOSCR = false;
+            UiScaleObjExts mox = {0};
+            const uint64_t MAPO = 0x72d7fbf508ull, TITLE = 0x72d7f819b8ull, BAR = 0x72d7f969a8ull, PANEL = 0x72d7fcf468ull;
+            const uint64_t HOLD = 45;
+            const float layer[4] = {-216, -410, 2014, 530}, icon_r[4] = {1208, 29, 1248, 69}, label_r[4] = {1060, 74, 1200, 98},
+                        icon_m[4] = {601, 4, 641, 44}, ttl[4] = {0, 0, 490, 82}, bbar[4] = {0, 680, 1280, 720},
+                        pcorner[4] = {40, 78, 40, 78}, ppanel[4] = {51, 115, 379, 666};
+            float mx4[4];
+            int ms;
+            for (uint64_t fr = 2821; fr < 3200; fr++) {
+                // (the layers left out for two frames now and then: zooming, the undiscovered part)
+                bool gap = (fr >= 2900 && fr < 2902) || (fr >= 3050 && fr < 3052);
+                if (!gap) {
+                    ms = ui_scale_objext_note(&mox, MAPO, layer, fr, mx4);
+                    assert(ui_scale_menu_object_edge(&mox, ms, mx4, H, fr, HOLD, NOSCR) == 0);
+                }
+                const float *pieces[3] = {icon_r, label_r, icon_m};
+                for (int k = 0; k < 3; k++) {
+                    ms = ui_scale_objext_note(&mox, MAPO, pieces[k], fr, mx4);
+                    // (every icon and label of the map as drawn, every frame)
+                    assert(ui_scale_menu_object_edge(&mox, ms, mx4, H, fr, HOLD, NOSCR) == 0);
+                }
+                ms = ui_scale_objext_note(&mox, TITLE, ttl, fr, mx4);
+                assert(ui_scale_menu_object_edge(&mox, ms, mx4, H, fr, HOLD, SCR) == 2);  // (the title: top, frame one)
+                ms = ui_scale_objext_note(&mox, BAR, bbar, fr, mx4);
+                assert(ui_scale_menu_object_edge(&mox, ms, mx4, H, fr, HOLD, SCR) == 1);  // (the button bar: bottom)
+            }
+            // scrolled so that every icon the map draws lies in the top band, for far longer than the hold (the run's
+            // f 3302: 261,-78-301,-38 alone, then -7,-32-306,94): the map's icons stay as drawn all the same
+            for (uint64_t fr = 3200; fr < 3400; fr++) {
+                ms = ui_scale_objext_note(&mox, MAPO, (fr & 1) ? icon_r : icon_m, fr, mx4);
+                assert(ui_scale_menu_object_edge(&mox, ms, mx4, H, fr, HOLD, NOSCR) == 0);
+            }
+            // ...and a screen object that reached out and then lies in the band waits for the hold before it moves (3400
+            // reaches out; 3401's extent still joins it; the top band holds from 3402)
+            for (uint64_t fr = 3400; fr < 3400 + HOLD + 5; fr++) {
+                ms = ui_scale_objext_note(&mox, BAR, fr == 3400 ? layer : icon_r, fr, mx4);
+                int8_t e = ui_scale_menu_object_edge(&mox, ms, mx4, H, fr, HOLD, SCR);
+                assert(e == (fr >= 3402 + HOLD ? 2 : 0));
+            }
+            // the Area Map panel (Nov 29): its frame and header bar are a zero-size draw at its corner, in the top band,
+            // drawn before the panel itself. Not a screen object: as drawn from its very first frame
+            for (uint64_t fr = 4680; fr < 4760; fr++) {
+                ms = ui_scale_objext_note(&mox, PANEL, pcorner, fr, mx4);
+                assert(ui_scale_menu_object_edge(&mox, ms, mx4, H, fr, HOLD, NOSCR) == 0);
+                ms = ui_scale_objext_note(&mox, PANEL, ppanel, fr, mx4);
+                assert(ui_scale_menu_object_edge(&mox, ms, mx4, H, fr, HOLD, NOSCR) == 0);
+            }
+            // a title bar back after its menu was closed (not drawn for more than UI_SCALE_OBJEXT_GAP frames): on its edge
+            // from its first frame again
+            ms = ui_scale_objext_note(&mox, TITLE, ttl, 9000, mx4);
+            assert(ui_scale_menu_object_edge(&mox, ms, mx4, H, 9000, HOLD, SCR) == 2);
+        }
         // ...and the HUD fading out once the map's menu rules are on: the minimap's object (on the top edge for seconds)
         // keeps that edge in the menu's draws; the map's own objects - drawn a few frames by the HUD's rules - do not
         {

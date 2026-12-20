@@ -809,3 +809,33 @@ Streaming to a Steam Deck through Sunshine (a 1920x1200 90 Hz virtual display) s
 - **A Steam start writes `build\lasrecomp.log`:** Steam hands the game an output handle nobody reads; with
   `SteamGameId` set the log goes to the file unless the output already is a file (`Steam Monado.bat`) or a console.
 - `[window]` log lines: the chosen display, the move, the exclusive mode, where fullscreen opened.
+
+## 2026-12-20 — custom: 16:10 quest screen and Area Map after the v21.0.1 merge
+
+Reported at 1920x1200 (Steam Deck stream): the quest accept bar under its text, the requester name over the
+description, Area Map icons and labels jumping between their 16:9 and 16:10 places while panning (right third,
+near the top), the map cut at the 16:9 box's top, and later its icons cut there.
+- **Quest screen** (`3016504`): upstream `10daee0` made the UI child render loop (main+0x75fc90) native C; it pushes
+  no guest frame, so `record_draw`'s frame walk found no UI object and every object rule was off. The native loop now
+  publishes the top-level object (`g_ui_top_object`, `collision_bvh.c` / `cmdbuf.c`).
+- **Map cut at the 16:9 top** (`a1c0c7e`): upstream `9a70857`'s menu clip (the ultrawide selection glow) is sideways only.
+- **Menus decide per game object** (`990f264`, `a1c0c7e`): one edge for all of an object's pieces, and only objects the
+  game marks as screen layouts (`ABCD`, title and button bars) move; the map and its panels never do.
+- **The jumps themselves** (`00522ea`, `4aedc2d`): two field-HUD shape rules ran for menu draws too, before any object
+  rule and without a log line: the minimap's corner (x > 0.8 w, above the minimap's bottom: the minimap is still drawn
+  behind the Area Map) and the command legend's box (text, x > 0.8 w, y 0.30..0.48 h). Map pieces panned through them
+  went to the top-right edge. Both are HUD-only now; `XCDE_UI_EDGE_LOG` reports menu draws they leave out.
+- **Icons cut at the 16:9 top** (`8953b97`): menus keep the 16:9 viewport (#97 widening is off while a menu is open);
+  a menu draw whose object's extent reaches past the frame's top or bottom gets the widened viewport along y.
+- **Steam log** (`81de0f1`): a Steam shortcut that starts `xcde.exe` directly gives it a console of its own; that no
+  longer counts as a terminal, so the run logs to `build\lasrecomp.log`.
+- A 500 ms extent hysteresis (`5af35d5`) did not help and was reverted (`b16164a`).
+
+Lessons (also in `handoff-hud-menu-edges` notes and recomp-knowledge §11.2):
+- Three fixes went to the object rules while the moves came from older shape rules that run first and log nothing.
+  When the edge log shows no switch for a piece that visibly jumps, look for the unlogged paths. Every rule that moves
+  a draw needs a log line.
+- The scripted runs (save 2, `tests/routes/boot_area_map_scroll.txt`) never showed the jump: in that save's map area
+  no visible piece crossed the corner while the minimap was drawn. Two screenshots from the user (before / after)
+  solved it: the pieces off by exactly the 60 px band, and where they stopped being off, named the rule's thresholds.
+  Ask for them first.
