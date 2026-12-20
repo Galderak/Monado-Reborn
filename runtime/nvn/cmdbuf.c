@@ -590,6 +590,9 @@ static int ui_origin_trace(void) {
     return on;
 }
 static inline bool ui_guest_ptr(uint64_t a) { return a >= 0x7000000000ull && a < 0x8000000000ull && !(a & 7); }
+// (upstream v21.0.1 runs main+0x75fc90 as native C - collision_bvh.c xcde_ui_render_children - which pushes no guest
+// frame: it notes the root loop's object here instead. 0 outside it. The frame walk below still comes first.)
+uint64_t g_ui_top_object;
 static CmdRec *record_draw(Cpu *c, uint32_t op, Snap *s) {
     CmdRec *inv = record_draw_inventory(c, op, s);  // (upstream's XCDE_UI_INVENTORY caller record wins when on)
     if (inv) return inv;
@@ -602,6 +605,7 @@ static CmdRec *record_draw(Cpu *c, uint32_t op, Snap *s) {
         if (next <= fp) break;
         fp = next;
     }
+    if (!ob) ob = g_ui_top_object;
     if (!ui_guest_ptr(ob)) return record(c, op, 0, s);
     CmdRec *r = record(c, op, 24, s);
     uint64_t *o = (uint64_t *)r->extra;

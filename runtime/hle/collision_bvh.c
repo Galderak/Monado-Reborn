@@ -3959,7 +3959,13 @@ void xcde_ui_render_children(Cpu *c) {
     if (entry == 0x7fffffffu) return;
 
     uint64_t saved_lr = c->x[30];
-    uint64_t p48 = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)0x7000b8a278ull) + 0x48ull);
+    // [XCDE] 16:10 UI objects (cmdbuf.c record_draw): the guest function kept the UI root loop's object (its caller's
+    // x19) in a stack frame returning to main+0x764024, and record_draw found it by walking the guest frames. This
+    // native copy pushes no frame, so for a call from the root loop the object is noted here for the draws under it.
+    extern uint64_t g_ui_top_object;
+    uint64_t saved_top = g_ui_top_object;
+    if (saved_lr == 0x7000764024ull) g_ui_top_object = c->x[19];
+    uint64_t p48 =*(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)0x7000b8a278ull) + 0x48ull);
     uint64_t draw_tbl = *(const uint64_t *)(uintptr_t)0x7000b94b00ull;
     uint64_t blend_map = *(const uint64_t *)(uintptr_t)0x7000b94b08ull;
     uint64_t blend_fns = *(const uint64_t *)(uintptr_t)0x7000b94ad8ull;
@@ -4046,6 +4052,7 @@ void xcde_ui_render_children(Cpu *c) {
         arr = *(const uint64_t *)(uintptr_t)(self + 0x380ull);
         entry = *(const uint32_t *)(uintptr_t)(arr + (idx << 2));
     }
+    g_ui_top_object = saved_top;
     c->x[30] = saved_lr;
 }
 
