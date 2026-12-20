@@ -1378,9 +1378,19 @@ static inline bool ui_scale_hud_object_held(const UiScaleFrame *hud, uint64_t id
 // button bar's (0..1280 x 680..750) lie in theirs. Also kept in place: the map's icons near its top and bottom.
 #define UI_SCALE_OBJEXT 128
 #define UI_SCALE_OBJEXT_GAP 8  // (presented frames: an object not drawn longer starts its extent again)
-typedef struct { uint64_t id, frame; float cur[4], prev[4]; bool prev_any; } UiScaleObjExt;
+typedef struct {
+    uint64_t id, frame;
+    float cur[4], prev[4];
+    bool prev_any;
+    // (menus: the object's own edge, ui_scale_menu_object_edge)
+    bool m_decided;
+    int8_t m_edge, m_want;  // 0 none, 1 bottom, 2 top: what its pieces are drawn with / what its extent says now
+    uint64_t m_seen;        // the last frame a menu draw of it was decided
+    uint64_t m_since;       // since when its extent has said m_want without a break
+} UiScaleObjExt;
 typedef struct { UiScaleObjExt e[UI_SCALE_OBJEXT]; int n; } UiScaleObjExts;
-static inline void ui_scale_objext_note(UiScaleObjExts *t, uint64_t id, const float box[4], uint64_t frame, float ext[4]) {
+// (returns the object's slot in t: ui_scale_menu_object_edge)
+static inline int ui_scale_objext_note(UiScaleObjExts *t, uint64_t id, const float box[4], uint64_t frame, float ext[4]) {
     int i = 0;
     while (i < t->n && t->e[i].id != id) i++;
     if (i == t->n) {
@@ -1409,10 +1419,34 @@ static inline void ui_scale_objext_note(UiScaleObjExts *t, uint64_t id, const fl
         ext[0] = fminf(ext[0], e->prev[0]); ext[1] = fminf(ext[1], e->prev[1]);
         ext[2] = fmaxf(ext[2], e->prev[2]); ext[3] = fmaxf(ext[3], e->prev[3]);
     }
+    return i;
 }
 // true: a menu's piece stays as drawn - its object (ext) does not lie within the top or bottom band (ui_scale_menu_group_)
 static inline bool ui_scale_menu_object_keeps(const float ext[4], float w, float h) {
     return !ui_scale_menu_group_(ext, w, h);
+}
+// A menu's draw of a game object: the object's edge, one for all its pieces, as the HUD's objects have
+// (ui_scale_object_anchor) - 2 top, 1 bottom, 0 none (drawn as is). Its extent (ui_scale_objext_note: this frame so far
+// joined with the last) lying within the top band takes the top edge, within the bottom band the bottom edge; anything
+// reaching out of the bands stays. The box rules decided a menu's pieces one by one before, with this extent only as a
+// veto: on the Area Map, icons and labels in the top and bottom bands switched between their 16:10 and 16:9 places
+// whenever they scrolled into the right third (16:10, the user's Steam Deck), while the map's object reaches far out of
+// the bands. Hysteresis in game time (hold: presented frames for UI_SCALE_MENU_OBJ_HOLD_MS at the FPS option's rate):
+// reaching out of the bands is taken at once (a title bar never does), going to an edge only after the extent has lain
+// in that band for hold without a break (the map's layers left out for a frame or two). An object's first decision, or
+// the first after it was not drawn for UI_SCALE_OBJEXT_GAP frames, is taken at once: a menu's title bar is on its edge
+// from its first frame.
+#define UI_SCALE_MENU_OBJ_HOLD_MS 500
+static inline int8_t ui_scale_menu_object_edge(UiScaleObjExts *t, int slot, const float ext[4], float h, uint64_t frame,
+                                               uint64_t hold) {
+    UiScaleObjExt *e = &t->e[slot];
+    int8_t want = ext[3] <= h * UI_SCALE_MENU_TOP ? 2 : ext[1] >= h * (1 - UI_SCALE_MENU_BOTTOM) ? 1 : 0;
+    bool fresh = !e->m_decided || frame < e->m_seen || frame - e->m_seen > UI_SCALE_OBJEXT_GAP;
+    e->m_seen = frame;
+    if (fresh || want != e->m_want) { e->m_want = want; e->m_since = frame; }
+    if (fresh) { e->m_decided = true; e->m_edge = want; }
+    else if (want != e->m_edge && (want == 0 || frame - e->m_since >= hold)) e->m_edge = want;
+    return e->m_edge;
 }
 
 // Fold "scale by s around (ax, ay) in window pixels" into the draw's guest -> window mapping X = gx * sx + ox.

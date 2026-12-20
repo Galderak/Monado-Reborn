@@ -13256,7 +13256,7 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
     // start - ui_scale.h ui_scale_menu_object_keeps)
     static UiScaleObjExts obj_ext;
     float oext[4];
-    if (any_obj) ui_scale_objext_note(&obj_ext, uo[1], box, renderer_present_count(), oext);
+    int oslot = any_obj ? ui_scale_objext_note(&obj_ext, uo[1], box, renderer_present_count(), oext) : -1;
     // (a menu's draw of a HUD object established on an edge - the minimap fading out as the Area Map opens - keeps the
     // HUD's edge and stays out of the menu's groups: ui_scale.h ui_scale_hud_object_held)
     if (menu && any_obj && !ui_menu_fill_hit && ui_scale_hud_object_held(&ufs[0], uo[1], box, fw, fh, ax, ay)) {
@@ -13268,12 +13268,35 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
         }
         return true;
     }
+    // (a menu's draw of one of the game's objects: the object's own edge, one for all its pieces, as on the HUD -
+    // ui_scale.h ui_scale_menu_object_edge. The box rules below are left to the draws with no object)
+    if (menu && any_obj) {
+        uint64_t mnow = renderer_present_count();
+        int mfps = xcde_present_fps();
+        uint64_t mhold = mfps > 0 ? (uint64_t)mfps * UI_SCALE_MENU_OBJ_HOLD_MS / 1000 : 60;  // (unlimited: 60 frames)
+        int8_t mwas = obj_ext.e[oslot].m_decided ? obj_ext.e[oslot].m_edge : -1;
+        int8_t me = ui_scale_menu_object_edge(&obj_ext, oslot, oext, fh, mnow, mhold);
+        if (edge_log && me != mwas && el_lines < 20000) {  // (every switch, the whole session: XCDE_UI_EDGE_LOG)
+            static const char *const men[3] = {"none", "bottom", "top"};
+            el_lines++;
+            LOG("[ui-edge] f %llu menu object %llx %s -> %s | box %.0f %.0f %.0f %.0f ext %.0f %.0f %.0f %.0f\n",
+                (unsigned long long)mnow, (unsigned long long)uo[1], mwas < 0 ? "new" : men[mwas], men[me],
+                box[0], box[1], box[2], box[3], oext[0], oext[1], oext[2], oext[3]);
+        }
+        if (!me || ui_menu_fill_hit || world_panel || action_dot) return false;
+        float mx, my;
+        bool minx, miny;
+        ui_scale_hud_anchor(oext, fw, fh, &mx, &my, &minx, &miny);
+        *ax = mx;
+        *ay = me == 2 ? 0 : fh;
+        return true;
+    }
     int el_n0 = uf->ncur;
     bool ok = !world_panel && !action_dot &&
               (has_obj ? ui_scale_object_anchor(uf, box, fw, fh, uo[1], uo[2] != 0, ax, ay)
                        : ui_scale_frame_anchor(uf, box, fw, fh, ax, ay));
     // (its object reaches out of the band; a piece spanning the height is stretched instead: draw_ ui_fill_y)
-    if (ok && (ui_menu_fill_hit || (menu && any_obj && ui_scale_menu_object_keeps(oext, fw, fh)))) {
+    if (ok && ui_menu_fill_hit) {
         ok = false;
         if (uf->ncur > el_n0) uf->cur[uf->ncur - 1].scaled = false;
     }
