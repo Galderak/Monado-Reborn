@@ -1378,16 +1378,9 @@ static inline bool ui_scale_hud_object_held(const UiScaleFrame *hud, uint64_t id
 // button bar's (0..1280 x 680..750) lie in theirs. Also kept in place: the map's icons near its top and bottom.
 #define UI_SCALE_OBJEXT 128
 #define UI_SCALE_OBJEXT_GAP 8  // (presented frames: an object not drawn longer starts its extent again)
-typedef struct {
-    uint64_t id, frame;
-    float cur[4], prev[4];
-    bool prev_any;
-    uint64_t out_frame;  // the last frame its extent reached out of the bands (ui_scale_menu_object_keeps_held)
-    bool out_any;
-} UiScaleObjExt;
+typedef struct { uint64_t id, frame; float cur[4], prev[4]; bool prev_any; } UiScaleObjExt;
 typedef struct { UiScaleObjExt e[UI_SCALE_OBJEXT]; int n; } UiScaleObjExts;
-// (returns the object's slot in t, for ui_scale_menu_object_keeps_held)
-static inline int ui_scale_objext_note(UiScaleObjExts *t, uint64_t id, const float box[4], uint64_t frame, float ext[4]) {
+static inline void ui_scale_objext_note(UiScaleObjExts *t, uint64_t id, const float box[4], uint64_t frame, float ext[4]) {
     int i = 0;
     while (i < t->n && t->e[i].id != id) i++;
     if (i == t->n) {
@@ -1416,24 +1409,10 @@ static inline int ui_scale_objext_note(UiScaleObjExts *t, uint64_t id, const flo
         ext[0] = fminf(ext[0], e->prev[0]); ext[1] = fminf(ext[1], e->prev[1]);
         ext[2] = fmaxf(ext[2], e->prev[2]); ext[3] = fmaxf(ext[3], e->prev[3]);
     }
-    return i;
 }
 // true: a menu's piece stays as drawn - its object (ext) does not lie within the top or bottom band (ui_scale_menu_group_)
 static inline bool ui_scale_menu_object_keeps(const float ext[4], float w, float h) {
     return !ui_scale_menu_group_(ext, w, h);
-}
-// ...with hysteresis in game time: an object that reached out of the bands within the last hold frames (presented
-// frames for UI_SCALE_OBJEXT_HOLD_MS at the FPS option's rate) still does. The Area Map is one object whose map layers
-// reach far out of the bands; when the game leaves those layers out for two frames (zooming, scrolling over the
-// undiscovered part), the extent of this frame and the last was only its icons, and the icons near the top and bottom
-// went to the edge and back (16:10, the user's Steam Deck: icons switching between their 16:10 and 16:9 places). Title
-// bars and button bars never reach out: they move as before. Called for every draw of an object (HUD and menu).
-#define UI_SCALE_OBJEXT_HOLD_MS 500
-static inline bool ui_scale_menu_object_keeps_held(UiScaleObjExts *t, int slot, const float ext[4], float w, float h,
-                                                   uint64_t frame, uint64_t hold) {
-    UiScaleObjExt *e = &t->e[slot];
-    if (ui_scale_menu_object_keeps(ext, w, h)) { e->out_frame = frame; e->out_any = true; return true; }
-    return e->out_any && frame >= e->out_frame && frame - e->out_frame <= hold;
 }
 
 // Fold "scale by s around (ax, ay) in window pixels" into the draw's guest -> window mapping X = gx * sx + ox.
