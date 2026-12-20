@@ -12277,6 +12277,13 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
     static uint64_t uf_frames[2] = {~0ull, ~0ull}, uf_nss[2];
     UiScaleFrame *uf = &ufs[menu];
     uf->menu = menu;
+    // (the HUD's shape rules that send a piece to the top or bottom edge - route dots, Warning, affinity, Arts strip,
+    // enemy plate and effects, auto-save, party gauge, Chance, Vision cards, story memo / Area bubble - are the HUD's
+    // only, as the minimap's and the command legend's below: a menu's draws go to the per-object menu code. With the
+    // HUD drawn behind the Area Map (the minimap, the ZL quest panel), every map icon or label that came into one of
+    // those boxes went to that edge while the rest of the map stayed: 60 px jumps as the map was panned (16:10, the
+    // user). The HUD's own pieces under a menu keep their edge by their object: ui_scale_hud_object_held)
+    const bool hud_rules = !menu;
     // XCDE_UI_EDGE_LOG=1 (real play, cheap): a line whenever a HUD or menu piece switches between the top or bottom edge
     // anchor and none, with the state that decided it (by element: this frame's cur[i] is next frame's prev[i])
     static int edge_log = -1;
@@ -12325,7 +12332,7 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
         return false;
     }
     // Route dots use the minimap viewport, with many small quads in one draw.
-    if (vs == 0x1683e251045be13eull && fs == 0x8b0e20708e135fe4ull && ntex == 2 &&
+    if (hud_rules && vs == 0x1683e251045be13eull && fs == 0x8b0e20708e135fe4ull && ntex == 2 &&
         tex_wh[1][0][0] == 16 && tex_wh[1][0][1] == 16 &&
         tex_wh[1][1][0] == 144 && tex_wh[1][1][1] == 144) {
         *ax = fw;
@@ -12364,7 +12371,7 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
     static uint64_t warning_frame = UINT64_MAX;
     // The animated stripes occupy their own viewport. The same shader also
     // draws the minimap, whose viewport does not match the Warning panels.
-    if (vs == 0x81502cc47d5be13eull && fs == 0x22d2d0ca8e135fe4ull &&
+    if (hud_rules && vs == 0x81502cc47d5be13eull && fs == 0x22d2d0ca8e135fe4ull &&
         ui_scale_warning_viewport_anchor(st.viewport[0], fw, fh, ax, ay)) {
         warning_frame = frame;
         *group = HUD_SCALE_WARNING;
@@ -12380,7 +12387,7 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
     // Match the plate before the portrait draws, which have their own viewports.
     static uint64_t affinity_portrait_frame = UINT64_MAX;
     static float affinity_portrait_center[2];
-    if (vs == 0x4fc8fb32ce0e7f7eull && fs == 0xe306e8d82c797fe4ull &&
+    if (hud_rules && vs == 0x4fc8fb32ce0e7f7eull && fs == 0xe306e8d82c797fe4ull &&
         indexed && r->x[0] == 7 && ntex == 2 && inst == 1 && count == 4 &&
         tex_wh[1][0][0] == 576 && tex_wh[1][0][1] == 192 &&
         tex_wh[1][1][0] == 32 && tex_wh[1][1][1] == 32 &&
@@ -12573,7 +12580,7 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
         return true;
     }
     // Both halves of the bottom HUD strip follow the Arts palette anchor.
-    if (sprite && indexed && r->x[0] == 4 && count == 6 && inst == 1 &&
+    if (hud_rules && sprite && indexed && r->x[0] == 4 && count == 6 && inst == 1 &&
         sprite_w == 640 && sprite_h == 80 && (st.color_state[0] & 1) &&
         st.blend[0][1] == 2 && st.blend[0][2] == 6 && st.blend[0][5] == 1) {
         NvnTexture *strip = shader_texture_object(1, &fi->tex[0]);
@@ -12594,7 +12601,7 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
         *group = HUD_SCALE_TIMING;
         return true;
     }
-    if (have_box && affinity_portrait_frame == frame && sprite && indexed &&
+    if (hud_rules && have_box && affinity_portrait_frame == frame && sprite && indexed &&
         r->x[0] == 4 && count == 6 && inst == 1 && sprite_w == 32 && sprite_h == 32 &&
         fabsf(0.5f * (box[0] + box[2]) - affinity_portrait_center[0]) < 1.0f &&
         fabsf(0.5f * (box[1] + box[3]) - affinity_portrait_center[1]) < 1.0f &&
@@ -12635,7 +12642,7 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
         rose_strip_frame = frame;
         rose_strip_serial = serial;
     }
-    if (have_box && ((above_enemy && rose_atlas) || rose_timer ||
+    if (hud_rules && have_box && ((above_enemy && rose_atlas) || rose_timer ||
         (status_atlas && box[0] >= 0.26f * fw && box[2] <= 0.75f * fw &&
         box[1] >= -0.04f * fh && 0.5f * (box[1] + box[3]) < 0.06f * fh))) {
         *ax = 0.5f * fw;
@@ -12662,9 +12669,9 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
         ((sprite_w == 32 && sprite_h == 32) || (sprite_w == 408 && sprite_h == 64)) &&
         box[2] >= enemy_attack_box[0] && box[0] <= enemy_attack_box[2] &&
         box[1] >= enemy_attack_box[1] - 16 && box[3] <= enemy_attack_box[3] + 96;
-    if (enemy_backdrop || enemy_contents || enemy_attack ||
+    if (hud_rules && (enemy_backdrop || enemy_contents || enemy_attack ||
         (have_box && enemy_attack_frame == frame &&
-         (attack_particles || (layout_text && glyph_text && ui_scale_in_plate(box, enemy_attack_box))))) {
+         (attack_particles || (layout_text && glyph_text && ui_scale_in_plate(box, enemy_attack_box)))))) {
         *ax = 0.5f * fw;
         *ay = 0;
         *group = HUD_SCALE_ENEMY;
@@ -12704,7 +12711,7 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
                             addr == 0x72868d8000ull || addr == 0x72868dd000ull;
         }
     }
-    if (autosave_sprite) {
+    if (hud_rules && autosave_sprite) {
         *ax = 0;
         *ay = fh;
         *group = HUD_SCALE_AUTOSAVE;
@@ -12712,7 +12719,7 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
     }
     static uint64_t chance_plate_frame = UINT64_MAX;
     static float chance_plate[4];
-    if (have_box && sprite && inst == 1 && count == 6) {
+    if (hud_rules && have_box && sprite && inst == 1 && count == 6) {
         if (sprite_w == 32 && sprite_h == 32 && ui_scale_party_gauge_icon(box, fw, fh)) {
             *ax = 0;
             *ay = 0;
@@ -12731,14 +12738,14 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
         }
     }
     // Match the label to its plate before the generic HUD grouping.
-    if (have_box && glyph_text && layout_text && fs == 0x8cb487e7c14cf9bbull &&
+    if (hud_rules && have_box && glyph_text && layout_text && fs == 0x8cb487e7c14cf9bbull &&
         chance_plate_frame == frame && ui_scale_in_plate(box, chance_plate)) {
         *ax = 0.5f * fw;
         *ay = fh;
         *group = HUD_SCALE_CHANCE;
         return true;
     }
-    if (have_box && sprite && tex_wh[1][0][0] == 80 && tex_wh[1][0][1] == 80 &&
+    if (hud_rules && have_box && sprite && tex_wh[1][0][0] == 80 && tex_wh[1][0][1] == 80 &&
         ui_scale_arts_indicator_anchor(box, fw, fh, ax, ay)) {
         *group = HUD_SCALE_ARTS;
         return true;
@@ -12748,7 +12755,7 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
          (tex_wh[1][0][0] == 200 && tex_wh[1][0][1] == 112));
     bool warning_label = warning_frame == frame && layout_text && glyph_text &&
                          fs == 0x8cb487e7c14cf9bbull;
-    if (have_box && (warning_glow || warning_label) &&
+    if (hud_rules && have_box && (warning_glow || warning_label) &&
         ui_scale_warning_anchor(box, fw, fh, ax, ay)) {
         *group = HUD_SCALE_WARNING;
         return true;
@@ -12878,7 +12885,7 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
     bool vision_detail = vision_frame == frame && box[1] >= -0.08f * fh && box[3] <= 0.38f * fh &&
         ((fabsf(vision_cx - vision_card_x) <= 144 && (sprite || (layout_text && glyph_text))) ||
          (sprite && sprite_w == 368 && sprite_h == 24));
-    if (vision_plate || vision_portrait || vision_detail) {
+    if (hud_rules && (vision_plate || vision_portrait || vision_detail)) {
         *ax = vision_anchor_x;
         *ay = 0;
         *group = HUD_SCALE_VISION;
@@ -12930,7 +12937,7 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
         vs == 0xf39db69c7fec4b72ull && fs == 0xe3e86ad310e794eaull &&
         ntex == 1 && count == 6 && inst == 1 && sprite_h == 80 &&
         (sprite_w == 80 || sprite_w == 96);
-    if (area_bubble_panel) {
+    if (hud_rules && area_bubble_panel) {
         area_bubble_slices++;
         area_bubble_labels = sprite_w == 96 && area_bubble_slices == 3 ? 2 : 0;
         *ax = fw;
@@ -12938,7 +12945,7 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
         *group = HUD_SCALE_MEMO;
         return true;
     }
-    if (area_bubble_labels && glyph_text && layout_text && fs == 0x8cb487e7c14cf9bbull) {
+    if (hud_rules && area_bubble_labels && glyph_text && layout_text && fs == 0x8cb487e7c14cf9bbull) {
         area_bubble_labels--;
         *ax = fw;
         *ay = fh;
@@ -12958,8 +12965,8 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
             (glyph_text && layout_text && inst <= 16 &&
              (fs == 0xa273bfef2c460957ull || fs == 0x01d12398c94b9eefull || fs == 0x8cb487e7c14cf9bbull));
     }
-    if (story_shortcut ||
-        (story_memo_frame == frame && (memo_backdrop || memo_arrow || ui_scale_story_memo_piece(box, fw, fh)))) {
+    if (hud_rules && (story_shortcut ||
+        (story_memo_frame == frame && (memo_backdrop || memo_arrow || ui_scale_story_memo_piece(box, fw, fh))))) {
         *ax = fw;
         *ay = fh;
         *group = HUD_SCALE_MEMO;
@@ -15742,7 +15749,10 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
             }
             else if (ui_s != 1.0f && g_debug_frame && getenv("XCDE_UI_SCALE_LOG"))
                 LOG("[ui-scale] vs %llx: menu open (not scaled)\n", (unsigned long long)st.program->stages[0].code_addr);
-            if (ui_s_draw) ui_e_dy = ui_scale_edge_shift(ui_s_ay, (float)st.rt.color[0]->height, edge_pad);
+            // (a world-anchored group - a "!" over an NPC, a name, an enemy marker - stays over its actor: its anchor
+            // above the frame's top is not the top edge. ui_scale.h hud_scale_group_world. Menu draws have no group)
+            if (ui_s_draw && !hud_scale_group_world(preview_group))
+                ui_e_dy = ui_scale_edge_shift(ui_s_ay, (float)st.rt.color[0]->height, edge_pad);
             if (ui_s_draw && ui_s == 1.0f && ui_e_dy == 0) ui_s_draw = false;  // (centred: nothing moves)
             // Clip the menu's sub-viewports (such as the selection glow at guest x=-17)
             // without moving them. Field HUD can return before the menu latch expires;

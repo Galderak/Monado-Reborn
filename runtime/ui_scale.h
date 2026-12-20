@@ -1474,6 +1474,21 @@ static inline float ui_scale_edge_shift(float ay, float h, float pad) {
     return 0;
 }
 
+// [XCDE] Groups anchored at a world position (over a person, an enemy, a pickup): their anchor is the piece's own place
+// on screen, never an edge, and they never move to the 16:10 edges. Their anchor passes above the frame's top (or
+// below its bottom) as the camera turns, which ui_scale_edge_shift took for the top (bottom) edge: a "!" over an NPC
+// jumped 60 px up each time it crossed the 16:9 top (the user, 1920x1200).
+static inline bool hud_scale_group_world(HudScaleGroup g) {
+    switch (g) {
+    case HUD_SCALE_WORLD_MARKER: case HUD_SCALE_ENEMY_MARKER: case HUD_SCALE_TARGET: case HUD_SCALE_AGGRO:
+    case HUD_SCALE_WORLD_HP: case HUD_SCALE_COMBAT_TEXT: case HUD_SCALE_INTERACTION: case HUD_SCALE_SPEECH:
+    case HUD_SCALE_NPC_NAME: case HUD_SCALE_SPELL_TARGET:
+        return true;
+    default:
+        return false;
+    }
+}
+
 // The scene under a moved HUD piece (shifted by t, then scaled by s around a, both in window pixels, a after the
 // shift): the piece samples the window texture at its unmoved place p, and must see what is now under it,
 // window(s * p + origin). Per axis; t = 0 is the HUD-size-only case, (1 - s) * a.

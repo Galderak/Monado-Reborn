@@ -524,6 +524,12 @@ int main(void) {
     assert(ui_scale_edge_shift(H / 2, H, pad) == 0);      // the middle of a side: stays
     assert(ui_scale_edge_shift(350, H, pad) == 0);        // in place (its own centre)
     assert(ui_scale_edge_shift(0, H, 0) == 0 && ui_scale_edge_shift(H, H, -1) == 0);  // 16:9 / wider: no band
+    // a world marker's anchor (its own centre) above the frame's top reads as the top edge: world groups never shift
+    assert(ui_scale_edge_shift(-30, H, pad) == -pad);
+    assert(hud_scale_group_world(HUD_SCALE_WORLD_MARKER) && hud_scale_group_world(HUD_SCALE_NPC_NAME) &&
+           hud_scale_group_world(HUD_SCALE_SPEECH) && hud_scale_group_world(HUD_SCALE_INTERACTION));
+    assert(!hud_scale_group_world(HUD_SCALE_MAP) && !hud_scale_group_world(HUD_SCALE_MEMO) &&
+           !hud_scale_group_world(HUD_SCALE_ENEMY) && !hud_scale_group_world(HUD_SCALE_OTHER));
     // through the frame grouping: the minimap (top right) goes up, the palette (bottom centre) goes down, the
     // reticle in the middle stays
     const float edge_hud[][4] = {
