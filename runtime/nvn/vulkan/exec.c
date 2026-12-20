@@ -13299,7 +13299,13 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
     // (a menu's draw of a HUD object established on an edge - the minimap fading out as the Area Map opens - keeps the
     // HUD's edge and stays out of the menu's groups: ui_scale.h ui_scale_hud_object_held)
     if (menu && any_obj && !ui_menu_fill_hit && ui_scale_hud_object_held(&ufs[0], uo[1], box, fw, fh, ax, ay)) {
-        if (edge_log && renderer_present_count() < ui_edge_trace_until && el_lines < 20000) {
+        // (once per object a second: every piece of every frame filled the log's 20000 lines in 10 s of Area Map)
+        static uint64_t held_id[16], held_at[16];
+        uint64_t hnow = renderer_present_count();
+        int hs = (int)((uo[1] >> 3) & 15);
+        bool hlog = held_id[hs] != uo[1] || hnow - held_at[hs] >= 60;
+        if (hlog) { held_id[hs] = uo[1]; held_at[hs] = hnow; }
+        if (edge_log && hlog && hnow < ui_edge_trace_until && el_lines < 20000) {
             el_lines++;
             LOG("[ui-edge] f %llu menu draw of HUD object %llx held %s | box %.0f %.0f %.0f %.0f\n",
                 (unsigned long long)renderer_present_count(), (unsigned long long)uo[1], *ay <= 0.5f ? "top" : "bottom",
@@ -13339,6 +13345,28 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
     if (ok && ui_menu_fill_hit) {
         ok = false;
         if (uf->ncur > el_n0) uf->cur[uf->ncur - 1].scaled = false;
+    }
+    // XCDE_UI_EDGE_LOG: a HUD object's draw whose edge differs from that object's last draw, with what the draw is
+    // (texture, shaders, counts) - which shape rule should have known it (the "!" over NPCs jumping 60 px, 16:10)
+    if (edge_log && has_obj && el_lines < 20000) {
+        static uint64_t od_id[512];
+        static int8_t od_e[512];
+        // (one entry per object, texture and pixel shader: an object's pieces can rightly differ - a world panel's)
+        uint64_t okey = uo[1] ^ ((uint64_t)sprite_w << 40) ^ ((uint64_t)sprite_h << 52) ^ (fs * 0x9E3779B97F4A7C15ull);
+        int os = (int)((okey ^ (okey >> 17) ^ (okey >> 41)) & 511);
+        int8_t oe = !ok ? 0 : *ay >= fh - 0.5f ? 1 : *ay <= 0.5f ? 2 : 0;
+        if (od_id[os] != okey) { od_id[os] = okey; od_e[os] = 0; }  // (a new piece starts as none: only edges log)
+        if (od_e[os] != oe) {
+            static const char *const odn[3] = {"none", "bottom", "top"};
+            el_lines++;
+            LOG("[ui-edge] f %llu hud draw of object %llx screen %d %s -> %s | box %.0f %.0f %.0f %.0f a %.0f %.0f | vs %016llx "
+                "fs %016llx tex %ux%u ntex %d count %u inst %u sprite %d text %d\n",
+                (unsigned long long)renderer_present_count(), (unsigned long long)uo[1], (int)(uo[2] != 0),
+                odn[od_e[os]], odn[oe], box[0], box[1], box[2], box[3], ok ? *ax : 0, ok ? *ay : 0,
+                (unsigned long long)vs, (unsigned long long)fs, sprite_w, sprite_h, ntex, count, inst, (int)sprite,
+                (int)(glyph_text && layout_text));
+            od_e[os] = oe;
+        }
     }
     if (edge_log && uf->ncur > el_n0) {
         int ci = uf->ncur - 1;
