@@ -12813,29 +12813,43 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
     if (caption_icon) minimap_caption_frame = frame;
     bool caption_text = (minimap_caption_frame == frame || expanded_minimap_frame == frame) &&
                         caption_bounds && layout_text && glyph_text;
+    bool compact_minimap_active = expanded_minimap_frame != frame &&
+        minimap_frame != UINT64_MAX && frame - minimap_frame <= 1;
+    bool minimap_side = compact_minimap_active && indexed && inst == 1 && (sprite && count == 6) &&
+        sprite_w == 88 && sprite_h == 88 && ui_scale_minimap_side_icon(box, minimap_left, fw, fh);
+    bool minimap_area = minimap_frame == frame &&
+        box[0] >= minimap_left - 0.015f * fw && box[2] <= fw + 0.025f * fw &&
+        box[1] >= -0.04f * fh && box[3] <= minimap_bottom + 0.045f * fh;
+    // (the minimap's rules are the HUD's: a menu's draws in the minimap's corner are not the minimap's. With the minimap
+    // drawn behind the Area Map, every map icon and label in that corner - right of 0.8 of the width, above the
+    // minimap's bottom - went to the top-right edge in the frames the minimap's frame was drawn: 60 px up and back as
+    // the map was panned (16:10, the user's screenshots, Raguel Lake). The minimap's own draws in a menu - it fades out
+    // as the map opens - keep its edge by its object: ui_scale_hud_object_held below)
+    if (menu && (caption_icon || caption_text || minimap_side || minimap_area)) {
+        static uint64_t mm_logged = UINT64_MAX;
+        uint64_t mnow = renderer_present_count();
+        if (edge_log && el_lines < 20000 && (mm_logged == UINT64_MAX || mnow - mm_logged >= 30)) {
+            const uint64_t *mo = (const uint64_t *)r->extra;
+            bool mob = r->size >= sizeof(CmdRec) + 24 && mo[0] == 0x55494f42ull;
+            el_lines++;
+            mm_logged = mnow;
+            LOG("[ui-edge] f %llu menu draw in the minimap's corner left to the menu (%s) | box %.0f %.0f %.0f %.0f object %llx\n",
+                (unsigned long long)mnow, minimap_area ? "area" : minimap_side ? "side icon" : "caption", box[0], box[1],
+                box[2], box[3], (unsigned long long)(mob ? mo[1] : 0));
+        }
+        caption_icon = caption_text = minimap_side = minimap_area = false;
+    }
     if (caption_icon || caption_text) {
         *ax = fw;
         *ay = 0;
         *group = HUD_SCALE_MAP;
         return true;
     }
-    bool compact_minimap_active = expanded_minimap_frame != frame &&
-        minimap_frame != UINT64_MAX && frame - minimap_frame <= 1;
-    if (compact_minimap_active && indexed && inst == 1 && (sprite && count == 6) &&
-        sprite_w == 88 && sprite_h == 88 && ui_scale_minimap_side_icon(box, minimap_left, fw, fh)) {
+    if (minimap_side || minimap_area) {
         *ax = fw;
         *ay = 0;
         *group = HUD_SCALE_MAP;
         return true;
-    }
-    if (minimap_frame == frame) {
-        if (box[0] >= minimap_left - 0.015f * fw && box[2] <= fw + 0.025f * fw &&
-            box[1] >= -0.04f * fh && box[3] <= minimap_bottom + 0.045f * fh) {
-            *ax = fw;
-            *ay = 0;
-            *group = HUD_SCALE_MAP;
-            return true;
-        }
     }
     // Vision cards can be centred above the scene or stacked at the right edge.
     static uint64_t vision_frame = UINT64_MAX;
