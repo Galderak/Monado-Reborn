@@ -288,9 +288,12 @@ static void log_to_file_without_console(void) {
         // [XCDE] a Steam shortcut (Steam sets SteamGameId / SteamClientLaunch) hands the game an output handle nobody
         // reads, so a Steam start left no log at all: log to the file anyway, unless the output already goes to a
         // file (Steam Monado.bat's 2> build\last_steam.log) or to a console.
-        DWORD type = GetFileType(err), cmode;
+        DWORD type = GetFileType(err), cmode, pids[2];
         bool steam = getenv("SteamGameId") || getenv("SteamClientLaunch");
-        if (!steam || type == FILE_TYPE_DISK || (type == FILE_TYPE_CHAR && GetConsoleMode(err, &cmode))) return;
+        if (!steam || type == FILE_TYPE_DISK) return;
+        // (xcde.exe is a console program: Steam starting it directly gives it a console window of its own, which
+        // nobody reads - a console shared with another process, a terminal someone started the game from, keeps it)
+        if (type == FILE_TYPE_CHAR && GetConsoleMode(err, &cmode) && GetConsoleProcessList(pids, 2) != 1) return;
     }
     wchar_t exe[XCDE_PATH_W], log[XCDE_PATH_W], prev[XCDE_PATH_W];
     DWORD n = GetModuleFileNameW(NULL, exe, XCDE_PATH_W);
