@@ -839,3 +839,32 @@ Lessons (also in `handoff-hud-menu-edges` notes and recomp-knowledge §11.2):
   no visible piece crossed the corner while the minimap was drawn. Two screenshots from the user (before / after)
   solved it: the pieces off by exactly the 60 px band, and where they stopped being off, named the rule's thresholds.
   Ask for them first.
+
+## 2026-12-20 — custom: T-FV96, full 96-entry lists no longer crash (actor_distance 3x)
+
+- **Crash** (user, boss fight streamed to a Steam Deck, `actor_distance = 3x`): write to `0x1f60de7b7f8` in
+  `f_70003eb990`. That function is a filter (lambda) that `f_70003e8800` runs over a container of 0x110-byte objects;
+  it pushes each match's index into a `fixed_vector<u32, 96>` on the caller's stack (`f_70004a1f40`, one of the 180
+  commands of a candidate-narrowing handler: build the list, find the first entry of a given kind, keep that group).
+  The game's `size() < capacity()` assert (`fixed_vector.h:227`, `f_70005ab020`) is compiled out, so the 97th push
+  wrote over the list's own size (`0x6100000062` afterwards) and the next one went to `list + size * 4`. The original
+  radius never filled these lists; 3x keeps about 9x the area's enemies alive (risk noted in `enemy-draw-distance.md`).
+- **Fix:** every inlined push into a 96-entry `fixed_vector` the finder can prove (`games/xcde/fixed_vector_sites.py`,
+  19 of 20) gets a `SyncedOpPatch` on its overflow-only `mov w2, #0xe3`: `runtime/hle/fixed_vector.c` logs the site
+  (`[fixed-vector] 96-entry list full at ...`, at the 1st, 2nd, 4th... skip per site) and the lifted code jumps past
+  the size store. The push is skipped; the list keeps 96 entries and its size. Below 96 nothing changes.
+  `XCDE_FIXED_VECTOR_SKIP=0` keeps the original overflow for A/B.
+- The finder accepts a site only when the 96-entry check, the assert's args, the `size + 1` store and the jump target
+  are proven, and every register or flag the skipped instructions write is dead where the jump lands (walked over the
+  function's control flow; calls per AAPCS64). Rejected: `f_70001023c0` (8-byte entries), which reads the new size
+  right after storing it and masks `w27` inside the push; it keeps the original behaviour.
+- The table lives in `patches.py` (the player's build stages only that file); `tests/unit/test_fixed_vector_sites.py`
+  checks it against the finder when the dump is present.
+- Not proven yet: what a skipped entry means for the fight. The log names the site; a skip close to a fight followed by
+  odd behaviour (an add never targeted, a stuck event) is the thing to report. 1x keeps every list where the game
+  was tested. Other capacities (about 1,060 push sites) are not patched.
+- **User test** (same boss and more play at 3x): no crashes, nothing odd seen. The log showed the crash site
+  (`0x70003eba6c`) full again (128+ skips) and a busier one, `0x70003eb880` (`f_70003eb810`, called from
+  `f_70003e7930`'s loop): a sorted range sweep over the same 0x110-byte objects (stops past `+0x70`, skips past
+  `+0x78`, pushes overlaps), full thousands of times per second in places. Before the fix that list overflowed
+  silently (its size became an index, no crash), so 3x had been corrupting it without anyone seeing it.
