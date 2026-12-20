@@ -12229,6 +12229,9 @@ static bool menu_blur_vertex_opacity(const CmdRec *draw, float *opacity) {
 // HUD's rules (before its backdrop) switch no piece in either frame state, so the switch lines cannot show them
 static uint64_t ui_edge_trace_until;
 static bool ui_menu_fill_hit;  // (the last UI draw spans the frame's height: stretched to the window's, ui_scale.h)
+// (the last UI draw is a menu's, and its game object reaches past the frame's top or bottom: laid out past the screen
+// on purpose - the Area Map - so a taller window shows more of it: draw_ widens its viewport along y, GitHub #97)
+static bool ui_menu_obj_past_y;
 static bool world_hp_fill(CmdRec *r, bool indexed, unsigned w0, unsigned h0,
                           unsigned w1, unsigned h1) {
     return indexed && r->x[0] == 7 && r->x[2] == 4 && r->x[6] == 1 &&
@@ -12262,6 +12265,7 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
     *subtitle_row = -1;
     *party_spell_draw = false;
     ui_menu_fill_hit = false;
+    ui_menu_obj_past_y = false;
     static uint64_t hud_draw_serial;
     uint64_t serial = ++hud_draw_serial;
     int ntex = fi->ntex;
@@ -13299,6 +13303,7 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
     // (a menu's draw of one of the game's objects: the object's own edge, one for all its pieces, as on the HUD -
     // ui_scale.h ui_scale_menu_object_edge. The box rules below are left to the draws with no object)
     if (menu && any_obj) {
+        ui_menu_obj_past_y = oext[1] < -1.0f || oext[3] > fh + 1.0f;
         uint64_t mnow = renderer_present_count();
         int mfps = xcde_present_fps();
         uint64_t mhold = mfps > 0 ? (uint64_t)mfps * UI_SCALE_MENU_OBJ_HOLD_MS / 1000 : 60;  // (unlimited: 60 frames)
@@ -15677,6 +15682,14 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
                                                  &subtitle_row, live_subtitles,
                                                  preview && !menu_route ? preview_box : NULL, menu_route);
                 ui_fill_y = edge_pad > 0 && ui_menu_fill_hit && !hud_draw;
+                // (a menu keeps its draws in the box - its glow past the frame, above - except an object laid out past
+                // the frame's top or bottom: the Area Map's icons and labels were cut at the 16:9 box's top on a taller
+                // window while the map under them reached the window's (16:10, the user's Deck). Along y only)
+                if (menu_route && ui_menu_obj_past_y && along_y && !clip169 && f > 1.004 && !wide_ui && !ui_fill_y) {
+                    int n = (int)ceil((f - 1.0) * 32.0 - 1e-6);
+                    if (n < 1) n = 1;
+                    if (n <= 127) wide_ui = (uint8_t)(n | 0x80);
+                }
                 if (native_plate_row >= 0) {
                     subtitle_row = native_plate_row;
                     ui_s_ax = ui_s_ay = 0.f;
