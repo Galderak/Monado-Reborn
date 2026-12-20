@@ -13256,7 +13256,14 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
     // start - ui_scale.h ui_scale_menu_object_keeps)
     static UiScaleObjExts obj_ext;
     float oext[4];
-    if (any_obj) ui_scale_objext_note(&obj_ext, uo[1], box, renderer_present_count(), oext);
+    bool obj_keeps = false;
+    if (any_obj) {
+        // (held UI_SCALE_OBJEXT_HOLD_MS of game time: frames at the FPS option's rate; unlimited: 60 frames)
+        int okfps = xcde_present_fps();
+        uint64_t okhold = okfps > 0 ? (uint64_t)(okfps * UI_SCALE_OBJEXT_HOLD_MS / 1000) : 60;
+        int oslot = ui_scale_objext_note(&obj_ext, uo[1], box, renderer_present_count(), oext);
+        obj_keeps = ui_scale_menu_object_keeps_held(&obj_ext, oslot, oext, fw, fh, renderer_present_count(), okhold);
+    }
     // (a menu's draw of a HUD object established on an edge - the minimap fading out as the Area Map opens - keeps the
     // HUD's edge and stays out of the menu's groups: ui_scale.h ui_scale_hud_object_held)
     if (menu && any_obj && !ui_menu_fill_hit && ui_scale_hud_object_held(&ufs[0], uo[1], box, fw, fh, ax, ay)) {
@@ -13273,7 +13280,7 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
               (has_obj ? ui_scale_object_anchor(uf, box, fw, fh, uo[1], uo[2] != 0, ax, ay)
                        : ui_scale_frame_anchor(uf, box, fw, fh, ax, ay));
     // (its object reaches out of the band; a piece spanning the height is stretched instead: draw_ ui_fill_y)
-    if (ok && (ui_menu_fill_hit || (menu && any_obj && ui_scale_menu_object_keeps(oext, fw, fh)))) {
+    if (ok && (ui_menu_fill_hit || (menu && any_obj && obj_keeps))) {
         ok = false;
         if (uf->ncur > el_n0) uf->cur[uf->ncur - 1].scaled = false;
     }

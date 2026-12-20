@@ -1126,6 +1126,37 @@ int main(void) {
             ui_scale_objext_note(&amx, P, corner, 6000, ex);
             assert(!ui_scale_menu_object_keeps(ex, W, H));
         }
+        // ...with hysteresis (the user's map at 1920x1200, 90 fps; boxes from the log): the map is one object, its layers
+        // reaching far out of the bands (-216,-410-2014,530), its icons inside them (a 40 px icon at 978,29 in the top
+        // band). When the game leaves the layers out for two frames, the joined extent is the icons alone: without the
+        // hold the icon went to the edge for those frames. Held 500 ms at 90 fps (45 frames) it stays; the title bar's
+        // object never reached out and still moves; an object whose layers stay gone longer than the hold moves again
+        {
+            UiScaleObjExts hmx = {0};
+            const uint64_t MAPO = 0x72d7fbf508ull, TITLE = 0x72d7f819b8ull, HOLD = 45;
+            const float layer[4] = {-216, -410, 2014, 530}, icon[4] = {978, 29, 1018, 69}, ttl[4] = {0, 0, 490, 82};
+            float hx[4];
+            int hs;
+            for (uint64_t fr = 3000; fr < 3100; fr++) {
+                bool gap = fr >= 3050 && fr < 3052;  // (the layers left out for two frames)
+                if (!gap) {
+                    hs = ui_scale_objext_note(&hmx, MAPO, layer, fr, hx);
+                    assert(ui_scale_menu_object_keeps_held(&hmx, hs, hx, W, H, fr, HOLD));
+                }
+                hs = ui_scale_objext_note(&hmx, MAPO, icon, fr, hx);
+                assert(ui_scale_menu_object_keeps_held(&hmx, hs, hx, W, H, fr, HOLD));  // (the icon: as drawn, every frame)
+                if (fr == 3051) assert(!ui_scale_menu_object_keeps(hx, W, H));         // (without the hold: moved)
+                hs = ui_scale_objext_note(&hmx, TITLE, ttl, fr, hx);
+                assert(!ui_scale_menu_object_keeps_held(&hmx, hs, hx, W, H, fr, HOLD)); // (the title: to the top edge)
+            }
+            // the layers gone for longer than the hold: the icons alone are a group in the band again (3100's extent
+            // still joins 3099's, which had the layers: the hold runs from 3100)
+            for (uint64_t fr = 3100; fr < 3100 + HOLD + 3; fr++) {
+                hs = ui_scale_objext_note(&hmx, MAPO, icon, fr, hx);
+                bool kept = ui_scale_menu_object_keeps_held(&hmx, hs, hx, W, H, fr, HOLD);
+                assert(kept == (fr - 3100 <= HOLD));
+            }
+        }
         // ...and the HUD fading out once the map's menu rules are on: the minimap's object (on the top edge for seconds)
         // keeps that edge in the menu's draws; the map's own objects - drawn a few frames by the HUD's rules - do not
         {
