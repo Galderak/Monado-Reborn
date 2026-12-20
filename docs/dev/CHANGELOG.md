@@ -791,3 +791,21 @@ languages. The new captions are machine-assisted drafts pending language review.
 - **Precompile revision:** both sides had taken 9 (T-ORB-EDGE, GPU-resolved vertex formats); now 10.
 - **Launcher:** upstream's English-msgid catalog replaces the Spanish-keyed table; custom's extra Steam-shortcut
   sentence under Environment variables is dropped (every launcher string has to be in the translated catalog).
+
+## 2026-12-20 — custom: Display / Monitor for a streaming display, exclusive fullscreen, 90 FPS
+
+Streaming to a Steam Deck through Sunshine (a 1920x1200 90 Hz virtual display) showed three problems:
+- **Choosing a display did nothing in fullscreen:** the window was moved and put back into fullscreen in the same
+  frame, before the move landed, and the exclusive mode was picked for the old display. `xcde_window_to_display`
+  (device.c) now leaves fullscreen, moves the window and waits for it (`SDL_SyncWindow`) before fullscreen opens
+  again on the chosen display, at start and from the F1 menu.
+- **The choice is remembered by name** (`display_name`, with `display_index` as before;
+  [`display_pick.h`](../../runtime/display_pick.h)): a virtual display that only exists while streaming changes its
+  place in the list. A named display that is not connected means automatic.
+- **Exclusive fullscreen shrank the view:** it took the largest mode the display lists (a virtual display lists modes
+  far larger than the stream). It now keeps the display's desktop size at its desktop refresh rate; the largest mode
+  is only the fallback. Test: `tests/native/test_display_pick.c`.
+- **90 FPS** in Frame rate target > Advanced (90 / 120 / 144 / 165), for a 90 Hz screen without an outside limiter.
+- **A Steam start writes `build\lasrecomp.log`:** Steam hands the game an output handle nobody reads; with
+  `SteamGameId` set the log goes to the file unless the output already is a file (`Steam Monado.bat`) or a console.
+- `[window]` log lines: the chosen display, the move, the exclusive mode, where fullscreen opened.

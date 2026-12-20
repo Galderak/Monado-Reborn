@@ -315,6 +315,7 @@ int main(int argc, char **argv) {
     // [XCDE] QoL settings round-trip: focus mute, bg FPS, display/fullscreen mode, audio device, hotkeys, mod_order
     g_settings.fullscreen_mode = FULLSCREEN_EXCLUSIVE;
     g_settings.display_index = 2;
+    snprintf(g_settings.display_name, sizeof g_settings.display_name, "%s", "Steam Deck");
     snprintf(g_settings.audio_device, sizeof g_settings.audio_device, "%s", "HDMI 5.1 AVR");
     g_settings.mute_unfocused = true;
     g_settings.bg_fps = 30;
@@ -328,6 +329,7 @@ int main(int argc, char **argv) {
     settings_save();
     g_settings.fullscreen_mode = FULLSCREEN_BORDERLESS;
     g_settings.display_index = -1;
+    g_settings.display_name[0] = 0;
     g_settings.audio_device[0] = 0;
     g_settings.mute_unfocused = false;
     g_settings.bg_fps = 0;
@@ -339,6 +341,7 @@ int main(int argc, char **argv) {
     g_settings.hotkey_hud = XCDE_KEY_F4;
     settings_load();
     assert(g_settings.fullscreen_mode == FULLSCREEN_EXCLUSIVE && g_settings.display_index == 2);
+    assert(!strcmp(g_settings.display_name, "Steam Deck"));
     assert(!strcmp(g_settings.audio_device, "HDMI 5.1 AVR"));
     assert(g_settings.mute_unfocused && g_settings.bg_fps == 30);
     // [XCDE] GH-406: bg_fps = BG_FPS_PAUSED (-1) round-trips, and the "pause" token / junk values parse as it / off

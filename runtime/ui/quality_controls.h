@@ -22,19 +22,20 @@ static inline bool monado_quality_controls(Settings *s, int lang, void (*after_l
     }
     ImGui::SetItemTooltip("%s", xcde_ui_text(lang, "Quality: maxed out (Native, Ultra grass 3x, 2048 px shadows, Ultra LOD, 16x AF).\nBalanced: project default baseline (Match window, Auto upscaler, High grass 1.7x, Full shadow mask, 16x AF).\nHandheld: 540-720p dynamic, FSR 3 (FSR 1 fallback), Original grass, 8x AF, SSR/god rays off.\nPerformance: 540-720p dynamic, FSR 3 (FSR 1 fallback), Original grass, Low prop LOD, lighter shadows/effects.\nPotato: 360-540p dynamic, FSR 1, Low grass, all optional shadows/effects and TAA off.\nLive options apply immediately; restart-only options (blur, shadow maps/mask, prop LOD) apply on next launch."));
     static bool custom_fps_open = false;
-    bool is_preset = s->fps==30 || s->fps==60 || s->fps==0 || s->fps==120 || s->fps==144 || s->fps==165;
+    // [XCDE] 90: a 90 Hz screen (Steam Deck OLED, streaming to it) without an outside limiter
+    bool is_preset = s->fps==30 || s->fps==60 || s->fps==0 || s->fps==90 || s->fps==120 || s->fps==144 || s->fps==165;
     if (!is_preset) custom_fps_open = true;
     int target = custom_fps_open ? 4 : s->fps==30 ? 0 : s->fps==60 ? 1 : !s->fps ? 2 : 3;
     if (monado_combo(xcde_ui_text(lang, "Frame rate target"), &target,
                      xcde_ui_text(lang, "30 FPS - steady target\000 60 FPS\000Maximum - uncapped, may fluctuate\000Advanced\000Custom\000"))) {
         if (target<3) { custom_fps_open = false; s->fps=target==0 ? 30 : target==1 ? 60 : 0; }
-        else if (target==3) { custom_fps_open = false; if (s->fps!=120 && s->fps!=144 && s->fps!=165) s->fps=120; }
+        else if (target==3) { custom_fps_open = false; if (s->fps!=90 && s->fps!=120 && s->fps!=144 && s->fps!=165) s->fps=120; }
         else { custom_fps_open = true; if (s->fps<=0) s->fps=60; }
     }
     if (target==3) {
-        int rate=s->fps==144 ? 1 : s->fps==165 ? 2 : 0;
-        if (monado_combo(xcde_ui_text(lang, "Advanced FPS"),&rate,"120\0 144\0 165\0")) {
-            const int rates[]={120,144,165}; s->fps=rates[rate];
+        int rate=s->fps==90 ? 0 : s->fps==144 ? 2 : s->fps==165 ? 3 : 1;
+        if (monado_combo(xcde_ui_text(lang, "Advanced FPS"),&rate,"90\0 120\0 144\0 165\0")) {
+            const int rates[]={90,120,144,165}; s->fps=rates[rate];
         }
     } else if (target==4) {
         static int custom_edit = 60;

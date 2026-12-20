@@ -30,6 +30,7 @@
 extern "C" {
 #include "../nvn/vulkan/vk.h"
 #include "../settings.h"
+#include "../display_pick.h"  // [XCDE] Display / Monitor by name
 #include "../upscaler_policy.h"
 #include "../hle/foliage_distance.h"
 #include "../graphics_options.h"
@@ -61,6 +62,8 @@ void plat_restart(void);    // [XCDE] the Mods tab's "Restart game" (runtime/pla
 #include "../services/romfs_virtual.h"  // [XCDE] the Mods tab: the mods this run loaded
 void audio_notify_device_change(void);  // [XCDE] live 5.1/stereo hot-swap (runtime/services/audio.c)
 const SDL_DisplayMode *xcde_pick_exclusive_mode(SDL_Window *win, SDL_DisplayMode *out);
+SDL_DisplayID xcde_chosen_display(void);                     // [XCDE] Display / Monitor (device.c)
+void xcde_window_to_display(SDL_Window *win, SDL_DisplayID did);
 // [XCDE] GitHub #39: what the performance overlay (perf_overlay.h) reads
 int xcde_present_fps(void);
 float vk_display_hz_cached(void);
@@ -252,21 +255,14 @@ extern "C" void menu_apply_window_requests(void *sdl_window) {
     SDL_Window *win = (SDL_Window *)sdl_window;
     if (want_display) {
         want_display = false;
-        if (g_settings.display_index >= 0) {
-            int ndisp = 0;
-            SDL_DisplayID *disps = SDL_GetDisplays(&ndisp);
-            if (disps && g_settings.display_index < ndisp) {
-                SDL_Rect r;
-                if (SDL_GetDisplayBounds(disps[g_settings.display_index], &r)) {
-                    bool was_fs = (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN) != 0;
-                    if (was_fs) SDL_SetWindowFullscreen(win, false);
-                    int ww = g_window_w, wh = g_window_h;
-                    SDL_GetWindowSize(win, &ww, &wh);
-                    SDL_SetWindowPosition(win, r.x + (r.w - ww) / 2, r.y + (r.h - wh) / 2);
-                    if (was_fs) want_window = true;
-                }
-            }
-            SDL_free(disps);
+        // [XCDE] the move has to land before fullscreen opens again (xcde_window_to_display waits for it): fullscreen,
+        // and the exclusive mode, then go to the chosen display instead of back to the one the window was on
+        SDL_DisplayID did = xcde_chosen_display();
+        if (did) {
+            bool was_fs = (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN) != 0;
+            xcde_window_to_display(win, did);
+            if (was_fs || g_settings.fullscreen) want_window = true;
+            vk_request_swapchain_recreate();
         }
     }
     if (want_window) {
@@ -277,6 +273,7 @@ extern "C" void menu_apply_window_requests(void *sdl_window) {
                 // Tear down the previous fullscreen mode cleanly (Wayland/X11 keep stale viewport/mouse scale otherwise).
                 SDL_SetWindowFullscreen(win, false);
                 SDL_SyncWindow(win);
+                xcde_window_to_display(win, xcde_chosen_display());  // [XCDE] (0 = automatic: stays where it is)
             }
             if (g_settings.fullscreen_mode == FULLSCREEN_EXCLUSIVE) {
                 SDL_DisplayMode dm;
@@ -286,6 +283,15 @@ extern "C" void menu_apply_window_requests(void *sdl_window) {
             }
             SDL_SetWindowFullscreen(win, true);
             SDL_SyncWindow(win);
+            {
+                SDL_DisplayID d = SDL_GetDisplayForWindow(win);
+                const char *dn = d ? SDL_GetDisplayName(d) : NULL;
+                int ww = 0, wh = 0;
+                SDL_GetWindowSizeInPixels(win, &ww, &wh);
+                LOG("[window] fullscreen (%s) on display %u: %s, %dx%d\n",
+                    g_settings.fullscreen_mode == FULLSCREEN_EXCLUSIVE ? "exclusive" : "borderless", (unsigned)d,
+                    dn ? dn : "?", ww, wh);
+            }
             vk_request_swapchain_recreate();
         } else {
             SDL_SetWindowFullscreen(win, false);
@@ -1018,25 +1024,31 @@ static void ui(void) {
                 }
                 ImGui::SetItemTooltip("%s", T("Borderless: instant Alt+Tab, uses desktop mode.\nExclusive: dedicated display mode (switches live when fullscreen)."));
             }
-            {   // [XCDE] Monitor / display picker
+            {   // [XCDE] Monitor / display picker: remembered by name too (display_pick.h), so a streaming host's virtual
+                // display is found again when its place in the list moves
                 int ndisp = 0;
                 SDL_DisplayID *disps = SDL_GetDisplays(&ndisp);
+                const char *names[16] = {};
+                int nn = disps ? (ndisp < 16 ? ndisp : 16) : 0;
+                for (int i = 0; i < nn; i++) names[i] = SDL_GetDisplayName(disps[i]);
+                int cur = xcde_display_resolve(names, nn, g_settings.display_name, g_settings.display_index);
                 char dpreview[128];
-                if (g_settings.display_index < 0 || !disps || g_settings.display_index >= ndisp) {
+                if (cur < 0) {
                     snprintf(dpreview, sizeof dpreview, "%s", T("Automatic (current display)"));
                 } else {
-                    const char *dn = SDL_GetDisplayName(disps[g_settings.display_index]);
-                    snprintf(dpreview, sizeof dpreview, "%d: %s", g_settings.display_index + 1, dn ? dn : "Display");
+                    snprintf(dpreview, sizeof dpreview, "%d: %s", cur + 1, names[cur] ? names[cur] : "Display");
                 }
                 if (overlay_field_combo(T("Display / Monitor"), dpreview)) {
-                    if (ImGui::Selectable(T("Automatic (current display)"), g_settings.display_index < 0))
+                    if (ImGui::Selectable(T("Automatic (current display)"), cur < 0)) {
                         g_settings.display_index = -1;
-                    for (int i = 0; disps && i < ndisp && i < 16; i++) {
-                        const char *dn = SDL_GetDisplayName(disps[i]);
+                        g_settings.display_name[0] = 0;
+                    }
+                    for (int i = 0; i < nn; i++) {
                         char item[144];
-                        snprintf(item, sizeof item, "%d: %s", i + 1, dn ? dn : "Display");
-                        if (ImGui::Selectable(item, g_settings.display_index == i)) {
+                        snprintf(item, sizeof item, "%d: %s", i + 1, names[i] ? names[i] : "Display");
+                        if (ImGui::Selectable(item, cur == i)) {
                             g_settings.display_index = i;
+                            snprintf(g_settings.display_name, sizeof g_settings.display_name, "%s", names[i] ? names[i] : "");
                             want_display = true;
                         }
                     }

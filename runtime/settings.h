@@ -77,6 +77,7 @@ typedef struct {
     int bg_fps;          // [XCDE] GH-406 background behaviour when unfocused: 0 = off, 15 (default) / 30 cap, BG_FPS_PAUSED (-1) = suspend the game (runtime/fps_limiter.h)
     int fullscreen_mode; // [XCDE] FULLSCREEN_BORDERLESS (0) or FULLSCREEN_EXCLUSIVE (1)
     int display_index;   // [XCDE] preferred monitor index (-1 = automatic / current display)
+    char display_name[64];  // [XCDE] that monitor's name (runtime/display_pick.h: found again if its place moves)
     int hotkey_menu;     // [XCDE] overlay menu key (default XCDE_KEY_F1)
     bool menu_pad_combo; // [XCDE] Start + Select opens the overlay menu (default true)
     int hotkey_party;    // [XCDE] party switch key (default XCDE_KEY_F2)

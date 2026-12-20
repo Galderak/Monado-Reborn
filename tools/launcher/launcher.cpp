@@ -37,6 +37,7 @@
 #include "../../runtime/cheats_options.h"      // [XCDE] cheats: shared xcde.ini parsing (xcde_cheat_enabled...)
 #include "../../runtime/ui_scale.h"  // GitHub #121
 #include "../../runtime/window_size.h"  // [XCDE] window size presets, shared with the F1 menu
+#include "../../runtime/display_pick.h"  // [XCDE] Display / Monitor by name, shared with the F1 menu
 #include "../../runtime/perf_overlay_opts.h"  // GitHub #147
 #include "../../runtime/grass_lod.h"
 #include "../../runtime/graphics_options.h"
@@ -278,6 +279,7 @@ struct Cfg {
     bool fullscreen = false;
     int fullscreen_mode = FULLSCREEN_BORDERLESS;
     int display_index = -1;
+    char display_name[64] = "";  // [XCDE] the chosen display's name (xcde.ini display_name, runtime/display_pick.h)
     int aspect = ASPECT_UNLOCKED;
     int ui_scale = 100;     // GitHub #121: HUD size in % (50..100), runtime/ui_scale.h
     bool hud_screen_edges = false;  // Placement is edited in the in-game HUD Scaling menu.
@@ -582,6 +584,7 @@ static void load() {
         if (!strcmp(k, "fullscreen")) g.fullscreen = atoi(v) != 0;
         else if (!strcmp(k, "fullscreen_mode")) g.fullscreen_mode = !strcmp(v, "exclusive") ? FULLSCREEN_EXCLUSIVE : FULLSCREEN_BORDERLESS;
         else if (!strcmp(k, "display_index")) g.display_index = std::clamp(atoi(v), -1, 15);
+        else if (!strcmp(k, "display_name")) snprintf(g.display_name, sizeof g.display_name, "%s", v);
         else if (!strcmp(k, "aspect")) g.aspect = !strcmp(v, "original") ? ASPECT_ORIGINAL : ASPECT_UNLOCKED;
         else if (!strcmp(k, "hud_screen_edges")) g.hud_screen_edges = !strcmp(v, "1");
         else if (!strcmp(k, "ui_scale")) g.ui_scale = ui_scale_percent(atoi(v));
@@ -752,6 +755,7 @@ static bool save() {
     fprintf(f, "fullscreen = %d\nfullscreen_mode = %s\ndisplay_index = %d\nwindow = %dx%d\nresolution = %s\nupscaler = %s\nantialias = %s\nshow_fps = %d\n",
             g.fullscreen, g.fullscreen_mode == FULLSCREEN_EXCLUSIVE ? "exclusive" : "borderless", g.display_index,
             g.win_w, g.win_h, k_res_ini[g.res], g.upscaler_auto ? "auto" : k_ups_ini[g.upscaler], xcde_aa_ini_name(g.antialias), g.show_fps);
+    fprintf(f, "display_name = %s\n", g.display_index >= 0 ? g.display_name : "");
     fprintf(f, "aspect = %s\n", g.aspect == ASPECT_ORIGINAL ? "original" : "auto");
     fprintf(f, "ui_scale = %d\n", ui_scale_percent(g.ui_scale));
     fprintf(f, "hud_screen_edges = %d\n", g.hud_screen_edges);
@@ -2276,22 +2280,29 @@ static void tab_graphics() {
     {   // [XCDE] Display / Monitor picker
         int ndisp = 0;
         SDL_DisplayID *disps = SDL_GetDisplays(&ndisp);
+        const char *names[16] = {};
+        int nn = disps ? (ndisp < 16 ? ndisp : 16) : 0;
+        for (int i = 0; i < nn; i++) names[i] = SDL_GetDisplayName(disps[i]);
+        int cur = xcde_display_resolve(names, nn, g.display_name, g.display_index);
         char dpreview[128];
-        if (g.display_index < 0 || !disps || g.display_index >= ndisp) {
+        if (cur < 0) {
             snprintf(dpreview, sizeof dpreview, "%s", T("Automatic (current display)"));
         } else {
-            const char *dn = SDL_GetDisplayName(disps[g.display_index]);
-            snprintf(dpreview, sizeof dpreview, "%d: %s", g.display_index + 1, dn ? dn : "Display");
+            snprintf(dpreview, sizeof dpreview, "%d: %s", cur + 1, names[cur] ? names[cur] : "Display");
         }
         ImGui::SetNextItemWidth(300 * g_scale);
         if (monado_begin_combo(T("Display / Monitor"), dpreview)) {
-            if (ImGui::Selectable(T("Automatic (current display)"), g.display_index < 0))
+            if (ImGui::Selectable(T("Automatic (current display)"), cur < 0)) {
                 g.display_index = -1;
-            for (int i = 0; disps && i < ndisp && i < 16; i++) {
-                const char *dn = SDL_GetDisplayName(disps[i]);
+                g.display_name[0] = 0;
+            }
+            for (int i = 0; i < nn; i++) {
                 char item[144];
-                snprintf(item, sizeof item, "%d: %s", i + 1, dn ? dn : "Display");
-                if (ImGui::Selectable(item, g.display_index == i)) g.display_index = i;
+                snprintf(item, sizeof item, "%d: %s", i + 1, names[i] ? names[i] : "Display");
+                if (ImGui::Selectable(item, cur == i)) {
+                    g.display_index = i;
+                    snprintf(g.display_name, sizeof g.display_name, "%s", names[i] ? names[i] : "");
+                }
             }
             ImGui::EndCombo();
         }
