@@ -97,7 +97,9 @@ enum OverlayArt {
     PreviewArtCooldownBase,
     PreviewArtCooldownArc,
     PreviewArtRun,
-    OverlayArtWithPreviewCount
+    SubtitleFaces,
+    SubtitleCards = SubtitleFaces + 22,
+    OverlayArtWithPreviewCount = SubtitleCards + 22
 };
 
 struct OverlaySprite {
@@ -219,7 +221,12 @@ static overlay_romfs::Bytes overlay_glyph_pixels(const overlay_romfs::Record &r,
     return out;
 }
 
-static void overlay_load_skin(ImFontAtlas &atlas, float font_size) {
+// merge_fallbacks runs right after each skin face is added, while it is still the atlas's last
+// font, so MergeMode adds inside it join that face: codepoints the game font lacks (Cyrillic or CJK UI text)
+// then render from the system/CJK fonts instead of '?'. Game glyphs are custom rects, registered after the TTF
+// sources at atlas build, so they still win the lookup for overlapping codepoints.
+template <typename MergeFallbacks>
+static void overlay_load_skin(ImFontAtlas &atlas, float font_size, MergeFallbacks merge_fallbacks) {
     using overlay_romfs::Record;
     const uint64_t start = SDL_GetTicksNS();
     overlay_preload_romfs();
@@ -256,7 +263,9 @@ static void overlay_load_skin(ImFontAtlas &atlas, float font_size) {
     static const ImWchar seed_range[] = {0xFFFD, 0xFFFD, 0};
     cfg.GlyphRanges = seed_range;
     ImFont *font = atlas.AddFontDefault(&cfg);
+    merge_fallbacks();
     ImFont *mincho = mincho_start < count ? atlas.AddFontDefault(&cfg) : nullptr;
+    if (mincho) merge_fallbacks();
     std::vector<int> rects;
     const float scale = font_size / 30.f;
     for (unsigned i = 0; i < count; ++i) {

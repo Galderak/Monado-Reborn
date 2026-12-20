@@ -7,6 +7,12 @@ DEVICE = (ROOT / "runtime/nvn/vulkan/device.c").read_text(encoding="utf-8")
 
 
 class VulkanSourceContracts(unittest.TestCase):
+    def test_object_motion_vectors_queue_push_descriptors(self):
+        # A direct driver call can race the vk-record thread or overtake a previous draw.
+        replay = (ROOT / "runtime/nvn/vulkan/obj_mv.inc").read_text(encoding="utf-8")
+        self.assertIn("q_vkCmdPushDescriptorSetKHR(g_vk.cmd_push_descriptor_set,", replay)
+        self.assertNotRegex(replay, r"g_vk\.cmd_push_descriptor_set\s*\(")
+
     def test_early_exec_is_default_on_and_keeps_queue_order(self):
         # T-EARLY-EXEC: the list the game finished recording is queued when its frame-limiter wait begins (default on,
         # XCDE_EARLY_EXEC=0 turns it off); the game's own submit of that list is then skipped, and a wrong guess turns
@@ -168,8 +174,8 @@ class VulkanSourceContracts(unittest.TestCase):
     def test_gpu_menu_exposes_restart_scoped_controls_and_diagnostics(self):
         menu = (ROOT / "runtime/ui/menu_vk.cpp").read_text(encoding="utf-8")
         # The GPU / Vulkan controls live in the Options overlay's Advanced section.
-        self.assertIn('g_settings.ui_lang ? "Advanced" : "Avanzado"', menu)
-        self.assertIn('T("Adaptador Vulkan activo")', menu)
+        self.assertIn('T("Advanced")', menu)
+        self.assertIn('T("Active Vulkan adapter")', menu)
         self.assertIn("g_vk.props.deviceName", menu)
         self.assertIn("g_settings.gpu_memory_budget", menu)
         self.assertIn("g_vk.driver_props.driverName", menu)
@@ -419,6 +425,26 @@ class VulkanSourceContracts(unittest.TestCase):
         self.assertIn("hw_need_sbufs(stage)", draw)
         self.assertIn("hw_need(st.xfb_buf[0].addr, st.xfb_buf[0].size)", draw)
         self.assertIn("hw_need(HEAP_BASE + top - CW_SLACK, CW_SLACK)", draw)
+
+    def test_obj_mv_skips_instanced_draws_and_preresolves_before_rendering(self):
+        """#455 / #439: T228 object MV must only record non-instanced per-vertex dynamic draws and resolve before vkCmdBeginRendering."""
+        mv = (ROOT / "runtime/nvn/vulkan/obj_mv.inc").read_text(encoding="utf-8")
+        rec = mv.split("static void mv_record_scene_draw(", 1)[1].split("static bool mv_bind_vset(", 1)[0]
+        self.assertIn("if (inst > 1) return;", rec)
+        self.assertLess(rec.index("if (kp->divisor[s] != 0) continue;"), rec.index("mv_stream_is_dynamic("))
+        pass_fn = mv.split("void vk_tmp_obj_mv_pass(", 1)[1]
+        begin = pass_fn.index("vkCmdBeginRendering(cb, &ri);")
+        self.assertLess(pass_fn.index("mv_get_vs("), begin)
+        self.assertLess(pass_fn.index("mv_get_pipe("), begin)
+        self.assertLess(pass_fn.index("guest_direct("), begin)
+        self.assertLess(pass_fn.index("if (nready == 0)"), begin)
+
+    def test_dlss_suppresses_undefined_format_log_spam(self):
+        """#455: Streamline's per-frame 'Cannot have undefined format' log must be suppressed after the first line."""
+        dlss = (ROOT / "runtime/nvn/vulkan/dlss.cpp").read_text(encoding="utf-8")
+        sl_log = dlss.split("static void sl_log(", 1)[1].split("extern \"C\" bool dlss_init_early(", 1)[0]
+        self.assertIn("Cannot have undefined format", sl_log)
+        self.assertIn("if (++undef_count > 1) return;", sl_log)
 
 
 if __name__ == "__main__":

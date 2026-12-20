@@ -1,6 +1,9 @@
+#if defined(_WIN32)
+#define XCDE_UI_LOCALE_HAVE_WINDOWS 1  // (opt into the OS-locale fallback in runtime/ui_locale.h)
+#endif
 // Monado launcher: edits xcde.ini (graphics, scaling, controls, audio, language) and starts the game.
 // Standalone (SDL3 + Dear ImGui with the SDL renderer); the game reads the same file when its window opens
-// (runtime/host/settings_ini.c). Build: tools/launcher/build.sh. Run: "Play Monado.bat" at the repository root.
+// (runtime/host/settings_ini.c). Build: tools/launcher/build.sh. Run: build/xcde_launcher.exe directly.
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #include <ctype.h>
@@ -21,6 +24,7 @@
 #include "imgui.h"
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_sdlrenderer3.h"
+#include "../../runtime/ui/i18n.h"  // [XCDE] embedded UI catalog (translations/ui/strings.tsv)
 #include "../../runtime/host/ini_writer.h"
 #include "../../runtime/host/utf8_path.h"  // [XCDE] T277: GitHub #218 - UTF-8 paths through the wide Windows APIs
 #include "../../runtime/nvn/vulkan/gpu_scan.h"
@@ -174,32 +178,36 @@ static const char *const k_ini[NACT] = {"a", "b", "x", "y", "lstick", "rstick", 
                                         "rs_up", "rs_down", "rs_left", "rs_right",
                                         "art1", "art2", "art3", "art4", "art5", "art6", "art7", "art8", "talent",
                                         "party_up", "party_down"};
-static const char *const k_names[NACT] = {"A (acción, usar arte, aceptar)", "B (saltar, atrás)", "X (menú principal)", "Y (mapa)",
-                                          "Pulsar stick izq.", "Pulsar stick der.", "L (objetivo anterior)", "R (objetivo siguiente)",
-                                          "ZL (cámara)", "ZR (comandos de combate)", "+ (menú del sistema)", "- (Minus)",
-                                          "Cruceta izquierda (arte)", "Cruceta arriba", "Cruceta derecha (arte)", "Cruceta abajo",
-                                          "Avanzar", "Retroceder", "Izquierda", "Derecha",
-                                          "Cámara arriba", "Cámara abajo", "Cámara izquierda", "Cámara derecha",
-                                          "Arte 1 (izquierda)", "Arte 2", "Arte 3", "Arte 4 (junto al centro)",
-                                          "Arte 5 (junto al centro)", "Arte 6", "Arte 7", "Arte 8 (derecha)",
-                                          "Arte de talento (centro)", "Personaje de arriba", "Personaje de abajo"};
+static const char *const k_names[NACT] = {"A (action, use art, confirm)", "B (jump, back)", "X (main menu)", "Y (map)",
+                                          "Left stick press", "Right stick press", "L (previous target)", "R (next target)",
+                                          "ZL (camera)", "ZR (battle commands)", "+ (system menu)", "Minus",
+                                          "D-pad left (art)", "D-pad up", "D-pad right (art)", "D-pad down",
+                                          "Forward", "Back", "Left", "Right",
+                                          "Camera up", "Camera down", "Camera left", "Camera right",
+                                          "Art 1 (left)", "Art 2", "Art 3", "Art 4 (next to centre)",
+                                          "Art 5 (next to centre)", "Art 6", "Art 7", "Art 8 (right)",
+                                          "Talent art (centre)", "Character above", "Character below"};
 // mouse buttons / wheel bind like keys (runtime/input_bind.h BIND_MOUSE_*; their xcde.ini names)
 enum { MOUSE_BASE = 0x400, MOUSE_END = MOUSE_BASE + 8, M_LEFT = MOUSE_BASE + 1, M_MIDDLE, M_RIGHT, M_X1, M_X2, M_WUP, M_WDOWN };
 static const char *const k_mouse_ini[8] = {"", "Mouse Left", "Mouse Middle", "Mouse Right", "Mouse X1", "Mouse X2", "Wheel Up", "Wheel Down"};
-static const char *const k_mouse_ui[8] = {"", "Ratón izq.", "Ratón central", "Ratón der.", "Ratón lateral 1", "Ratón lateral 2",
-                                          "Rueda arriba", "Rueda abajo"};
+static const char *const k_mouse_ui[8] = {"", "Mouse left", "Mouse middle", "Mouse right", "Mouse side 1", "Mouse side 2",
+                                          "Wheel up", "Wheel down"};
 // controller buttons by position (runtime/hle/bindings.c k_pad_ini; 26/27 = the analog triggers)
-enum { PADB_LT = 26, PADB_RT, PADB_COUNT };
+// [XCDE] GitHub #387: 28..31 a face button by the letter printed on it (input_bind.h PADB_LABEL_*, resolved in the game)
+enum { PADB_LT = 26, PADB_RT, PADB_LABEL_A, PADB_COUNT = PADB_LABEL_A + 4 };
+static_assert(PADB_COUNT == XCDE_PAD_HOSTS, "key_names.h pad names cover every host button");
 static const char *const k_pad_ini[PADB_COUNT] = {
     "south", "east", "west", "north", "back", "guide", "start", "lstick", "rstick", "lshoulder", "rshoulder",
     "dpad_up", "dpad_down", "dpad_left", "dpad_right", "misc1", "rpaddle1", "lpaddle1", "rpaddle2", "lpaddle2",
-    "touchpad", "misc2", "misc3", "misc4", "misc5", "misc6", "ltrigger", "rtrigger"};
+    "touchpad", "misc2", "misc3", "misc4", "misc5", "misc6", "ltrigger", "rtrigger",
+    "label_a", "label_b", "label_x", "label_y"};
 static const char *const k_pad_label[PADB_COUNT] = {
-    "Abajo (Xbox A / PS Cruz / Switch B)", "Derecha (Xbox B / PS Círculo / Switch A)", "Izquierda (Xbox X / PS Cuadrado / Switch Y)",
-    "Arriba (Xbox Y / PS Triángulo / Switch X)", "Back / View / Share", "Guide / Home", "Start / Menu / Options",
-    "Pulsar stick izq.", "Pulsar stick der.", "LB / L1 / L", "RB / R1 / R", "Cruceta arriba", "Cruceta abajo",
-    "Cruceta izquierda", "Cruceta derecha", "Misc 1", "Paleta der. 1", "Paleta izq. 1", "Paleta der. 2", "Paleta izq. 2",
-    "Touchpad", "Misc 2", "Misc 3", "Misc 4", "Misc 5", "Misc 6", "LT / L2 / ZL", "RT / R2 / ZR"};
+    "Bottom (Xbox A / PS Cross / Switch B)", "Right (Xbox B / PS Circle / Switch A)", "Left (Xbox X / PS Square / Switch Y)",
+    "Top (Xbox Y / PS Triangle / Switch X)", "Back / View / Share", "Guide / Home", "Start / Menu / Options",
+    "Left stick press", "Right stick press", "LB / L1 / L", "RB / R1 / R", "D-pad up", "D-pad down",
+    "D-pad left", "D-pad right", "Misc 1", "Right paddle 1", "Left paddle 1", "Right paddle 2", "Left paddle 2",
+    "Touchpad", "Misc 2", "Misc 3", "Misc 4", "Misc 5", "Misc 6", "LT / L2 / ZL", "RT / R2 / ZR",
+    "The one marked A (or Cross)", "The one marked B (or Circle)", "The one marked X (or Square)", "The one marked Y (or Triangle)"};
 static const int k_def_pad[NPAD] = {1, 0, 3, 2, 7, 8, 9, 10, PADB_LT, PADB_RT, 6, 4, 13, 11, 14, 12};
 // (runtime/hle/bindings.c DEF_KEY / DEF_KEY2: keyboard + mouse as an MMO)
 static const int k_def_key[NACT] = {
@@ -213,9 +221,9 @@ static const int k_def_key[NACT] = {
 static const int k_def_key2[NACT] = {
     SDL_SCANCODE_RETURN, SDL_SCANCODE_BACKSPACE, 0, 0, 0, SDL_SCANCODE_KP_0, 0, SDL_SCANCODE_TAB, 0, 0, 0, 0,
     0, SDL_SCANCODE_R, 0, SDL_SCANCODE_G};
-static const char *T(const char *es);  // (launcher language, below)
+static const char *T(const char *en);  // (launcher language, below)
 static const char *key_ini_name(int k) { return k > MOUSE_BASE && k < MOUSE_END ? k_mouse_ini[k - MOUSE_BASE] : k ? SDL_GetScancodeName((SDL_Scancode)k) : "none"; }
-static const char *key_ui_name(int k) { return k > MOUSE_BASE && k < MOUSE_END ? T(k_mouse_ui[k - MOUSE_BASE]) : k ? SDL_GetScancodeName((SDL_Scancode)k) : T("(ninguna)"); }
+static const char *key_ui_name(int k) { return k > MOUSE_BASE && k < MOUSE_END ? T(k_mouse_ui[k - MOUSE_BASE]) : k ? SDL_GetScancodeName((SDL_Scancode)k) : T("(none)"); }
 static int key_from_ini(const char *v) {
     for (int i = 1; i < 8; i++) if (!strcmp(v, k_mouse_ini[i])) return MOUSE_BASE + i;
     if (!strcmp(v, "none")) return SDL_SCANCODE_UNKNOWN;
@@ -300,18 +308,23 @@ struct Cfg {
     bool save_slots_99 = true;   // 99 manual save slots (Monado II port), runtime/hle/expanded_saves.c; false = native
     float run_speed = 1.0f;     // GitHub #100: player movement multiplier (1, 1.5, 2), runtime/hle/party.c
     bool run_speed_combat_default = false; // GitHub #365: keep 1x movement speed during combat
+    float climb_speed = 1.0f;     // GitHub #402: ladder-climbing speed multiplier (1, 1.5, 2), runtime/hle/party.c
     Settings cheats = {};       // [XCDE] Monado II cheats: only the cheat_* fields are used; the controls, keys and
                                 // validation are the game's (runtime/cheats_options.h)
     bool show_fps = false;
     int fps = 30;           // target FPS (15..1000, 0 = unlimited)
     int fps_limiter = FPS_LIMITER_DEFAULT;  // [XCDE] default (game) or early (RTSS / MangoHud style)
-    int bg_fps = 15;        // [XCDE] background FPS cap when unfocused: 0 = off, 15 (default), 30
+    int bg_fps = 15;        // [XCDE] GH-406 background behaviour when unfocused: 0 = off, 15 (default) / 30 cap, BG_FPS_PAUSED (-1) = suspend
     int volume = 100;
     int audio_channels = AUDIO_OUT_AUTO;  // [XCDE] AUDIO_OUT_*: auto / stereo / 5.1
     char audio_device[128] = "";  // [XCDE] SDL3 playback device name (empty = system default)
     bool mute_unfocused = false;  // [XCDE] mute audio when game window loses focus
     bool movie_audio = true;
+    bool battle_overworld_subtitles = true;
     int lang = 0;           // index into k_langs
+    int lang2 = 0;          // index into k_langs (live text-swap target)
+    bool textswap = false;  // [XCDE] master enable for live text-language swap (xcde.ini textswap; opt-in, default off)
+    bool textswap_notify = true;  // [XCDE] toast on text-swap toggle (xcde.ini textswap_notify)
     int pad[NPAD];
     int key[NACT], key2[NACT];  // SDL_Scancode or mouse (MOUSE_BASE + ...)
     int mouse_look = 1;         // the mouse moves the camera: 0 no, 1 with the right button held, 2 always
@@ -325,7 +338,7 @@ struct Cfg {
     int hotkey_screenshot = XCDE_KEY_F12;
     int hotkey_hud_config = XCDE_KEY_F3;
     int hotkey_hud = XCDE_KEY_F4;
-    int ui_lang = 1;            // the launcher's own language: 0 Spanish, 1 English (xcde.ini launcher_lang)
+    int ui_lang = XCDE_UI_EN;   // the launcher's own language (an XCDE_UI_* index; xcde.ini launcher_lang)
     bool skip_launcher = false; // [XCDE] Skip launcher on next launch when game code is ready (xcde.ini skip_launcher)
     int icons = 0;              // button prompts: 0 auto (the connected controller, else the keyboard), 1 Switch, 2 Xbox, 3 PlayStation, 4 keyboard
     char game_dump[1024] = "";  // [XCDE] GitHub #259: chosen dump folder or .nup package (xcde.ini game_dump)
@@ -356,271 +369,16 @@ static const char *const k_uq_ini[] = {"native", "quality", "balanced", "perform
 static const char *const *const k_wins = xcde_window_size_names;  // [XCDE] runtime/window_size.h
 static constexpr int k_nwins = XCDE_WINDOW_SIZE_COUNT;
 static const char *const k_res_ini[] = {"match", "1", "1.5", "2", "3", "75%", "50%", "dynamic"};
-static const char *const k_res_ui[] = {"Igual que la ventana (recomendado)", "1x - 720p (como Switch)", "1.5x - 1080p",
-                                       "2x - 1440p", "3x - 2160p (4K)", "75% de la ventana", "50% de la ventana",
-                                       "Dinámica (según rendimiento)"};
+static const char *const k_res_ui[] = {"Match the window (recommended)", "1x - 720p (like Switch)", "1.5x - 1080p",
+                                       "2x - 1440p", "3x - 2160p (4K)", "75% of the window", "50% of the window",
+                                       "Dynamic (by performance)"};
 static const char *const k_lang_ini[] = {"auto", "en-US", "es", "fr", "de", "it", "ja", "ko", "zh-Hans", "zh-Hant"};
-static const char *const k_lang_ui[] = {"Inglés (por defecto)", "Inglés", "Español", "Francés", "Alemán", "Italiano", "Japonés", "Coreano", "Chino simplificado", "Chino tradicional"};
+static const char *const k_lang_ui[] = {"English (default)", "English", "Spanish", "French", "German", "Italian", "Japanese", "Korean", "Chinese (Simplified)", "Chinese (Traditional)"};
 
 static Cfg g;
 
-// [XCDE] launcher language (xcde.ini launcher_lang = es | en): the Spanish text is the key, T() gives the English one.
-static const char *const k_en[][2] = {
-    {"A (acción, usar arte, aceptar)", "A (action, use art, confirm)"}, {"B (saltar, atrás)", "B (jump, back)"},
-    {"X (menú principal)", "X (main menu)"}, {"Y (mapa)", "Y (map)"}, {"Pulsar stick izq.", "Left stick press"},
-    {"Pulsar stick der.", "Right stick press"}, {"L (objetivo anterior)", "L (previous target)"},
-    {"R (objetivo siguiente)", "R (next target)"}, {"ZL (cámara)", "ZL (camera)"}, {"ZR (comandos de combate)", "ZR (battle commands)"},
-    {"+ (menú del sistema)", "+ (system menu)"}, {"Cruceta izquierda (arte)", "D-pad left (art)"}, {"Cruceta arriba", "D-pad up"},
-    {"Cruceta derecha (arte)", "D-pad right (art)"}, {"Cruceta abajo", "D-pad down"}, {"Avanzar", "Forward"},
-    {"Retroceder", "Back"}, {"Izquierda", "Left"}, {"Derecha", "Right"}, {"Cámara arriba", "Camera up"},
-    {"Cámara abajo", "Camera down"}, {"Cámara izquierda", "Camera left"}, {"Cámara derecha", "Camera right"},
-    {"Arte 1 (izquierda)", "Art 1 (left)"}, {"Arte 2", "Art 2"}, {"Arte 3", "Art 3"}, {"Arte 4 (junto al centro)", "Art 4 (next to centre)"},
-    {"Arte 5 (junto al centro)", "Art 5 (next to centre)"}, {"Arte 6", "Art 6"}, {"Arte 7", "Art 7"}, {"Arte 8 (derecha)", "Art 8 (right)"},
-    {"Arte de talento (centro)", "Talent art (centre)"}, {"Personaje de arriba", "Character above"}, {"Personaje de abajo", "Character below"},
-    {"Ratón izq.", "Mouse left"}, {"Ratón central", "Mouse middle"}, {"Ratón der.", "Mouse right"}, {"Ratón lateral 1", "Mouse side 1"},
-    {"Ratón lateral 2", "Mouse side 2"}, {"Rueda arriba", "Wheel up"}, {"Rueda abajo", "Wheel down"}, {"(ninguna)", "(none)"},
-    {"Abajo (Xbox A / PS Cruz / Switch B)", "Bottom (Xbox A / PS Cross / Switch B)"},
-    {"Derecha (Xbox B / PS Círculo / Switch A)", "Right (Xbox B / PS Circle / Switch A)"},
-    {"Izquierda (Xbox X / PS Cuadrado / Switch Y)", "Left (Xbox X / PS Square / Switch Y)"},
-    {"Arriba (Xbox Y / PS Triángulo / Switch X)", "Top (Xbox Y / PS Triangle / Switch X)"},
-    {"Cruceta izquierda", "D-pad left"}, {"Cruceta derecha", "D-pad right"}, {"Paleta der. 1", "Right paddle 1"},
-    {"Paleta izq. 1", "Left paddle 1"}, {"Paleta der. 2", "Right paddle 2"}, {"Paleta izq. 2", "Left paddle 2"},
-    {"Igual que la ventana (recomendado)", "Match the window (recommended)"}, {"1x - 720p (como Switch)", "1x - 720p (like Switch)"},
-    {"75% de la ventana", "75% of the window"}, {"50% de la ventana", "50% of the window"},
-    {"Dinámica (según rendimiento)", "Dynamic (by performance)"},
-    {"Inglés (por defecto)", "English (default)"}, {"Inglés", "English"}, {"Español", "Spanish"}, {"Francés", "French"},
-    {"Alemán", "German"}, {"Italiano", "Italian"}, {"Japonés", "Japanese"}, {"Coreano", "Korean"},
-    {"Chino simplificado", "Chinese (Simplified)"}, {"Chino tradicional", "Chinese (Traditional)"},
-    {"Pantalla", "Display"}, {"Pantalla completa", "Fullscreen"}, {"Tamaño de la ventana", "Window size"},
-    {"Resolución y escalado", "Resolution and scaling"}, {"Resolución interna", "Internal resolution"},
-    {"El juego original renderiza a 720p. Más resolución = imagen más nítida y más carga para la GPU.",
-     "The original game renders at 720p. More resolution = a sharper image and more GPU load."},
-    {"Bilineal (suave)", "Bilinear (soft)"}, {"AMD FSR 1.0 (nítido)", "AMD FSR 1.0 (sharp)"},
-    {"AMD FSR 3.1 (temporal, cualquier GPU)", "AMD FSR 3.1 (temporal, any GPU)"},
-    {"NVIDIA DLSS (temporal, GPU RTX)", "NVIDIA DLSS (temporal, RTX GPU)"}, {"Escalado / antialiasing", "Upscaling / anti-aliasing"},
-    {"FSR 1.0: escalado espacial, solo cuando la resolución interna es menor que la ventana.\n"
-     "FSR 3.1 y DLSS: reconstrucción temporal - renderizan a menos resolución (según la calidad)\n"
-     "y reconstruyen la imagen de la ventana con varios frames: más FPS y bordes sin dientes.\n"
-     "Sustituyen al antialiasing temporal del juego. DLSS necesita una GPU NVIDIA RTX; si no\n"
-     "está disponible se usa FSR 3.1.",
-     "FSR 1.0: spatial upscaling, only when the internal resolution is below the window.\n"
-     "FSR 3.1 and DLSS: temporal reconstruction - they render at a lower resolution (by quality)\n"
-     "and rebuild the window's image from several frames: more FPS and smooth edges.\n"
-     "They replace the game's temporal anti-aliasing. DLSS needs an NVIDIA RTX GPU; without\n"
-     "one, FSR 3.1 is used."},
-    {"Nativo (solo antialiasing: DLAA / FSR Native AA)", "Native (anti-aliasing only: DLAA / FSR Native AA)"},
-    {"Calidad (67 %)", "Quality (67 %)"}, {"Equilibrado (59 %)", "Balanced (59 %)"}, {"Rendimiento (50 %)", "Performance (50 %)"},
-    {"Ultra rendimiento (33 %)", "Ultra performance (33 %)"}, {"Calidad del escalado", "Upscaling quality"},
-    {"Con FSR 3.1 o FSR 4, una escala fija (por ejemplo, 3x) define la resolución de salida.\n"
-     "La calidad define el porcentaje de esa resolución que se renderiza.\n"
-     "Con 'Igual que la ventana', la ventana define la salida (también para DLSS).",
-     "With FSR 3.1 or FSR 4, a fixed scale (for example, 3x) sets the output resolution.\n"
-     "Quality sets the percentage of that resolution to render.\n"
-     "'Match the window' uses the window size as the output (also for DLSS)."},
-    {"Generación de frames (FSR 3)", "Frame generation (FSR 3)"},
-    {"Inserta un frame interpolado entre cada dos del juego en todo el juego: el doble de imágenes\n"
-     "por segundo (p. ej. FPS 30 -> 60 en pantalla). La de AMD: funciona con FSR 3.1 y con DLSS.\n"
-     "Añade algo de latencia. Se aplica al iniciar el juego.",
-     "Inserts an interpolated frame between every two of the game's, everywhere: twice the images\n"
-     "per second (e.g. 30 FPS -> 60 on screen). AMD's: works with FSR 3.1 and with DLSS.\n"
-     "Adds some latency. Applied when the game starts."},
-    {"Generación de frames solo en cinemáticas", "Frame generation in cutscenes only"},
-    {"El juego va a tus FPS sin generación de frames; en las cinemáticas (donde el juego anima a\n"
-     "los personajes a 30) baja a 30 parejos y la generación las lleva a 60 en pantalla.\n"
-     "Pensado para jugar a 60 en un monitor de 60 Hz. Se aplica al iniciar el juego.",
-     "The game runs at your FPS without frame generation; in cutscenes (where the game animates\n"
-     "characters at 30) it drops to an even 30 and generation brings them to 60 on screen.\n"
-     "Meant for playing at 60 on a 60 Hz monitor. Applied when the game starts."},
-    {"Se aplica cuando la resolución interna es menor que la ventana.", "Applies when the internal resolution is below the window."},
-    {"Calidad", "Quality"}, {"Antialiasing SMAA", "SMAA anti-aliasing"},
-    {"Profundidad de campo (desenfoque del juego)", "Depth of field (the game's blur)"},
-    {"El desenfoque de lo cercano y lo lejano que el juego aplica también en Switch.\n"
-     "Desactivado: toda la escena nítida (y algo menos de trabajo para la GPU).",
-     "The near / far blur the game also applies on Switch.\n"
-     "Off: the whole scene sharp (and a bit less GPU work)."},
-    {"Antialiasing y desenfoque de movimiento del juego", "The game's anti-aliasing and motion blur"},
-    {"Antialiasing temporal (TAA) del juego", "The game's temporal anti-aliasing (TAA)"},
-    {"Solo el TAA, sin tocar el desenfoque de movimiento ni el del pelo.\nDesactivado: quita el emborronado del TAA (combínalo con SMAA para los bordes).",
-     "Only the TAA, leaving motion blur and hair blur alone.\nOff: removes the TAA smearing (combine with SMAA for the edges)."},
-    {"El antialiasing temporal (TMAA), el desenfoque de movimiento y el del pelo que el juego\n"
-     "aplica para los 720p de la Switch: a 1080p o más suavizan toda la imagen.\n"
-     "Desactivado: imagen nítida (combínalo con SMAA para los bordes).",
-     "The temporal anti-aliasing (TMAA), motion blur and hair blur the game applies for the\n"
-     "Switch's 720p: at 1080p or more they soften the whole image.\n"
-     "Off: a sharp image (combine it with SMAA for the edges)."},
-    {"Mostrar FPS en la barra de título", "Show FPS in the title bar"}, {"Velocidad", "Speed"},
-    {"30 (como en Switch)", "30 (like Switch)"}, {"Sin límite", "Unlímited"},
-    {"Más de 30: la velocidad del mundo, el reloj y las escenas no cambian (probado a 60 y 120);\n"
-     "la cámara queda un poco más lejos. El V-Sync forzado en el panel de NVIDIA / AMD o el límite\n"
-     "de RivaTuner también limitan los FPS: déjalos en 'configuración de la aplicación' / 0.",
-     "Above 30: world speed, the clock and scenes don't change (tested at 60 and 120);\n"
-     "the camera sits a bit farther. V-Sync forced in the NVIDIA / AMD panel or a RivaTuner\n"
-     "limit also cap the FPS: leave them on 'application setting' / 0."},
-    {"V-Sync (con 30 / 60 FPS)", "V-Sync (at 30 / 60 FPS)"},
-    {"Cada imagen se muestra exactamente una vez, sincronizada con la pantalla: movimiento\n"
-     "fluido (sin imágenes repetidas o saltadas). Con más de 60 FPS o sin límite no se aplica.",
-     "Each image is shown exactly once, in sync with the display: smooth motion\n"
-     "(no repeated or skipped images). Not applied above 60 FPS or unlimited."},
-    {"Como el resto del juego", "Like the rest of the game"}, {"30 estables (como en Switch)", "Steady 30 (like Switch)"},
-    {"Cinemáticas", "Cutscenes"},
-    {"Como el resto del juego: las cinemáticas en tiempo real se animan suavemente a tus FPS.\n"
-     "30 estables: las cinemáticas van a 30 parejos como en Switch (con V-Sync en un monitor\n"
-     "de 60 Hz cada imagen dura exactamente dos refrescos).\n"
-     "Con 'Generación de frames solo en cinemáticas' también van a 30, con generación encima.",
-     "Like the rest of the game: in-engine cutscenes animate smoothly at your FPS setting.\n"
-     "Steady 30: cutscenes run at an even 30 like on Switch (with V-Sync on a 60 Hz monitor\n"
-     "each image lasts exactly two refreshes).\n"
-     "With 'Frame generation in cutscenes only' they also run at 30, with generation on top."},
-    {"Pulsa %s para \"%s\"... (%d s, Supr = ninguna)", "Press %s for \"%s\"... (%d s, Del = none)"},
-    {"un botón del mando", "a controller button"}, {"una tecla o un botón del ratón", "a key or a mouse button"},
-    {"Haz clic en una asignación y pulsa la tecla, botón del ratón o del mando nuevo. Si ya estaba en uso, se intercambian.",
-     "Click a binding and press the new key, mouse button or controller button. If it was in use, they swap."},
-    {"Restaurar teclado", "Reset keyboard"}, {"Restaurar mando", "Reset controller"},
-    {"   Mando conectado: %s", "   Controller connected: %s"}, {"   (ningún mando detectado)", "   (no controller detected)"},
-    {"Cambiar de personaje como en Xenoblade 3 (mantén L2 y pulsa L1 / R1: el de arriba / abajo; F2)",
-     "Switch characters like in Xenoblade 3 (hold L2 and press L1 / R1: the one above / below; F2)"},
-    {"Pasa el control al siguiente miembro del grupo, en el campo y en combate. Cada uno se queda\n"
-     "donde está y conserva sus recargas de artes; el anterior pasa a la IA. No funciona en menús ni\n"
-     "escenas, y en combate salta a los miembros caídos.",
-     "Hands control to the next party member, in the field and in battle. Each stays where it is\n"
-     "and keeps its art cooldowns; the previous one goes to the AI. Not in menus or scenes,\n"
-     "and in battle it skips downed members."},
-    {"Ranura de gema Paso Veloz dedicada (Cambiar equipo, a la derecha de las botas)",
-     "Dedicated Quick Step gem slot (Change Equipment, right of the boots)"},
-    {"Cada personaje tiene una ranura extra solo para una gema Paso Veloz que ya tengas.\n"
-     "Se guarda con cada partida (en una carpeta oculta junto a la partida). Actívalo antes de jugar.",
-     "Each character gets an extra slot just for a Quick Step gem you already own.\n"
-     "It is saved with each save file (in a hidden folder beside it). Turn it on before playing."},
-    {"Automático (dinámico: mando / teclado)", "Automatic (dynamic: controller / keyboard)"},
-    {"Teclado (las teclas asignadas)", "Keyboard (the bound keys)"}, {"Iconos de botones", "Button icons"},
-    {"Falta el pack: descarga \"%s\" de GameBanana y pon su carpeta romfs en mods\\%s",
-     "Pack missing: download \"%s\" from GameBanana and put its romfs folder in mods\\%s"},
-    {"Automático cambia los iconos al instante al alternar entre mando y teclado/ratón.\n"
-     "Switch, Xbox, PlayStation y Teclado se generan integrados (los packs en mods/icons_* siguen teniendo prioridad).",
-     "Automatic switches icons live whenever you alternate between controller and keyboard/mouse.\n"
-     "Switch, Xbox, PlayStation and Keyboard prompts are built in (custom packs in mods/icons_* still take priority)."},
-    {"Manteniendo el botón derecho", "Holding the right button"}, {"Siempre", "Always"},
-    {"Cámara con el ratón", "Mouse camera"},
-    {"Siempre: el ratón mueve la cámara directamente y el cursor queda oculto dentro del juego.\n"
-     "F1 (menú) o Alt+Tab lo liberan; al mover el ratón sobre el juego vuelve a capturarse.",
-     "Always: the mouse moves the camera directly and the cursor is hidden in the game.\n"
-     "F1 (menu) or Alt+Tab release it; moving the mouse over the game captures it again."},
-    {"Sensibilidad", "Sensitivity"}, {"Invertir eje Y", "Invert Y axis"}, {"Zona muerta de los sticks (%)", "Stick dead zone (%)"},
-    {"Para un mando con drift (el personaje o la cámara se mueven solos): esa parte del recorrido\n"
-     "del stick cuenta como centrada. 0 = sin cambios (el juego ya tiene la suya).",
-     "For a controller with drift (the character or camera move by themselves): that part of the\n"
-     "stick's travel counts as centred. 0 = unchanged (the game has its own)."},
-    {"Artes 1-8 y talento: en combate seleccionan el arte de ese hueco de la paleta y lo usan.",
-     "Arts 1-8 and talent: in battle they select the art in that palette slot and use it."},
-    {"Acción (botón de Switch)", "Action (Switch button)"}, {"Tecla", "Key"}, {"Tecla 2", "Key 2"}, {"Mando", "Controller"},
-    {"(stick del mando)", "(controller stick)"}, {"(cruceta + A)", "(d-pad + A)"},
-    {"Pon cada mod en su carpeta: mods\\<nombre>\\romfs\\... (la misma estructura que en Ryujinx / yuzu). "
-     "Sus archivos reemplazan o añaden archivos del juego. Se aplican en orden alfabético: si dos mods "
-     "cambian el mismo archivo, gana el último. Los mods de código (exefs, parches .pchtxt / IPS) no "
-     "funcionan en esta versión recompilada.",
-     "Put each mod in its own folder: mods\\<name>\\romfs\\... (the same layout as Ryujinx / yuzu). "
-     "Its files replace or add game files. They apply in alphabetical order: if two mods change the "
-     "same file, the last one wins. Code mods (exefs, .pchtxt / IPS patches) don't work in this "
-     "recompiled version."},
-    {"Abrir carpeta de mods", "Open mods folder"}, {"Actualizar lista", "Refresh list"}, {"No hay mods instalados.", "No mods installed."},
-    {"Volumen", "Volume"}, {"Salida de audio", "Audio output"},
-    {"Automático (5.1 si es compatible)", "Auto (5.1 if supported)"},
-    {"Estéreo (2.0)", "Stereo (2.0)"}, {"Envolvente 5.1", "Surround 5.1"},
-    {"Sonido de los vídeos", "Video sound"}, {"Idioma del juego", "Game language"}, {"Idioma", "Language"},
-    {"Textos del juego. Solo los idiomas que incluya tu copia; si uno falla, vuelve a Inglés.",
-     "The game's text. Only the languages your copy includes; if one fails, it goes back to English."},
-    {"Recompilación nativa para PC · configuración", "Native PC recompilation · settings"},
-    {"Gráficos", "Graphics"}, {"Controles", "Controls"}, {"Audio e idioma", "Audio and language"},
-    {"Faltan los archivos del juego en targets/ (exefs y romfs de tu copia).", "The game files are missing in targets/ (exefs and romfs of your copy)."},
-    {"Falta %s (compila el juego primero).", "%s is missing (build the game first)."},
-    {"Listo. Guardado: save/   Ajustes: xcde.ini", "Ready. Saves: save/   Settings: xcde.ini"},
-    {"Listo. La primera vez, JUGAR prepara los shaders antes (unos minutos)", "Ready. The first time, PLAY prepares the shaders first (a few minutes)"},
-    {"Omitir", "Skip"}, {"Detener", "Stop"},
-    {"Paso final: pipelines completos %llu de %llu (puedes pulsar Omitir: el juego los compila al jugar)",
-     "Final pass: whole pipelines %llu of %llu (you can press Skip: the game compiles them while playing)"},
-    {"Precompilación detenida (se puede seguir otro día: lo ya hecho se conserva)", "Precompilation stopped (it can go on another day: what's done is kept)"},
-    {"JUGAR", "PLAY"}, {"Precompilar shaders", "Precompile shaders"},
-    {"Traduce y compila todos los shaders del juego por adelantado, para que la primera visita\n"
-     "a una zona no se detenga a compilarlos. Solo hace falta una vez (o tras actualizar el juego).",
-     "Translates and compiles all of the game's shaders ahead of time, so the first visit to an\n"
-     "area doesn't stop to compile them. Only needed once (or after updating the game)."},
-    {"Guardar ajustes", "Save settings"}, {"Ajustes guardados en xcde.ini", "Settings saved to xcde.ini"},
-    {"No se pudo escribir xcde.ini", "Could not write xcde.ini"}, {"Crear reporte", "Create report"},
-    {"Junta en un .zip los logs de las dos últimas partidas, los ajustes (xcde.ini / xcde_env.ini)\n"
-     "y el último informe de cierre inesperado (sin partidas guardadas ni archivos del juego), para adjuntarlo a un reporte.",
-     "Puts in a .zip the logs of the last two sessions, the settings (xcde.ini / xcde_env.ini)\n"
-     "and the latest crash report (no saves or game files), to attach to a bug report."},
-    {"AMD FSR 4 Lite (temporal, nativo)", "AMD FSR 4 Lite (temporal, native)"},
-    {"Salir", "Quit"}, {"No se pudo iniciar el juego (error ", "Could not start the game (error "},
-    {"Juego iniciado. Registro: build/last_game.log", "Game started. Log: build/last_game.log"},
-    {"No se pudo iniciar la precompilación (error ", "Could not start the precompilation (error "},
-    {"Buscando shaders en los archivos del juego...", "Looking for shaders in the game files..."},
-    {"Preparando shaders antes de la primera partida (solo esta vez)", "Preparing shaders before the first game (only this time)"},
-    {"Precompilando shaders", "Precompiling shaders"}, {"Variantes conocidas (semilla)…", "Known variants (seed)…"},
-    {"Archivos %llu de %llu · programas de shaders listos %llu de %llu", "Files %llu of %llu · shader programs ready %llu of %llu"},
-    // [XCDE] T281: the precompile's four passes, its overall bar and its remaining time
-    {"Fase %d de 4 · %s · %llu de %llu · quedan ~%d min", "Pass %d of 4 · %s · %llu of %llu · ~%d min left"},
-    {"Buscando shaders en los archivos del juego", "Scanning the game files for shaders"},
-    {"Compilando los programas de shaders", "Building the shader programs"},
-    {"Variantes conocidas (semilla)", "Known variants (seed)"},
-    {"Pipelines completos (optimizados)", "Whole optimized pipelines"},
-    {"Los trabajos que fallaron se reintentarán en esta pasada (lista de fallidos borrada)", "The jobs that failed are retried in this pass (failed list cleared)"},
-    {"El controlador gráfico falló en un shader: se salta y se sigue (intento ", "The graphics driver failed on a shader: it is skipped (attempt "},
-    {"Shaders precompilados", "Shaders precompiled"},
-    {"No se pudo verificar la caché de shaders. JUGAR reintenta; el juego puede compilarlos según los necesita.",
-     "Could not verify the shader cache. PLAY retries; the game can compile shaders as it reaches them."},
-    {"No se pudieron leer los archivos del juego; se omitió la precompilación de shaders.",
-     "The game files could not be read, so shader precompilation was skipped."},
-    {"La persistencia de SPIR-V está desactivada (LARECOMP_VK_NO_SPIRV_CACHE): la precompilación no se aplica y el juego compila los shaders al jugar.",
-     "SPIR-V persistence is disabled (LARECOMP_VK_NO_SPIRV_CACHE): precompilation does not apply and the game compiles shaders while you play."},
-    {"La precompilación falló (registro: build/last_precompile.log)", "Precompilation failed (log: build/last_precompile.log)"},
-    {"No hay nada que reportar todavía (ni logs ni xcde.ini)", "Nothing to report yet (no logs or xcde.ini)"},
-    {"No se pudo crear el reporte (falta tar.exe de Windows)", "Could not create the report (Windows' tar.exe is missing)"},
-    {"No se pudo crear el reporte", "Could not create the report"}, {"Reporte creado: ", "Report created: "},
-    {" (adjúntalo al reportar el problema)", " (attach it to the bug report)"},
-    {"Velocidad al correr", "Run speed"}, {"Normal (x1)", "Normal (x1)"}, {"Rápida (x1.5)", "Fast (x1.5)"},
-    {"Muy rápida (x2)", "Very fast (x2)"},
-    {"Multiplica la velocidad del personaje controlado (también en combate). El juego sigue\n"
-     "resolviendo el suelo y las colisiones; las animaciones mantienen su ritmo original.\n"
-     "También se puede cambiar dentro del juego, en el menú, pestaña Trucos.",
-     "Multiplies the controlled character's movement speed (in battle too). The game still\n"
-     "resolves the ground and collisions; animations keep their original timing.\n"
-     "It can also be changed in the game, in the menu's Cheats tab."},
-    {"Vibración del mando", "Gamepad vibration"},
-    {"Activa el motor del mando cuando el juego manda vibración (por ejemplo en combate).\n"
-     "También se puede cambiar dentro del juego, en el menú, pestaña Controles.",
-     "Turns on the controller's motor when the game sends vibration (for example in battle).\n"
-     "It can also be changed in the game, in the menu's Controls tab."},
-    {"Desactiva el culling por oclusión si desaparece el suelo o algún objeto con tu GPU/controlador.\n"
-     "Automático: activado.",
-     "Turn occlusion culling off if the floor or objects disappear on your GPU/driver.\n"
-     "Automatic: on."},
-    {"Idioma del launcher", "Launcher language"},
-    {"Variables de entorno", "Environment variables"},
-    {"Se pasan al juego al iniciar. Ejemplo: XCDE_RSC_PIXEL=1 (se aplica la próxima vez que pulses JUGAR).",
-     "Passed to the game when it starts. Example: XCDE_RSC_PIXEL=1 (applied the next time you press PLAY)."},
-    {"Se guardan en xcde_env.ini (también puedes editarlas ahí). El juego también las lee al iniciarse sin el lanzador (un acceso directo de Steam).", "Saved in xcde_env.ini (you can also edit them there). The game also reads them when started without the launcher (a Steam shortcut)."},
-    {"Añadir variable", "Add variable"}, {"Nombre", "Name"}, {"Valor", "Value"}, {"Quitar", "Remove"},
-    {"No hay variables de entorno.", "No environment variables."},
-    {"Nombre no válido: usa letras, números y _ (sin empezar por un número).",
-     "Invalid name: use letters, digits and _ (not starting with a digit)."},
-    {"No se pudieron guardar los ajustes", "Could not save the settings"},
-    {"Partidas guardadas", "Save files"},
-    {"99 ranuras de guardado manuales (además del autoguardado)", "99 manual save slots (plus the autosave)"},
-    {"El juego muestra cuatro tarjetas y permite 99 partidas manuales. Desactivado, vuelve a\n"
-     "sus 3 ranuras manuales nativas más el autoguardado.\n"
-     "Se aplica al iniciar el juego. Las partidas de las ranuras 04-99 siguen en save/, pero\n"
-     "no se listan hasta volver a activarlo.",
-     "The game shows four cards and allows 99 manual saves. Off, it goes back to\n"
-     "its native 3 manual slots plus the autosave.\n"
-     "Applies when the game starts. Saves in slots 04-99 stay in save/ but\n"
-     "are not listed until it is turned back on."},
-};
-static const char *T(const char *es) {
-    if (g.ui_lang != 1) return es;
-    for (const auto &e : k_en) if (!strcmp(e[0], es)) return e[1];
-    return es;
-}
+// [XCDE] launcher language (xcde.ini launcher_lang): T() takes the English msgid and gives the catalog string.
+static const char *T(const char *en) { return xcde_ui_text(g.ui_lang, en); }
 // (combo lists: each element through T)
 struct TList { const char *p[48]; };
 static TList TL(const char *const *a, int n) { TList t{}; for (int i = 0; i < n && i < 48; i++) t.p[i] = T(a[i]); return t; }
@@ -797,13 +555,18 @@ static void load() {
     g.cheats.cheat_damage_dealt_percent = g.cheats.cheat_damage_received_percent = g.cheats.cheat_exp_percent =
         g.cheats.cheat_ap_percent = g.cheats.cheat_sp_percent = g.cheats.cheat_gold_percent =
         g.cheats.cheat_enemy_health_percent = g.cheats.cheat_quest_material_drops_percent =
-        g.cheats.cheat_party_affinity_percent = 100;
+        g.cheats.cheat_party_affinity_percent = g.cheats.cheat_collectibles_percent = g.cheats.cheat_materials_percent =
+        g.cheats.cheat_collect_range_percent = g.cheats.cheat_affinity_coins_percent = g.cheats.cheat_arts_coins_percent =
+        g.cheats.cheat_valuables_percent = g.cheats.cheat_noponstones_percent = 100;
     for (int i = 0; i < NPAD; i++) g.pad[i] = k_def_pad[i];
     for (int i = 0; i < NACT; i++) g.key[i] = k_def_key[i], g.key2[i] = k_def_key2[i];
     FILE *f = xcde_utf8_fopen(path("xcde.ini").c_str(), "r");
-    if (!f) return;
+    if (!f) { g.ui_lang = xcde_ui_lang_detect(); return; }  // (first run: follow the OS language)
+    bool saw_launcher_lang = false;
+    bool saw_cheats_enabled = false;  // [XCDE] master switch key present? (absent + cheats configured = pre-switch ini: see below)
     int layout = 1;  // (bind_layout: an older file's keyboard lines are the old layout - the new defaults replace them)
     bool joined[NACT] = {};  // (inputs set by a bind_keys_ line)
+    bool pad_joined[NPAD] = {};  // [XCDE] GitHub #387: (buttons set by a bind_pads_ line: it wins, as in bindings.c)
     char line[1200];
     while (fgets(line, sizeof line, f)) {
         char *eq = strchr(line, '=');
@@ -857,6 +620,8 @@ static void load() {
         else if (!strcmp(k, "save_slots_99")) g.save_slots_99 = !strcmp(v, "1") || !strcmp(v, "true");
         else if (!strcmp(k, "run_speed")) { float x = (float)atof(v); g.run_speed = x < 1.0f ? 1.0f : x > 2.0f ? 2.0f : x; }
         else if (!strcmp(k, "run_speed_combat_default")) g.run_speed_combat_default = xcde_cheat_enabled(v);  // [XCDE] GitHub #365
+        else if (!strcmp(k, "climb_speed")) { float x = (float)atof(v); g.climb_speed = x < 1.0f ? 1.0f : x > 2.0f ? 2.0f : x; }  // [XCDE] GitHub #402
+        else if (!strcmp(k, "cheats_enabled")) { saw_cheats_enabled = true; g.cheats.cheats_enabled = xcde_cheat_enabled(v); }  // [XCDE] master switch, off by default
         // [XCDE] Monado II cheats: the same keys and value rules as the game (runtime/host/settings_ini.c)
 #define LOAD_CHEAT(name, minimum) \
         else if (!strcmp(k, "cheat_" #name)) g.cheats.cheat_##name = xcde_cheat_enabled(v); \
@@ -865,6 +630,8 @@ static void load() {
 #undef LOAD_CHEAT
         else if (!strcmp(k, "cheat_no_fall_damage")) g.cheats.cheat_no_fall_damage = xcde_cheat_enabled(v);
         else if (!strcmp(k, "cheat_high_jump")) g.cheats.cheat_high_jump = xcde_cheat_enabled(v);  // [XCDE] T276
+        else if (!strcmp(k, "cheat_mine_no_delay")) g.cheats.cheat_mine_no_delay = xcde_cheat_enabled(v);  // [XCDE] GH-401
+        else if (!strcmp(k, "cheat_chest_tier")) g.cheats.cheat_chest_tier = xcde_cheat_chest_tier(v);  // [XCDE] GH-392
         else if (!strcmp(k, "camera_follow_jump")) g.cheats.camera_follow_jump = xcde_cheat_enabled(v);  // [XCDE] T276: camera follows jumps
         else if (!strcmp(k, "auto_loot_enemy_drops")) g.cheats.auto_loot_enemy_drops = xcde_cheat_enabled(v);  // [XCDE] GH-368
         else if (!strcmp(k, "suppress_loot_notifications")) g.cheats.suppress_loot_notifications = xcde_cheat_enabled(v);  // [XCDE] GH-368
@@ -892,7 +659,7 @@ static void load() {
         else if (!strcmp(k, "effects_off")) g.effects_off=(unsigned)strtoul(v,nullptr,10)&31u;
         else if (!strcmp(k, "fps")) g.fps = xcde_fps_parse(v);
         else if (!strcmp(k, "fps_limiter")) g.fps_limiter = xcde_fps_limiter_parse(v);
-        else if (!strcmp(k, "bg_fps")) { int b = atoi(v); g.bg_fps = (b == 15 || b == 30) ? b : 0; }
+        else if (!strcmp(k, "bg_fps")) g.bg_fps = xcde_bg_fps_parse(v);  // [XCDE] GH-406: 0 / 15 / 30, or -1 / pause = BG_FPS_PAUSED
         else if (!strcmp(k, "volume")) g.volume = atoi(v);
         else if (!strcmp(k, "audio_channels")) g.audio_channels = audio_out_parse(v);
         else if (!strcmp(k, "audio_device")) snprintf(g.audio_device, sizeof g.audio_device, "%s", v);
@@ -904,7 +671,11 @@ static void load() {
         else if (!strcmp(k, "hotkey_hud_config")) g.hotkey_hud_config = xcde_hotkey_parse(v, XCDE_KEY_F3, true);
         else if (!strcmp(k, "hotkey_hud")) g.hotkey_hud = xcde_hotkey_parse(v, XCDE_KEY_F4, true);
         else if (!strcmp(k, "movie_audio")) g.movie_audio = atoi(v) != 0;
+        else if (!strcmp(k, "battle_overworld_subtitles")) g.battle_overworld_subtitles = atoi(v) != 0;
         else if (!strcmp(k, "language") && (i = find(k_lang_ini, 10, v)) >= 0) g.lang = i;
+        else if (!strcmp(k, "language2") && (i = find(k_lang_ini, 10, v)) >= 0) g.lang2 = i;
+        else if (!strcmp(k, "textswap")) g.textswap = atoi(v) != 0;
+        else if (!strcmp(k, "textswap_notify")) g.textswap_notify = atoi(v) != 0;
         else if (!strcmp(k, "mod_order")) {
             g_mod_order.clear();
             const char *p = v;
@@ -921,7 +692,10 @@ static void load() {
         else if (!strncmp(k, "mod_", 4)) g_mods.push_back(Mod{k + 4, atoi(v) != 0, false});
         else if (!strncmp(k, "bind_pad_", 9) && (i = find(k_ini, NPAD, k + 9)) >= 0) {
             int h = find(k_pad_ini, PADB_COUNT, v);
-            if (h >= 0) g.pad[i] = h;
+            if (h >= 0 && !pad_joined[i]) g.pad[i] = h;
+        } else if (!strncmp(k, "bind_pads_", 10) && (i = find(k_ini, NPAD, k + 10)) >= 0) {
+            int h = xcde_pad_from_name(v, k_pad_ini);  // (RecompLauncher's controller list: key_names.h)
+            if (h >= 0) g.pad[i] = h, pad_joined[i] = true;
         } else if (!strncmp(k, "bind_key_", 9) && (i = find(k_ini, NACT, k + 9)) >= 0) {
             if (!joined[i]) g.key[i] = key_from_ini(v);
         } else if (!strncmp(k, "bind_key2_", 10) && (i = find(k_ini, NACT, k + 10)) >= 0) {
@@ -933,7 +707,7 @@ static void load() {
         else if (!strcmp(k, "mouse_look")) g.mouse_look = std::clamp(atoi(v), 0, 2);
         else if (!strcmp(k, "mouse_sens")) g.mouse_sens = std::clamp(atoi(v), 1, 100);
         else if (!strcmp(k, "stick_deadzone")) g.stick_deadzone = std::clamp(atoi(v), 0, 30);
-        else if (!strcmp(k, "launcher_lang")) g.ui_lang = !strcmp(v, "es") ? 0 : 1;
+        else if (!strcmp(k, "launcher_lang")) { g.ui_lang = xcde_ui_lang_parse(v); saw_launcher_lang = true; }
         else if (!strcmp(k, "skip_launcher")) g.skip_launcher = atoi(v) != 0 || !strcmp(v, "true");
         else if (!strcmp(k, "mouse_invert")) g.mouse_invert = atoi(v) != 0;
         else if (!strcmp(k, "button_icons") && (i = find(k_icon_ini, 5, v)) >= 0) g.icons = i;
@@ -941,6 +715,19 @@ static void load() {
         else if (!strcmp(k, "gamebuild_in_dump")) g.gamebuild_in_dump = atoi(v) != 0;
     }
     fclose(f);
+    if (!saw_cheats_enabled && !g.cheats.cheats_enabled) {
+        // [XCDE] Migration (as in the game, settings_ini.c): a pre-switch ini with cheats already on keeps them on,
+        // so the controls below are not greyed out and nothing needs re-picking. Quality-of-life toggles never imply it.
+#define CHEAT_CONFIGURED(name, minimum) || g.cheats.cheat_##name
+        g.cheats.cheats_enabled = false XCDE_CHEAT_MULTIPLIERS(CHEAT_CONFIGURED)
+            || g.cheats.cheat_no_fall_damage || g.cheats.cheat_high_jump || g.cheats.cheat_mine_no_delay
+            || g.cheats.cheat_chest_tier != XCDE_CHEST_TIER_NATIVE || g.cheats.camera_follow_jump
+            || g.run_speed > 1.0f || g.climb_speed > 1.0f;
+#undef CHEAT_CONFIGURED
+    }
+    { std::string env_lang = env_u8("XCDE_UI_LANG"); int parsed = xcde_ui_lang_find(env_lang.c_str());
+      if (parsed >= 0) g.ui_lang = parsed;  // ($XCDE_UI_LANG overrides the file, for tests and support)
+      else if (!saw_launcher_lang) g.ui_lang = xcde_ui_lang_detect(); }  // (first run: follow the OS language)
     g.hotkey_hud_config = xcde_hotkey_hud_config_resolve(g.hotkey_hud_config, g.hotkey_menu, g.hotkey_party,
                                                          g.hotkey_screenshot, g.hotkey_hud);
     gfx_fold_effects_off(&g.graphics, &g.effects_off);  // [XCDE] the old effect checkboxes -> their Off choices
@@ -993,6 +780,8 @@ static bool save() {
     fprintf(f, "skip_launcher = %d\n", g.skip_launcher);
     fprintf(f, "run_speed = %.2f\n", g.run_speed);
     fprintf(f, "run_speed_combat_default = %d\n", g.run_speed_combat_default);  // [XCDE] GitHub #365
+    fprintf(f, "climb_speed = %.2f\n", g.climb_speed);  // [XCDE] GitHub #402
+    fprintf(f, "cheats_enabled = %d\n", g.cheats.cheats_enabled);  // [XCDE] master switch (off = original game, no active cheats)
     // [XCDE] Monado II cheats: out-of-range multipliers are written as 1.00x, as the game does (settings_ini.c)
 #define SAVE_CHEAT(name, minimum) fprintf(f, "cheat_" #name " = %d\ncheat_" #name "_percent = %d\n", \
         g.cheats.cheat_##name, xcde_cheat_percent_bound(g.cheats.cheat_##name##_percent, minimum));
@@ -1000,12 +789,16 @@ static bool save() {
 #undef SAVE_CHEAT
     fprintf(f, "cheat_no_fall_damage = %d\n", g.cheats.cheat_no_fall_damage);
     fprintf(f, "cheat_high_jump = %d\n", g.cheats.cheat_high_jump);  // [XCDE] T276: jump height x8
+    fprintf(f, "cheat_mine_no_delay = %d\n", g.cheats.cheat_mine_no_delay);  // [XCDE] GH-401
+    fprintf(f, "cheat_chest_tier = %d\n", g.cheats.cheat_chest_tier);  // [XCDE] GH-392
     fprintf(f, "camera_follow_jump = %d\n", g.cheats.camera_follow_jump);  // [XCDE] T276: camera follows jumps
     fprintf(f, "auto_loot_enemy_drops = %d\n", g.cheats.auto_loot_enemy_drops);  // [XCDE] GH-368
     fprintf(f, "suppress_loot_notifications = %d\n", g.cheats.suppress_loot_notifications);  // [XCDE] GH-368
     fprintf(f, "overflow_inventory_stash = %d\n", g.cheats.overflow_inventory_stash);  // [XCDE] GH-379
-    fprintf(f, "volume = %d\naudio_channels = %s\naudio_device = %s\nmute_unfocused = %d\nbg_fps = %d\nmovie_audio = %d\nlanguage = %s\n",
-            g.volume, audio_out_ini[audio_out_valid(g.audio_channels)], g.audio_device, g.mute_unfocused, g.bg_fps, g.movie_audio, k_lang_ini[g.lang]);
+    fprintf(f, "volume = %d\naudio_channels = %s\naudio_device = %s\nmute_unfocused = %d\nbg_fps = %d\nmovie_audio = %d\nbattle_overworld_subtitles = %d\nlanguage = %s\n",
+            g.volume, audio_out_ini[audio_out_valid(g.audio_channels)], g.audio_device, g.mute_unfocused, g.bg_fps, g.movie_audio, g.battle_overworld_subtitles, k_lang_ini[g.lang]);
+    fprintf(f, "language2 = %s\n", k_lang_ini[g.lang2 >= 0 && g.lang2 < 10 ? g.lang2 : 0]);
+    fprintf(f, "textswap = %d\ntextswap_notify = %d\n", g.textswap ? 1 : 0, g.textswap_notify ? 1 : 0);
     fprintf(f, "hotkey_menu = %s\nmenu_pad_combo = %d\nhotkey_party = %s\nhotkey_screenshot = %s\nhotkey_hud_config = %s\nhotkey_hud = %s\n",
             xcde_hotkey_ini(g.hotkey_menu, XCDE_KEY_F1), g.menu_pad_combo,
             xcde_hotkey_ini(g.hotkey_party, XCDE_KEY_F2),
@@ -1028,6 +821,7 @@ static bool save() {
     fprintf(f, "button_icons = %s\nmod_%s = %d\nmod_%s = %d\nmod_icons_keyboard = %d\n", k_icon_ini[g.icons], k_icon_mod[0], ic == 2,
             k_icon_mod[1], ic == 3, ic == 4);
     for (int i = 0; i < NPAD; i++) fprintf(f, "bind_pad_%s = %s\n", k_ini[i], k_pad_ini[g.pad[i]]);
+    for (int i = 0; i < NPAD; i++) fprintf(f, "bind_pads_%s = %s\n", k_ini[i], xcde_pad_name(g.pad[i], k_pad_ini));
     fprintf(f, "bind_layout = 2\n");
     for (int i = 0; i < NACT; i++) {
         fprintf(f, "bind_key_%s = %s\n", k_ini[i], key_ini_name(g.key[i]));
@@ -1040,7 +834,7 @@ static bool save() {
     }
     fprintf(f, "mouse_look = %d\nmouse_sens = %d\nmouse_invert = %d\n", g.mouse_look, g.mouse_sens, g.mouse_invert);
     fprintf(f, "stick_deadzone = %d\nrumble = %d\n", g.stick_deadzone, g.rumble);
-    fprintf(f, "launcher_lang = %s\n", g.ui_lang ? "en" : "es");
+    fprintf(f, "launcher_lang = %s\n", xcde_ui_lang_code(g.ui_lang));
     if (g.game_dump[0]) fprintf(f, "game_dump = %s\n", g.game_dump);
     fprintf(f, "gamebuild_in_dump = %d\n", g.gamebuild_in_dump ? 1 : 0);
     if (xcde_ini_commit(f, tmp, settings_path.c_str()) == 0) return false;
@@ -1160,8 +954,7 @@ static void dump_poll() {
     SDL_PathInfo pi;
     if (!SDL_GetPathInfo((chosen + "/exefs/main").c_str(), &pi) || !SDL_GetPathInfo((chosen + "/romfs").c_str(), &pi) ||
         pi.type != SDL_PATHTYPE_DIRECTORY) {
-        g_status = g.ui_lang ? "Not a dump: choose the folder that contains exefs/main and romfs/." :
-                               "No es un volcado: elige la carpeta que contiene exefs/main y romfs/.";
+        g_status = T("Not a dump: choose the folder that contains exefs/main and romfs/.");
         return;
     }
     snprintf(g.game_dump, sizeof g.game_dump, "%s", chosen.c_str());
@@ -1177,7 +970,7 @@ static void dump_poll() {
     g_mismatch_desc[0] = 0;
     check_game_version();  // [XCDE] GitHub #18: the version check again, for the new files
     pc_forget();  // [XCDE] T282: other game files: the precompiled shader cache is not known to be current any more
-    g_status = g.ui_lang ? "Game dump selected and saved to xcde.ini." : "Volcado del juego seleccionado y guardado en xcde.ini.";
+    g_status = T("Game dump selected and saved to xcde.ini.");
 }
 
 static void launch_game_process() {
@@ -1205,23 +998,23 @@ static void launch_game_process() {
     std::wstring wexe = WPath(exe), wcmd = W(cmd);
     BOOL ok = CreateProcessW(wexe.c_str(), wcmd.data(), NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, WPath(g_root).c_str(), &si, &pi);
     if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-    if (!ok) { g_status = std::string(T("No se pudo iniciar el juego (error ")) + exe + ", " + std::to_string(GetLastError()) + ")"; return; }
+    if (!ok) { g_status = std::string(T("Could not start the game (error ")) + exe + ", " + std::to_string(GetLastError()) + ")"; return; }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-    g_status = T("Juego iniciado. Registro: build/last_game.log");
+    g_status = T("Game started. Log: build/last_game.log");
     g_launched_ok = true;
 #else
     std::string exe = game_exe(), log = path("build/last_game.log");
     xcde_utf8_rename(log.c_str(), path("build/last_game.prev.log").c_str());  // [XCDE] T260: keep the previous run's log
     pid_t pid = spawn_logged({exe, dump_arg}, log, false);
-    if (!pid) { g_status = std::string(T("No se pudo iniciar el juego (error ")) + exe + ", " + strerror(errno) + ")"; return; }
-    g_status = T("Juego iniciado. Registro: build/last_game.log");
+    if (!pid) { g_status = std::string(T("Could not start the game (error ")) + exe + ", " + strerror(errno) + ")"; return; }
+    g_status = T("Game started. Log: build/last_game.log");
     g_launched_ok = true;
 #endif
 }
 
 static void launch() {
-    if (!save()) { g_status = T("No se pudieron guardar los ajustes"); return; }
+    if (!save()) { g_status = T("Could not save the settings"); return; }
     launch_game_process();
 }
 
@@ -1373,11 +1166,11 @@ static bool pc_running() {
 }
 static const char *pc_idle_text(int status) {
     switch (status) {
-    case PC_STATUS_CURRENT: return T("Listo. Guardado: save/   Ajustes: xcde.ini");
-    case PC_STATUS_UNREADABLE: return T("No se pudieron leer los archivos del juego; se omitió la precompilación de shaders.");
-    case PC_STATUS_DISABLED: return T("La persistencia de SPIR-V está desactivada (LARECOMP_VK_NO_SPIRV_CACHE): la precompilación no se aplica y el juego compila los shaders al jugar.");
-    case PC_STATUS_UNKNOWN: return T("No se pudo verificar la caché de shaders. JUGAR reintenta; el juego puede compilarlos según los necesita.");
-    default: return T("Listo. La primera vez, JUGAR prepara los shaders antes (unos minutos)");
+    case PC_STATUS_CURRENT: return T("Ready. Saves: save/   Settings: xcde.ini");
+    case PC_STATUS_UNREADABLE: return T("The game files could not be read, so shader precompilation was skipped.");
+    case PC_STATUS_DISABLED: return T("SPIR-V persistence is disabled (LARECOMP_VK_NO_SPIRV_CACHE): precompilation does not apply and the game compiles shaders while you play.");
+    case PC_STATUS_UNKNOWN: return T("Could not verify the shader cache. PLAY retries; the game can compile shaders as it reaches them.");
+    default: return T("Ready. The first time, PLAY prepares the shaders first (a few minutes)");
     }
 }
 
@@ -1440,7 +1233,7 @@ static bool pc_start(bool then_play, bool fresh = false) {
       spawn_err = GetLastError(); }  // (PcForce's destructor calls SetEnvironmentVariableW and may replace the error)
     if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
     if (!ok) {
-        g_status = std::string(T("No se pudo iniciar la precompilación (error ")) + std::to_string(spawn_err) + ")";
+        g_status = std::string(T("Could not start the precompilation (error ")) + std::to_string(spawn_err) + ")";
         g_pc_then_play = then_play;
         if (then_play) g_pc_play_now = true;  // (a failed optional preparation must not strand PLAY)
         return false;
@@ -1449,8 +1242,8 @@ static bool pc_start(bool then_play, bool fresh = false) {
     g_pc_proc = pi.hProcess;
     g_pc_then_play = then_play;
     g_pc_frac = 0;
-    g_pc_text = T("Buscando shaders en los archivos del juego...");
-    g_status = then_play ? T("Preparando shaders antes de la primera partida (solo esta vez)") : T("Precompilando shaders");
+    g_pc_text = T("Looking for shaders in the game files...");
+    g_status = then_play ? T("Preparing shaders before the first game (only this time)") : T("Precompiling shaders");
 #else
     SDL_CreateDirectory(path("cache").c_str());
     xcde_utf8_remove(path("cache/precompile_progress.txt").c_str());
@@ -1460,7 +1253,7 @@ static bool pc_start(bool then_play, bool fresh = false) {
       pid = spawn_logged({game_exe(), "--precompile", dump_arg}, path("build/last_precompile.log"), true);
       spawn_err = errno; }  // (PcForce's destructor calls setenv/unsetenv and may replace the error)
     if (!pid) {
-        g_status = std::string(T("No se pudo iniciar la precompilación (error ")) + strerror(spawn_err) + ")";
+        g_status = std::string(T("Could not start the precompilation (error ")) + strerror(spawn_err) + ")";
         g_pc_then_play = then_play;
         if (then_play) g_pc_play_now = true;
         return false;
@@ -1468,8 +1261,8 @@ static bool pc_start(bool then_play, bool fresh = false) {
     g_pc_proc = pid;
     g_pc_then_play = then_play;
     g_pc_frac = 0;
-    g_pc_text = T("Buscando shaders en los archivos del juego...");
-    g_status = then_play ? T("Preparando shaders antes de la primera partida (solo esta vez)") : T("Precompilando shaders");
+    g_pc_text = T("Looking for shaders in the game files...");
+    g_status = then_play ? T("Preparing shaders before the first game (only this time)") : T("Precompiling shaders");
 #endif
     g_pc_play_now = false;
     return true;
@@ -1523,17 +1316,17 @@ static void pc_poll() {
             g_pc_frac = frac > 1.0f ? 1.0f : frac < 0.0f ? 0.0f : frac;
             if (!strcmp(phase, "done")) {
                 g_pc_frac = 1.0f;
-                g_pc_text = T("Shaders precompilados");
+                g_pc_text = T("Shaders precompiled");
             } else {
-                const char *name = !strcmp(phase, "scan") ? T("Buscando shaders en los archivos del juego")
-                                 : !strcmp(phase, "build") ? T("Compilando los programas de shaders")
-                                 : !strcmp(phase, "seed") ? T("Variantes conocidas (semilla)")
-                                 : T("Pipelines completos (optimizados)");
+                const char *name = !strcmp(phase, "scan") ? T("Scanning the game files for shaders")
+                                 : !strcmp(phase, "build") ? T("Building the shader programs")
+                                 : !strcmp(phase, "seed") ? T("Known variants (seed)")
+                                 : T("Whole optimized pipelines");
                 int pass = !strcmp(phase, "scan") ? 1 : !strcmp(phase, "build") ? 2 : !strcmp(phase, "seed") ? 3 : 4;
                 Uint64 elapsed = SDL_GetTicks() - g_pc_t0;
                 int left_min = g_pc_frac > 0.02f ? (int)((float)elapsed / 60000.0f * (1.0f - g_pc_frac) / g_pc_frac + 0.5f) : 0;
                 char t[256];
-                snprintf(t, sizeof t, T("Fase %d de 4 · %s · %llu de %llu · quedan ~%d min"), pass, name, pd, pt, left_min);
+                snprintf(t, sizeof t, T("Pass %d of 4 · %s · %llu of %llu · ~%d min left"), pass, name, pd, pt, left_min);
                 g_pc_text = t;
             }
         }
@@ -1563,7 +1356,7 @@ static void pc_poll() {
         retries++;
         bool then_play = g_pc_then_play;
         if (pc_start(then_play)) {
-            g_status = std::string(T("El controlador gráfico falló en un shader: se salta y se sigue (intento ")) + std::to_string(retries + 1) + ")";
+            g_status = std::string(T("The graphics driver failed on a shader: it is skipped (attempt ")) + std::to_string(retries + 1) + ")";
             return;
         }
         retries = 0;
@@ -1572,7 +1365,7 @@ static void pc_poll() {
     retries = 0;
     if (code == 0 && (status == PC_STATUS_UNKNOWN || status == PC_STATUS_UNREADABLE || status == PC_STATUS_DISABLED))
         g_status = pc_idle_text(status);
-    else g_status = verified ? T("Shaders precompilados") : T("La precompilación falló (registro: build/last_precompile.log)");
+    else g_status = verified ? T("Shaders precompiled") : T("Precompilation failed (log: build/last_precompile.log)");
     if (g_pc_then_play) g_pc_play_now = true;
 }
 
@@ -1602,14 +1395,14 @@ static float g_gc_f0 = -1, g_gc_eta = -1;
 static std::string gc_eta_text(Uint64 now, float frac) {
     if (g_gc_f0 < 0) { g_gc_t0 = now; g_gc_f0 = frac; }
     float seconds = (float)(now - g_gc_t0) / 1000.0f, moved = frac - g_gc_f0;
-    if (seconds < 8 || moved < 0.02f) return g.ui_lang ? "estimating time left" : "calculando el tiempo restante";
+    if (seconds < 8 || moved < 0.02f) return T("estimating time left");
     float eta = seconds * (1.0f - frac) / moved;
     g_gc_eta = g_gc_eta < 0 || eta < g_gc_eta ? eta : g_gc_eta * 0.9f + eta * 0.1f;
     int left = (int)(g_gc_eta + 0.5f);
     char t[64];
-    if (left < 60) snprintf(t, sizeof t, "%s", g.ui_lang ? "less than a minute left" : "menos de un minuto");
-    else if (left < 120) snprintf(t, sizeof t, "%s", g.ui_lang ? "about 1 minute left" : "1 minuto aprox.");
-    else snprintf(t, sizeof t, g.ui_lang ? "about %d minutes left" : "%d minutos aprox.", (left + 30) / 60);
+    if (left < 60) snprintf(t, sizeof t, "%s", T("less than a minute left"));
+    else if (left < 120) snprintf(t, sizeof t, "%s", T("about 1 minute left"));
+    else snprintf(t, sizeof t, T("about %d minutes left"), (left + 30) / 60);
     return t;
 }
 static std::string gc_dir() {  // the packaged builder and its resources (read-only)
@@ -1672,8 +1465,9 @@ static bool gc_start(bool then_play) {
     std::string tool = gc_dir() + "/" GC_TOOL;
     SDL_PathInfo pi;
     if (!SDL_GetPathInfo(tool.c_str(), &pi)) {
-        g_status = g.ui_lang ? "The package is incomplete: build/gamebuild/" GC_TOOL " is missing." :
-                               "El paquete está incompleto: falta build/gamebuild/" GC_TOOL ".";
+        char status[160];
+        snprintf(status, sizeof status, T("The package is incomplete: build/gamebuild/%s is missing."), GC_TOOL);
+        g_status = status;
         return false;
     }
     std::string root = effective_dump_dir(), out = gc_out_dir(), log = path("build/last_gamebuild.log");
@@ -1707,7 +1501,7 @@ static bool gc_start(bool then_play) {
     if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
     if (!ok) {
         if (job) CloseHandle(job);
-        g_status = std::string(g.ui_lang ? "Could not start the game code build (error " : "No se pudo preparar el código del juego (error ") + std::to_string(err) + ")";
+        g_status = std::string(T("Could not start the game code build (error ")) + std::to_string(err) + ")";
         return false;
     }
     if (job && !AssignProcessToJobObject(job, pi2.hProcess)) {
@@ -1720,15 +1514,14 @@ static bool gc_start(bool then_play) {
     g_gc_job = job;
 #else
     pid_t pid = spawn_logged({tool, "--root", root, "--out", out, "--resources", gc_dir()}, log, true);
-    if (!pid) { g_status = std::string(g.ui_lang ? "Could not start the game code build (" : "No se pudo preparar el código del juego (") + strerror(errno) + ")"; return false; }
+    if (!pid) { g_status = std::string(T("Could not start the game code build (")) + strerror(errno) + ")"; return false; }
     g_gc_proc = pid;
 #endif
     g_gc_then_play = then_play;
     g_gc_frac = 0;
     g_gc_f0 = g_gc_eta = -1;
-    g_gc_text = g.ui_lang ? "Reading the game files..." : "Leyendo los archivos del juego...";
-    g_status = g.ui_lang ? "Preparing the game code from your game files (only once, a few minutes)" :
-                           "Preparando el código del juego desde tus archivos (solo una vez, unos minutos)";
+    g_gc_text = T("Reading the game files...");
+    g_status = T("Preparing the game code from your game files (only once, a few minutes)");
     return true;
 }
 static void gc_stop() {  // (closing the launcher: the builder keeps what it compiled and continues next time)
@@ -1771,9 +1564,9 @@ static void gc_poll() {
             bool timed = overall >= 0;
             g_gc_frac = timed ? overall : (step + (float)done / (float)total) / 3.0f;
             char t[224];
-            if (step == 0) snprintf(t, sizeof t, g.ui_lang ? "Reading the game code: %llu of %llu" : "Leyendo el código del juego: %llu de %llu", done, total);
-            else if (step == 1) snprintf(t, sizeof t, g.ui_lang ? "Compiling the game code: %llu of %llu files" : "Compilando el código del juego: %llu de %llu archivos", done, total);
-            else snprintf(t, sizeof t, "%s", g.ui_lang ? "Linking the game code..." : "Enlazando el código del juego...");
+            if (step == 0) snprintf(t, sizeof t, T("Reading the game code: %llu of %llu"), done, total);
+            else if (step == 1) snprintf(t, sizeof t, T("Compiling the game code: %llu of %llu files"), done, total);
+            else snprintf(t, sizeof t, "%s", T("Linking the game code..."));
             g_gc_text = t;
             if (timed && step < 2) g_gc_text += " (" + gc_eta_text(now, g_gc_frac) + ")";
         }
@@ -1796,7 +1589,7 @@ static void gc_poll() {
     bool ok = code == 0 && gc_ready();
     if (ok) {
         pc_forget();  // [XCDE] T282: the builder may have just made build/xcde.exe: ask it again (it is the precompile's)
-        g_status = g.ui_lang ? "Game code ready." : "Código del juego listo.";
+        g_status = T("Game code ready.");
         if (g_gc_then_play) g_gc_play_now = true;
         return;
     }
@@ -1804,28 +1597,26 @@ static void gc_poll() {
     // clue to what happened: it goes on the status line and at the end of build/last_gamebuild.log.
     char why[200];
 #ifdef _WIN32
-    const char *what = code == 1 ? (g.ui_lang ? "the builder reported an error" : "el constructor informó de un error")
-                     : code == 0xC0000409 ? (g.ui_lang ? "stopped by Windows: a security mitigation (Exploit protection, antivirus) or a stack check"
-                                                       : "detenido por Windows: una protección (Exploit protection, antivirus) o una comprobación de pila")
-                     : code == 0xC0000005 ? (g.ui_lang ? "crashed: access violation" : "se cerró: violación de acceso")
-                     : code == 0xC00000FD ? (g.ui_lang ? "crashed: stack overflow" : "se cerró: desbordamiento de pila")
-                     : code == 0xC000001D ? (g.ui_lang ? "crashed: illegal instruction" : "se cerró: instrucción no válida")
-                     : code == 0 ? (g.ui_lang ? "finished, but the library is missing or from another version"
-                                              : "terminó, pero la biblioteca falta o es de otra versión")
-                     : (g.ui_lang ? "ended unexpectedly" : "terminó de forma inesperada");
+    const char *what = code == 1 ? (T("the builder reported an error"))
+                     : code == 0xC0000409 ? (T("stopped by Windows: a security mitigation (Exploit protection, antivirus) or a stack check"))
+                     : code == 0xC0000005 ? (T("crashed: access violation"))
+                     : code == 0xC00000FD ? (T("crashed: stack overflow"))
+                     : code == 0xC000001D ? (T("crashed: illegal instruction"))
+                     : code == 0 ? (T("finished, but the library is missing or from another version"))
+                     : (T("ended unexpectedly"));
     snprintf(why, sizeof why, "exit 0x%08lX, %s", (unsigned long)code, what);
 #else
-    if (WIFSIGNALED(st)) snprintf(why, sizeof why, "%s %d (%s)", g.ui_lang ? "killed by signal" : "terminado por la señal",
+    if (WIFSIGNALED(st)) snprintf(why, sizeof why, "%s %d (%s)", T("killed by signal"),
                                   WTERMSIG(st), strsignal(WTERMSIG(st)));
-    else snprintf(why, sizeof why, "exit %d%s", code, code == 1 ? (g.ui_lang ? ", the builder reported an error" : ", el constructor informó de un error")
-                  : code == 0 ? (g.ui_lang ? ", but the library is missing or from another version" : ", pero la biblioteca falta o es de otra versión") : "");
+    else snprintf(why, sizeof why, "exit %d%s", code, code == 1 ? (T(", the builder reported an error"))
+                  : code == 0 ? (T(", but the library is missing or from another version")) : "");
 #endif
     if (FILE *lf = xcde_utf8_fopen(path("build/last_gamebuild.log").c_str(), "a")) {
         fprintf(lf, "\n[launcher] game code build failed: %s\n", why);
         fclose(lf);
     }
-    g_status = std::string(g.ui_lang ? "Preparing the game code failed (" : "Falló la preparación del código del juego (") + why +
-               (g.ui_lang ? "; log: build/last_gamebuild.log)" : "; registro: build/last_gamebuild.log)");
+    g_status = std::string(T("Preparing the game code failed (")) + why +
+               (T("; log: build/last_gamebuild.log)"));
 }
 
 // ------------------------------------------------------------------ FSR 4
@@ -1836,13 +1627,9 @@ static void fp_stop() {}
 static void fp_poll() {}
 static void fp_section() {
 #ifdef _WIN32
-    ImGui::TextDisabled("%s", g.ui_lang ?
-        "FSR 4 (AMD FidelityFX SDK 2.4.0): bundled (RDNA 2/3/4, Van Gogh, Strix Point)." :
-        "FSR 4 (AMD FidelityFX SDK 2.4.0): incluido (RDNA 2/3/4, Van Gogh, Strix Point).");
+    ImGui::TextDisabled("%s", T("FSR 4 (AMD FidelityFX SDK 2.4.0): bundled (RDNA 2/3/4, Van Gogh, Strix Point)."));
 #else
-    ImGui::TextDisabled("%s", g.ui_lang ?
-        "FSR 4 (fsr4up-vk): bundled (FP8 on RDNA 4; FSR 4 Lite on RDNA 2/3 & Intel Arc)." :
-        "FSR 4 (fsr4up-vk): incluido (FP8 en RDNA 4; FSR 4 Lite en RDNA 2/3 e Intel Arc).");
+    ImGui::TextDisabled("%s", T("FSR 4 (fsr4up-vk): bundled (FP8 on RDNA 4; FSR 4 Lite on RDNA 2/3 & Intel Arc)."));
 #endif
 }
 
@@ -2099,26 +1886,26 @@ static void upd_notes_popup() {
     ImGui::SetNextWindowSize(ImVec2(680 * g_scale, 480 * g_scale), ImGuiCond_Appearing);
     if (!ImGui::BeginPopupModal("##update_notes", NULL, ImGuiWindowFlags_NoSavedSettings)) return;
     ImGui::TextColored(monado_teal(), "%s", upd_latin1(g_upd_rel.title.empty() ? g_upd_rel.tag : g_upd_rel.title).c_str());
-    ImGui::TextDisabled(g.ui_lang ? "Version %s - you have %s" : "Versión %s - tienes la %s",
+    ImGui::TextDisabled(T("Version %s - you have %s"),
                         upd_display(g_upd_rel.tag).c_str(), upd_display(MONADO_VERSION).c_str());
     ImGui::Separator();
     static std::string shown_tag, notes;
     if (shown_tag != g_upd_rel.tag) { shown_tag = g_upd_rel.tag; notes = upd_plain_notes(g_upd_rel.notes, 12000); }
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));  // (not the banner's colour, which is pushed around it)
     ImGui::BeginChild("notes", ImVec2(0, -ImGui::GetFrameHeightWithSpacing() * 1.4f), ImGuiChildFlags_Borders);
-    ImGui::TextWrapped("%s", notes.empty() ? (g.ui_lang ? "(this release has no notes)" : "(esta versión no tiene notas)")
+    ImGui::TextWrapped("%s", notes.empty() ? (T("(this release has no notes)"))
                                            : notes.c_str());
     ImGui::EndChild();
     ImGui::PopStyleColor();
     if (!g_upd_rel.asset_url.empty()) {
-        if (ImGui::Button(g.ui_lang ? "Download" : "Descargar")) open_url(g_upd_rel.asset_url);
+        if (ImGui::Button(T("Download"))) open_url(g_upd_rel.asset_url);
         ImGui::SetItemTooltip("%s (%s)", g_upd_rel.asset_name.c_str(), upd_size_text(g_upd_rel.asset_size).c_str());
         ImGui::SameLine();
     }
-    if (ImGui::Button(g.ui_lang ? "Open release page" : "Abrir la página de la versión"))
+    if (ImGui::Button(T("Open release page")))
         open_url(g_upd_rel.page.empty() ? upd_releases_page() : g_upd_rel.page);
     ImGui::SameLine();
-    if (ImGui::Button(g.ui_lang ? "Close" : "Cerrar")) ImGui::CloseCurrentPopup();
+    if (ImGui::Button(T("Close"))) ImGui::CloseCurrentPopup();
     ImGui::EndPopup();
 }
 // (under the header, every frame) the banner for a newer release
@@ -2129,28 +1916,24 @@ static void upd_banner() {
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.08f, 0.22f, 0.24f, 1));
         ImGui::BeginChild("update_banner", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
         ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(monado_teal(), g.ui_lang ? "Monado %s is available" : "Monado %s ya está disponible",
+        ImGui::TextColored(monado_teal(), T("Monado %s is available"),
                            upd_display(g_upd_rel.tag).c_str());
         ImGui::SameLine();
-        ImGui::TextDisabled(g.ui_lang ? "(you have %s)" : "(tienes la %s)", upd_display(MONADO_VERSION).c_str());
+        ImGui::TextDisabled(T("(you have %s)"), upd_display(MONADO_VERSION).c_str());
         ImGui::SameLine();
-        if (ImGui::Button(g.ui_lang ? "What's new" : "Novedades")) ImGui::OpenPopup("##update_notes");
+        if (ImGui::Button(T("What's new"))) ImGui::OpenPopup("##update_notes");
         ImGui::SameLine();
-        if (ImGui::Button(g.ui_lang ? "Download" : "Descargar"))
+        if (ImGui::Button(T("Download")))
             open_url(!g_upd_rel.asset_url.empty() ? g_upd_rel.asset_url : g_upd_rel.page.empty() ? upd_releases_page() : g_upd_rel.page);
-        ImGui::SetItemTooltip("%s", g.ui_lang ?
-            "Opens the download in your browser. To update, extract the new package (or replace the AppImage); keep your\n"
-            "save/ folder and xcde.ini. The game code is built again from your dump on the first start." :
-            "Abre la descarga en el navegador. Para actualizar, extrae el paquete nuevo (o sustituye el AppImage);\n"
-            "conserva la carpeta save/ y xcde.ini. El código del juego se vuelve a preparar desde tu volcado al iniciar.");
+        ImGui::SetItemTooltip("%s", T("Opens the download in your browser. To update, extract the new package (or replace the AppImage); keep your\nsave/ folder and xcde.ini. The game code is built again from your dump on the first start."));
         ImGui::SameLine();
-        if (ImGui::Button(g.ui_lang ? "Skip this version" : "Omitir esta versión")) {
+        if (ImGui::Button(T("Skip this version"))) {
             g_upd_skip = upd_plain(g_upd_rel.tag);
             upd_save();
             g_upd_banner_closed = true;
         }
         ImGui::SameLine();
-        if (ImGui::Button(g.ui_lang ? "Later" : "Más tarde")) g_upd_banner_closed = true;
+        if (ImGui::Button(T("Later"))) g_upd_banner_closed = true;
         upd_notes_popup();
         ImGui::EndChild();
         ImGui::PopStyleColor();
@@ -2158,36 +1941,34 @@ static void upd_banner() {
 }
 // (Home tab) the version, the startup setting and a manual check
 static void upd_section() {
-    ImGui::SeparatorText(g.ui_lang ? "Updates" : "Actualizaciones");
-    ImGui::TextDisabled(g.ui_lang ? "This version: %s" : "Esta versión: %s", upd_display(MONADO_VERSION).c_str());
-    if (ImGui::Checkbox(g.ui_lang ? "Check for updates when the launcher starts" : "Buscar actualizaciones al abrir el launcher",
+    ImGui::SeparatorText(T("Updates"));
+    ImGui::TextDisabled(T("This version: %s"), upd_display(MONADO_VERSION).c_str());
+    if (ImGui::Checkbox(T("Check for updates when the launcher starts"),
                         &g_upd_auto)) upd_save();
-    ImGui::SetItemTooltip("%s", g.ui_lang ? "Asks GitHub for the latest release (" MONADO_UPDATE_REPO "). Nothing is installed by itself." :
-                                            "Pregunta a GitHub por la última versión (" MONADO_UPDATE_REPO "). No se instala nada solo.");
+    ImGui::SetItemTooltip(T("Asks GitHub for the latest release (%s). Nothing is installed by itself."), MONADO_UPDATE_REPO);
     ImGui::BeginDisabled(g_upd_state == UPD_RUNNING);
-    if (ImGui::Button(g_upd_state == UPD_RUNNING ? (g.ui_lang ? "Checking..." : "Buscando...") :
-                      (g.ui_lang ? "Check for updates" : "Buscar actualizaciones"))) upd_start(true);
+    if (ImGui::Button(g_upd_state == UPD_RUNNING ? (T("Checking...")) :
+                      (T("Check for updates")))) upd_start(true);
     ImGui::EndDisabled();
     ImGui::SameLine();
-    if (ImGui::Button(g.ui_lang ? "Releases page" : "Página de versiones")) open_url(upd_releases_page());
+    if (ImGui::Button(T("Releases page"))) open_url(upd_releases_page());
     switch (g_upd_state) {
     case UPD_NEWER:
-        ImGui::TextColored(monado_teal(), g.ui_lang ? "Monado %s is available." : "Monado %s ya está disponible.",
+        ImGui::TextColored(monado_teal(), T("Monado %s is available."),
                            upd_plain(g_upd_rel.tag).c_str());
         ImGui::SameLine();
-        if (ImGui::SmallButton(g.ui_lang ? "Show" : "Ver")) { g_upd_manual = true; g_upd_banner_closed = false; }
+        if (ImGui::SmallButton(T("Show"))) { g_upd_manual = true; g_upd_banner_closed = false; }
         break;
     case UPD_CURRENT:
         if (upd_is_release_build())
-            ImGui::TextWrapped(g.ui_lang ? "You have the latest version (%s)." : "Tienes la última versión (%s).",
+            ImGui::TextWrapped(T("You have the latest version (%s)."),
                                upd_plain(g_upd_rel.tag).c_str());
         else
-            ImGui::TextWrapped(g.ui_lang ? "The latest release is %s (this is a development build)." :
-                               "La última versión publicada es la %s (este es un build de desarrollo).",
+            ImGui::TextWrapped(T("The latest release is %s (this is a development build)."),
                                upd_plain(g_upd_rel.tag).c_str());
         break;
     case UPD_FAILED:
-        ImGui::TextWrapped(g.ui_lang ? "Could not check for updates: %s" : "No se pudo buscar actualizaciones: %s",
+        ImGui::TextWrapped(T("Could not check for updates: %s"),
                            g_upd_error.c_str());
         break;
     default: break;
@@ -2201,60 +1982,52 @@ static char gpu_error[512];
 static void ensure_adapters() { if (!probed) { adapters=xcde_gpu_scan(&adapter_count,gpu_error,sizeof gpu_error); probed=true; } }
 static void tab_home() {
     ensure_adapters();
-    ImGui::SeparatorText(g.ui_lang ? "Ready to play" : "Preparar partida");
+    ImGui::SeparatorText(T("Ready to play"));
     const XcdeGpuInfo *gpu=xcde_gpu_preference(adapters,adapter_count,g.gpu_uuid,g.gpu_index);
-    ImGui::TextDisabled("%s",g.ui_lang ? "Selected graphics adapter" : "Adaptador gráfico seleccionado");
-    ImGui::TextWrapped("%s",gpu ? gpu->name : (g.ui_lang ? "No compatible adapter detected" : "Sin adaptador compatible detectado"));
+    ImGui::TextDisabled("%s",T("Selected graphics adapter"));
+    ImGui::TextWrapped("%s",gpu ? gpu->name : (T("No compatible adapter detected")));
     if (*gpu_error) ImGui::TextWrapped("%s",gpu_error);
     ImGui::Spacing();
-    Settings v=quality_settings(); monado_quality_controls(&v,g.ui_lang!=0); quality_from_settings(v);
+    Settings v=quality_settings(); monado_quality_controls(&v,g.ui_lang); quality_from_settings(v);
     ImGui::Spacing();
-    ImGui::TextWrapped("%s",g.ui_lang ? "For modest hardware, start with Potato and a 30 FPS target. Quality and frame rate are independent." :
-        "En equipos modestos, empieza con Patata y un objetivo de 30 FPS. La calidad y los FPS se eligen por separado.");
-    ImGui::SeparatorText(g.ui_lang ? "Shader preparation" : "Preparación de shaders");
+    ImGui::TextWrapped("%s",T("For modest hardware, start with Potato and a 30 FPS target. Quality and frame rate are independent."));
+    ImGui::SeparatorText(T("Shader preparation"));
     int pc = pc_status();  // (memoized; UNKNOWN retries after a short backoff only when the probe was quick)
     if (pc == PC_STATUS_CURRENT)
-        ImGui::TextWrapped("%s", g.ui_lang ? "Prepared for this build and these game files. New areas can still need additional variants." :
-            "Preparados para este build y estos archivos del juego. Algunas zonas aún pueden necesitar variantes adicionales.");
+        ImGui::TextWrapped("%s", T("Prepared for this build and these game files. New areas can still need additional variants."));
     else if (pc == PC_STATUS_UNREADABLE)
-        ImGui::TextWrapped("%s", T("No se pudieron leer los archivos del juego; se omitió la precompilación de shaders."));
+        ImGui::TextWrapped("%s", T("The game files could not be read, so shader precompilation was skipped."));
     else if (pc == PC_STATUS_DISABLED)
         ImGui::TextWrapped("%s", pc_idle_text(pc));
     else if (pc == PC_STATUS_UNKNOWN)
-        ImGui::TextWrapped("%s", T("No se pudo verificar la caché de shaders. JUGAR reintenta; el juego puede compilarlos según los necesita."));
+        ImGui::TextWrapped("%s", T("Could not verify the shader cache. PLAY retries; the game can compile shaders as it reaches them."));
     else
-        ImGui::TextWrapped("%s", g.ui_lang ? "Play prepares the shader cache first. Progress can be resumed." :
-            "Jugar prepara primero la cache de shaders. El progreso se puede retomar.");
+        ImGui::TextWrapped("%s", T("Play prepares the shader cache first. Progress can be resumed."));
     {
         const bool gc_ok = gc_ready();
         bool skip_ui = gc_ok ? g.skip_launcher : false;
-        ImGui::SeparatorText(g.ui_lang ? "Startup" : "Inicio");
+        ImGui::SeparatorText(T("Startup"));
         ImGui::BeginDisabled(!gc_ok);
-        if (ImGui::Checkbox(g.ui_lang ? "Skip launcher on startup" : "Omitir launcher al iniciar", &skip_ui))
+        if (ImGui::Checkbox(T("Skip launcher on startup"), &skip_ui))
             g.skip_launcher = skip_ui;
         ImGui::EndDisabled();
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_ForTooltip))
             ImGui::SetTooltip("%s", !gc_ok
-                ? (g.ui_lang ? "Build the game code first (click Play once) before enabling this option."
-                             : "Prepara primero el código del juego (pulsa Jugar una vez) antes de activar esta opción.")
-                : (g.ui_lang ? "Starts the game directly on launch instead of opening the launcher.\nTo open the launcher again, untick this option in the in-game F1 menu (Start + Select on gamepad) and click Apply, or launch with --launcher."
-                             : "Inicia el juego directamente al abrir en lugar de mostrar el launcher.\nPara volver a abrir el launcher, desmarca esta opción en el menú F1 del juego (Start + Select en mando) y pulsa Aplicar, o inicia con --launcher."));
+                ? (T("Build the game code first (click Play once) before enabling this option."))
+                : (T("Starts the game directly on launch instead of opening the launcher.\nTo open the launcher again, untick this option in the in-game F1 menu (Start + Select on gamepad) and click Apply, or launch with --launcher.")));
     }
-    ImGui::SeparatorText(g.ui_lang ? "Game files" : "Archivos del juego");
+    ImGui::SeparatorText(T("Game files"));
     {
         std::string shown_dump = g.game_dump[0] ? std::string(g.game_dump) : path("targets");
-        ImGui::TextDisabled("%s", g.ui_lang ? "Game dump path (remembered in xcde.ini)" : "Ruta del volcado (guardada en xcde.ini)");
+        ImGui::TextDisabled("%s", T("Game dump path (remembered in xcde.ini)"));
         ImGui::TextWrapped("%s", shown_dump.c_str());
         ImGui::BeginDisabled(gc_running());
-        if (ImGui::Checkbox(g.ui_lang ? "Store generated game code in dump folder (or next to .nup/.nsp)"
-                                      : "Guardar código del juego en la carpeta del volcado (o junto al .nup/.nsp)",
+        if (ImGui::Checkbox(T("Store generated game code in dump folder (or next to .nup/.nsp)"),
                             &g.gamebuild_in_dump)) {
             g_gc_auto = false;
         }
         ImGui::EndDisabled();
-        ImGui::SetItemTooltip("%s", g.ui_lang
-            ? "Places the generated gamebuild/ folder inside your dump folder (or next to your .nup/.nsp file) instead of the app data folder."
-            : "Guarda la carpeta generada gamebuild/ dentro de tu carpeta del volcado (o junto al archivo .nup/.nsp) en lugar de la carpeta de datos.");
+        ImGui::SetItemTooltip("%s", T("Places the generated gamebuild/ folder inside your dump folder (or next to your .nup/.nsp file) instead of the app data folder."));
     }
     upd_section();  // GitHub #119
 }
@@ -2310,19 +2083,18 @@ static void clear_shader_cache() {
 }
 
 static void tab_diagnostics() {
-    const bool en = g.ui_lang != 0;
-    if (ImGui::Button(T("Crear reporte"))) make_report();
-    ImGui::TextWrapped("%s",en ? "Includes configuration and logs; excludes saves and game files." : "Incluye configuración y registros; excluye partidas y archivos del juego.");
+    if (ImGui::Button(T("Create report"))) make_report();
+    ImGui::TextWrapped("%s",T("Includes configuration and logs; excludes saves and game files."));
 
-    ImGui::SeparatorText(en ? "Cache & Maintenance" : "Caché y mantenimiento");
+    ImGui::SeparatorText(T("Cache & Maintenance"));
     static uint64_t cache_bytes = 0;
     static bool cache_measured = false, confirm_clear = false, cache_cleared = false;
     static Uint64 confirm_at = 0;
     if (!cache_measured) { cache_bytes = dir_size_bytes(path("cache")); cache_measured = true; }
-    ImGui::Text(en ? "Shader / pipeline cache size: %.1f MiB" : "Tamaño de la caché de shaders / pipelines: %.1f MiB",
+    ImGui::Text(T("Shader / pipeline cache size: %.1f MiB"),
                 (double)cache_bytes / (1024.0 * 1024.0));
     ImGui::BeginDisabled(pc_running() || gc_running());
-    if (ImGui::Button(en ? "Clear shader cache" : "Limpiar caché de shaders")) {
+    if (ImGui::Button(T("Clear shader cache"))) {
         if (confirm_clear) {
             clear_shader_cache();
             cache_bytes = dir_size_bytes(path("cache"));
@@ -2336,26 +2108,24 @@ static void tab_diagnostics() {
     }
     ImGui::EndDisabled();
     if (confirm_clear && SDL_GetTicks() - confirm_at > 3000) confirm_clear = false;
-    if (confirm_clear) { ImGui::SameLine(); ImGui::TextColored(ImVec4(1, 0.75f, 0.25f, 1), "%s", en ? "Click again to confirm." : "Pulsa otra vez para confirmar."); }
-    else if (cache_cleared) { ImGui::SameLine(); ImGui::TextDisabled("%s", en ? "Cache cleared." : "Caché limpiada."); }
-    if (ImGui::Button(en ? "Open logs folder" : "Abrir carpeta de registros")) open_or_create_folder("build");
+    if (confirm_clear) { ImGui::SameLine(); ImGui::TextColored(ImVec4(1, 0.75f, 0.25f, 1), "%s", T("Click again to confirm.")); }
+    else if (cache_cleared) { ImGui::SameLine(); ImGui::TextDisabled("%s", T("Cache cleared.")); }
+    if (ImGui::Button(T("Open logs folder"))) open_or_create_folder("build");
     ImGui::SameLine();
-    if (ImGui::Button(en ? "Open screenshots" : "Abrir capturas")) open_or_create_folder("screenshots");
+    if (ImGui::Button(T("Open screenshots"))) open_or_create_folder("screenshots");
     ImGui::SameLine();
-    if (ImGui::Button(en ? "Open saves folder" : "Abrir partidas")) open_or_create_folder("save");
+    if (ImGui::Button(T("Open saves folder"))) open_or_create_folder("save");
 
     // [XCDE] environment variables for the game: NAME=VALUE rows, saved to xcde_env.ini and applied when PLAY starts (the game also reads the file itself: runtime/host/env_file.c)
     // the game (or the shader precompiler). Useful for the XCDE_* diagnostic switches (e.g. XCDE_RSC_PIXEL=1).
-    ImGui::SeparatorText(T("Variables de entorno"));
-    ImGui::TextWrapped("%s", T("Se pasan al juego al iniciar. Ejemplo: XCDE_RSC_PIXEL=1 (se aplica la próxima vez que pulses JUGAR)."));
-    ImGui::TextDisabled("%s", T("Se guardan en xcde_env.ini (también puedes editarlas ahí). El juego también las lee al iniciarse sin el lanzador (un acceso directo de Steam)."));
-    ImGui::TextWrapped("%s", en
-        ? "Grass optimizations are enabled by default. Set XCDE_FOLIAGE_BLOCK_REUSE, XCDE_FOLIAGE_CELL_BULK, or XCDE_FOLIAGE_BATCH to 0 to disable the corresponding optimization."
-        : "Las optimizaciones de la hierba están activadas por defecto. Pon XCDE_FOLIAGE_BLOCK_REUSE, XCDE_FOLIAGE_CELL_BULK o XCDE_FOLIAGE_BATCH a 0 para desactivar la optimización correspondiente.");
+    ImGui::SeparatorText(T("Environment variables"));
+    ImGui::TextWrapped("%s", T("Passed to the game when it starts. Example: XCDE_RSC_PIXEL=1 (applied the next time you press PLAY)."));
+    ImGui::TextDisabled("%s", T("Saved in xcde_env.ini (you can also edit them there)."));
+    ImGui::TextWrapped("%s", T("Grass optimizations are enabled by default. Set XCDE_FOLIAGE_BLOCK_REUSE, XCDE_FOLIAGE_CELL_BULK, or XCDE_FOLIAGE_BATCH to 0 to disable the corresponding optimization."));
     int focus_row = -1;  // (an existing blank row is reused instead of adding another one)
     bool env_changed = false;
     ImGui::BeginDisabled(g.nenv >= NENV);
-    if (ImGui::Button(T("Añadir variable"))) {
+    if (ImGui::Button(T("Add variable"))) {
         for (int i = 0; i < g.nenv; i++) if (!g.env[i].name[0]) { focus_row = i; break; }
         if (focus_row < 0) {
             EnvVar &e = g.env[g.nenv++];
@@ -2368,8 +2138,8 @@ static void tab_diagnostics() {
     ImGui::SameLine();
     ImGui::TextDisabled("%d / %d", g.nenv, NENV);
     if (ImGui::BeginTable("env_vars", 3, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp)) {
-        ImGui::TableSetupColumn(T("Nombre"), ImGuiTableColumnFlags_WidthStretch, 0.36f);
-        ImGui::TableSetupColumn(T("Valor"), ImGuiTableColumnFlags_WidthStretch, 0.64f);
+        ImGui::TableSetupColumn(T("Name"), ImGuiTableColumnFlags_WidthStretch, 0.36f);
+        ImGui::TableSetupColumn(T("Value"), ImGuiTableColumnFlags_WidthStretch, 0.64f);
         ImGui::TableSetupColumn("##remove", ImGuiTableColumnFlags_WidthFixed, 88 * g_scale);
         ImGui::TableHeadersRow();
         int remove = -1;
@@ -2386,7 +2156,7 @@ static void tab_diagnostics() {
             ImGui::InputText("##value", g.env[i].value, sizeof g.env[i].value);
             if (ImGui::IsItemDeactivatedAfterEdit()) env_changed = true;
             ImGui::TableSetColumnIndex(2);
-            if (ImGui::SmallButton(T("Quitar"))) remove = i;
+            if (ImGui::SmallButton(T("Remove"))) remove = i;
             ImGui::PopID();
         }
         ImGui::EndTable();
@@ -2400,28 +2170,26 @@ static void tab_diagnostics() {
         apply_env();  // (the rows are status/precompile inputs: make the edit effective before the next action)
         pc_env_changed();
     }
-    if (!g.nenv) ImGui::TextDisabled("%s", T("No hay variables de entorno."));
+    if (!g.nenv) ImGui::TextDisabled("%s", T("No environment variables."));
     bool bad_name = false;
     for (int i = 0; i < g.nenv; i++) if (g.env[i].name[0] && !env_name_valid(g.env[i].name)) bad_name = true;
-    if (bad_name) ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s", T("Nombre no válido: usa letras, números y _ (sin empezar por un número)."));
+    if (bad_name) ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s", T("Invalid name: use letters, digits and _ (not starting with a digit)."));
 
     ensure_adapters();
-    ImGui::SeparatorText(g.ui_lang ? "Adapter diagnostics" : "Diagnóstico del adaptador");
+    ImGui::SeparatorText(T("Adapter diagnostics"));
     for (uint32_t i=0;i<adapter_count;i++) {
         const XcdeGpuInfo &v=adapters[i].info;
         ImGui::TextWrapped("%s",v.name); ImGui::TextWrapped("%s",v.reason);
         ImGui::Text("Vulkan %u.%u | driver %u | max buffer %u MiB",VK_API_VERSION_MAJOR(v.api),VK_API_VERSION_MINOR(v.api),v.driver,v.max_storage_range>>20);
         ImGui::Separator();
     }
-    ImGui::TextWrapped("%s",g.ui_lang ? "Gameplay compatibility is verified per GPU and driver. Capability detection alone is not certification." :
-        "La compatibilidad jugable se comprueba por GPU y controlador. Detectar capacidades no certifica el juego.");
-    ImGui::TextWrapped("%s",g.ui_lang ? "Frame metrics: start using Play Monado (performance metrics).bat. Reports distinguish native FPS, GPU work and waits." :
-        "Metricas: inicia con Play Monado (performance metrics).bat. El informe distingue FPS nativos, trabajo GPU y esperas.");
+    ImGui::TextWrapped("%s",T("Gameplay compatibility is verified per GPU and driver. Capability detection alone is not certification."));
+    ImGui::TextWrapped("%s",T("Frame metrics: start the launcher with --metrics (or add XCDE_METRICS=build/native_metrics.csv above). Reports distinguish native FPS, GPU work and waits."));
 }
 
 static void tab_graphics() {
     Settings initial=quality_settings();
-    Settings editable=initial; monado_quality_controls(&editable,g.ui_lang!=0); quality_from_settings(editable);
+    Settings editable=initial; monado_quality_controls(&editable,g.ui_lang); quality_from_settings(editable);
     XcdeQuality before=xcde_quality_current(&editable); int preset_before=g.quality_preset;
 
     ensure_adapters();
@@ -2475,34 +2243,34 @@ static void tab_graphics() {
     bool dlss_files=linux_dlss_runtime_present();
 #endif
     bool dlss_candidate=selected_gpu && selected_gpu->vendor==0x10de && route>=13 && dlss_files;
-    if (ImGui::CollapsingHeader(g.ui_lang ? "Advanced GPU / Vulkan (restart)" : "GPU / Vulkan avanzado (reiniciar)")) {
+    if (ImGui::CollapsingHeader(T("Advanced GPU / Vulkan (restart)"))) {
     ImGui::SeparatorText("GPU / Vulkan");
-    xcde_gpu_picker(g.ui_lang ? "Graphics adapter" : "Adaptador gráfico", g.gpu_uuid, sizeof g.gpu_uuid,
-                    &g.gpu_index, adapters, adapter_count, g.ui_lang != 0);
-    xcde_vulkan_picker(selected_gpu, loader_api, &g.vulkan_api, g.ui_lang != 0);
+    xcde_gpu_picker(T("Graphics adapter"), g.gpu_uuid, sizeof g.gpu_uuid,
+                    &g.gpu_index, adapters, adapter_count, g.ui_lang);
+    xcde_vulkan_picker(selected_gpu, loader_api, &g.vulkan_api, g.ui_lang);
     if (*gpu_error) ImGui::TextWrapped("%s", gpu_error);
-    if (ImGui::Button(g.ui_lang ? "Refresh adapters" : "Actualizar adaptadores")) { free(adapters); adapters = nullptr; probed = false; }
+    if (ImGui::Button(T("Refresh adapters"))) { free(adapters); adapters = nullptr; probed = false; }
     {   // [XCDE] Occlusion culling override (oq_enabled in exec.c): automatic = on, overridable here
         // and from the in-game menu (xcde.ini occlusion = auto | off | on, read at startup).
-        static const char *occl_ui[] = {"Automático (activada)", "Desactivada", "Activada"};
         static const char *occl_en[] = {"Automatic (on)", "Off", "On"};
+        const char *occl_tr[3];
+        xcde_ui_tr_array(g.ui_lang, occl_en, 3, occl_tr);
         int occl = g.occlusion == 0 ? 1 : g.occlusion == 1 ? 2 : 0;
-        if (monado_combo(g.ui_lang ? "Occlusion culling (restart)" : "Culling por oclusión (al reiniciar)",
-                         &occl, g.ui_lang ? occl_en : occl_ui, 3))
+        if (monado_combo(T("Occlusion culling (restart)"),
+                         &occl, occl_tr, 3))
             g.occlusion = occl == 1 ? 0 : occl == 2 ? 1 : -1;
-        ImGui::SetItemTooltip("%s", T("Desactiva el culling por oclusión si desaparece el suelo o algún objeto con tu GPU/controlador.\n"
-                                "Automático: activado."));
+        ImGui::SetItemTooltip("%s", T("Turn occlusion culling off if the floor or objects disappear on your GPU/driver.\nAutomatic: on."));
     }
-    ImGui::TextDisabled(g.ui_lang ? "GPU changes apply on next launch." : "Los cambios GPU se aplican al iniciar el juego.");
+    ImGui::TextDisabled(T("GPU changes apply on next launch."));
     }
-    ImGui::SeparatorText(T("Pantalla"));
-    ImGui::Checkbox(T("Pantalla completa"), &g.fullscreen);
+    ImGui::SeparatorText(T("Display"));
+    ImGui::Checkbox(T("Fullscreen"), &g.fullscreen);
     {
-        const char *fs_modes[] = {g.ui_lang ? "Borderless (desktop)" : "Sin bordes (escritorio)",
-                                  g.ui_lang ? "Exclusive fullscreen" : "Pantalla completa exclusiva"};
+        const char *fs_modes[] = {T("Borderless (desktop)"),
+                                  T("Exclusive fullscreen")};
         int fm = g.fullscreen_mode == FULLSCREEN_EXCLUSIVE ? 1 : 0;
         ImGui::SetNextItemWidth(260 * g_scale);
-        if (monado_combo(g.ui_lang ? "Fullscreen mode" : "Modo pantalla completa", &fm, fs_modes, 2))
+        if (monado_combo(T("Fullscreen mode"), &fm, fs_modes, 2))
             g.fullscreen_mode = fm ? FULLSCREEN_EXCLUSIVE : FULLSCREEN_BORDERLESS;
     }
     {   // [XCDE] Display / Monitor picker
@@ -2510,14 +2278,14 @@ static void tab_graphics() {
         SDL_DisplayID *disps = SDL_GetDisplays(&ndisp);
         char dpreview[128];
         if (g.display_index < 0 || !disps || g.display_index >= ndisp) {
-            snprintf(dpreview, sizeof dpreview, "%s", g.ui_lang ? "Automatic (current display)" : "Automático (pantalla actual)");
+            snprintf(dpreview, sizeof dpreview, "%s", T("Automatic (current display)"));
         } else {
             const char *dn = SDL_GetDisplayName(disps[g.display_index]);
             snprintf(dpreview, sizeof dpreview, "%d: %s", g.display_index + 1, dn ? dn : "Display");
         }
         ImGui::SetNextItemWidth(300 * g_scale);
-        if (monado_begin_combo(g.ui_lang ? "Display / Monitor" : "Monitor / Pantalla", dpreview)) {
-            if (ImGui::Selectable(g.ui_lang ? "Automatic (current display)" : "Automático (pantalla actual)", g.display_index < 0))
+        if (monado_begin_combo(T("Display / Monitor"), dpreview)) {
+            if (ImGui::Selectable(T("Automatic (current display)"), g.display_index < 0))
                 g.display_index = -1;
             for (int i = 0; disps && i < ndisp && i < 16; i++) {
                 const char *dn = SDL_GetDisplayName(disps[i]);
@@ -2529,21 +2297,19 @@ static void tab_graphics() {
         }
         SDL_free(disps);
     }
-    const char *aspects[] = {g.ui_lang ? "Automatic" : "Automático", g.ui_lang ? "Original 16:9" : "16:9 original"};
-    monado_combo(g.ui_lang ? "Aspect ratio" : "Relación de aspecto", &g.aspect, aspects, 2);
+    const char *aspects[] = {T("Automatic"), T("Original 16:9")};
+    monado_combo(T("Aspect ratio"), &g.aspect, aspects, 2);
     ImGui::SetNextItemWidth(260 * g_scale);
-    ImGui::SliderInt(g.ui_lang ? "HUD size" : "Tamaño del HUD", &g.ui_scale, UI_SCALE_MIN, 100, "%d %%");  // GitHub #121
+    ImGui::SliderInt(T("HUD size"), &g.ui_scale, UI_SCALE_MIN, 100, "%d %%");  // GitHub #121
     g.ui_scale = ui_scale_percent(g.ui_scale);
-    ImGui::SetItemTooltip("%s", g.ui_lang
-        ? "Shrinks the field and battle HUD towards its corners. Menus keep the game's own size.\nAlso in the game's F1 menu, Graphics tab (applies at once)."
-        : "Reduce el HUD de exploración y combate hacia sus esquinas. Los menús mantienen el tamaño del juego.\nTambién en el menú F1 del juego, pestaña Gráficos (se aplica al instante).");
+    ImGui::SetItemTooltip("%s", T("Shrinks the field and battle HUD towards its corners. Menus keep the game's own size.\nAlso in the game's F1 menu, Graphics tab (applies at once)."));
     ImGui::SetNextItemWidth(260 * g_scale);
     {
         int wi = xcde_window_size_index(g.win_w, g.win_h);
         char current[48];
         if (wi >= 0) snprintf(current, sizeof current, "%s", k_wins[wi]);
-        else snprintf(current, sizeof current, g.ui_lang ? "Custom (%dx%d)" : "Personalizado (%dx%d)", g.win_w, g.win_h);
-        if (monado_begin_combo(T("Tamaño de la ventana"), current)) {
+        else snprintf(current, sizeof current, T("Custom (%dx%d)"), g.win_w, g.win_h);
+        if (monado_begin_combo(T("Window size"), current)) {
             for (int i = 0; i < k_nwins; i++) {
                 if (ImGui::Selectable(k_wins[i], i == wi)) {
                     int w, h;
@@ -2557,108 +2323,91 @@ static void tab_graphics() {
             ImGui::EndCombo();
         }
     }
-    ImGui::SeparatorText(T("Resolución y escalado"));
+    ImGui::SeparatorText(T("Resolution and scaling"));
     ImGui::SetNextItemWidth(360 * g_scale);
-    monado_combo(T("Resolución interna"), &g.res, TL(k_res_ui, 8).p, 8);
-    ImGui::TextDisabled("%s", T("El juego original renderiza a 720p. Más resolución = imagen más nítida y más carga para la GPU."));
-    const char *ups[] = {"Bilineal (suave)", "AMD FSR 1.0 (nítido)", "AMD FSR 3.1 (temporal, cualquier GPU)",
-                         "NVIDIA DLSS (temporal, GPU RTX)", "AMD FSR 4 Lite (temporal, nativo)"};
+    monado_combo(T("Internal resolution"), &g.res, TL(k_res_ui, 8).p, 8);
+    ImGui::TextDisabled("%s", T("The original game renders at 720p. More resolution = a sharper image and more GPU load."));
+    const char *ups[] = {"Bilinear (soft)", "AMD FSR 1.0 (sharp)", "AMD FSR 3.1 (temporal, any GPU)",
+                         "NVIDIA DLSS (temporal, RTX GPU)", "AMD FSR 4 Lite (temporal, native)"};
     const int nups = 5;  // [XCDE] T-FSR4-LITE: the native component (Linux and Windows)
     ImGui::SetNextItemWidth(320 * g_scale);
-    const char *up_preview = g.upscaler_auto ? (g.ui_lang ? "Automatic (DLSS / FSR 4 / FSR 3 by GPU)" : "Automático (DLSS / FSR 4 / FSR 3 según la GPU)") : T(ups[g.upscaler]);
-    if (monado_begin_combo(T("Escalado / antialiasing"), up_preview)) {
-        if (ImGui::Selectable(g.ui_lang ? "Automatic (recommended)" : "Automático (recomendado)", g.upscaler_auto)) g.upscaler_auto = true;
+    const char *up_preview = g.upscaler_auto ? (T("Automatic (DLSS / FSR 4 / FSR 3 by GPU)")) : T(ups[g.upscaler]);
+    if (monado_begin_combo(T("Upscaling / anti-aliasing"), up_preview)) {
+        if (ImGui::Selectable(T("Automatic (recommended)"), g.upscaler_auto)) g.upscaler_auto = true;
         // [XCDE] runtime/upscaler_policy.h decides at launch
-        ImGui::SetItemTooltip("%s", g.ui_lang ? "DLSS on NVIDIA RTX; FSR 4 on AMD RDNA 4, and on RDNA 2/3 and Intel Arc cards with 8 GB or more; FSR 3.1 on integrated GPUs and smaller cards." :
-            "DLSS en NVIDIA RTX; FSR 4 en AMD RDNA 4, y en RDNA 2/3 e Intel Arc con 8 GB o más; FSR 3.1 en GPU integradas y tarjetas menores.");
+        ImGui::SetItemTooltip("%s", T("DLSS on NVIDIA RTX; FSR 4 on AMD RDNA 4, and on RDNA 2/3 and Intel Arc cards with 8 GB or more; FSR 3.1 on integrated GPUs and smaller cards."));
         for (int i = 0; i < nups; ++i) {
             ImGui::BeginDisabled(i == 3 && !dlss_candidate);
             if (ImGui::Selectable(T(ups[i]), !g.upscaler_auto && g.upscaler == i)) { g.upscaler_auto = false; g.upscaler = i; }
             ImGui::EndDisabled();
             if (i == 3 && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
 #ifdef _WIN32
-                ImGui::SetTooltip("%s", g.ui_lang ? "Requires NVIDIA RTX, Vulkan 1.3+ and official DLLs. SDK confirms support at launch." :
-                    "Requiere NVIDIA RTX, Vulkan 1.3+ y DLL oficiales. El SDK confirma compatibilidad al iniciar.");
+                ImGui::SetTooltip("%s", T("Requires NVIDIA RTX, Vulkan 1.3+ and official DLLs. SDK confirms support at launch."));
 #else
-                ImGui::SetTooltip("%s", g.ui_lang ? "Requires NVIDIA RTX, Vulkan 1.3+ and the Linux NVIDIA NGX DLSS runtime. SDK confirms support at launch." :
-                    "Requiere NVIDIA RTX, Vulkan 1.3+ y el runtime NVIDIA NGX DLSS para Linux. El SDK confirma compatibilidad al iniciar.");
+                ImGui::SetTooltip("%s", T("Requires NVIDIA RTX, Vulkan 1.3+ and the Linux NVIDIA NGX DLSS runtime. SDK confirms support at launch."));
 #endif
         }
         ImGui::EndCombo();
     }
 #ifdef _WIN32
-    if (!dlss_files) ImGui::TextDisabled(g.ui_lang ? "DLSS: official NVIDIA runtime not installed." : "DLSS: falta el paquete oficial NVIDIA.");
+    if (!dlss_files) ImGui::TextDisabled(T("DLSS: official NVIDIA runtime not installed."));
 #else
-    if (!dlss_files) ImGui::TextDisabled(g.ui_lang ? "DLSS: Linux NVIDIA NGX runtime not installed (run setup_linux_dlss.py or place libnvidia-ngx-dlss.so.310.9.1 in dlss/)."
-                                                   : "DLSS: falta el runtime NVIDIA NGX para Linux (ejecuta setup_linux_dlss.py o coloca libnvidia-ngx-dlss.so.310.9.1 en dlss/).");
+    if (!dlss_files) ImGui::TextDisabled(T("DLSS: Linux NVIDIA NGX runtime not installed (run setup_linux_dlss.py or place libnvidia-ngx-dlss.so.310.9.1 in dlss/)."));
 #endif
     if (!g.upscaler_auto && g.upscaler == 4) fp_section();  // [XCDE] FSR 4 Lite's model files (prepared on this PC)
-    else if (dlss_candidate) ImGui::TextDisabled(g.ui_lang ? "DLSS runtime installed; GPU/driver checked on launch." : "DLSS instalado; la GPU/controlador se comprueba al iniciar.");
-    ImGui::SetItemTooltip("%s", T("FSR 1.0: escalado espacial, solo cuando la resolución interna es menor que la ventana.\n"
-                          "FSR 3.1 y DLSS: reconstrucción temporal - renderizan a menos resolución (según la calidad)\n"
-                          "y reconstruyen la imagen de la ventana con varios frames: más FPS y bordes sin dientes.\n"
-                          "Sustituyen al antialiasing temporal del juego. DLSS necesita una GPU NVIDIA RTX; si no\n"
-                          "está disponible se usa FSR 3.1."));
+    else if (dlss_candidate) ImGui::TextDisabled(T("DLSS runtime installed; GPU/driver checked on launch."));
+    ImGui::SetItemTooltip("%s", T("FSR 1.0: spatial upscaling, only when the internal resolution is below the window.\nFSR 3.1 and DLSS: temporal reconstruction - they render at a lower resolution (by quality)\nand rebuild the window's image from several frames: more FPS and smooth edges.\nThey replace the game's temporal anti-aliasing. DLSS needs an NVIDIA RTX GPU; without\none, FSR 3.1 is used."));
     if (g.upscaler == 1 || g.upscaler == 2 || g.upscaler == 4) {  // [XCDE] RCAS strength (FSR 1 / FSR 3 / FSR 4 Lite), also live in F1
         float sharp = g.sharpness >= 0.0f ? g.sharpness : g.upscaler == 1 ? 0.9f : 0.3f;
         ImGui::SetNextItemWidth(320 * g_scale);
-        if (ImGui::SliderFloat(g.ui_lang ? "Sharpening (RCAS)" : "Nitidez (RCAS)", &sharp, 0.0f, 1.0f, "%.2f")) g.sharpness = sharp;
-        ImGui::SetItemTooltip("%s", g.ui_lang ? "0 = off, 1 = maximum. Default: FSR 1 0.90, FSR 3 / FSR 4 Lite 0.30 (as before)."
-                                              : "0 = desactivada, 1 = máxima. Predeterminada: FSR 1 0,90, FSR 3 / FSR 4 Lite 0,30 (como antes).");
+        if (ImGui::SliderFloat(T("Sharpening (RCAS)"), &sharp, 0.0f, 1.0f, "%.2f")) g.sharpness = sharp;
+        ImGui::SetItemTooltip("%s", T("0 = off, 1 = maximum. Default: FSR 1 0.90, FSR 3 / FSR 4 Lite 0.30 (as before)."));
         if (g.sharpness >= 0.0f) {
             ImGui::SameLine();
-            if (ImGui::SmallButton(g.ui_lang ? "Default" : "Predeterminada")) g.sharpness = -1.0f;
+            if (ImGui::SmallButton(T("Default"))) g.sharpness = -1.0f;
         }
     }
     if (g.upscaler >= 2 || (g.upscaler_auto && dlss_candidate)) {
-        const char *uq[] = {"Nativo (solo antialiasing: DLAA / FSR Native AA)", "Calidad (67 %)", "Equilibrado (59 %)",
-                            "Rendimiento (50 %)", "Ultra rendimiento (33 %)"};
+        const char *uq[] = {"Native (anti-aliasing only: DLAA / FSR Native AA)", "Quality (67 %)", "Balanced (59 %)",
+                            "Performance (50 %)", "Ultra performance (33 %)"};
         ImGui::SetNextItemWidth(320 * g_scale);
-        monado_combo(T("Calidad del escalado"), &g.uquality, TL(uq, 5).p, 5);
-        ImGui::SetItemTooltip("%s", T("Con FSR 3.1 o FSR 4, una escala fija (por ejemplo, 3x) define la resolución de salida.\n"
-                                      "La calidad define el porcentaje de esa resolución que se renderiza.\n"
-                                      "Con 'Igual que la ventana', la ventana define la salida (también para DLSS)."));
+        monado_combo(T("Upscaling quality"), &g.uquality, TL(uq, 5).p, 5);
+        ImGui::SetItemTooltip("%s", T("With FSR 3.1 or FSR 4, a fixed scale (for example, 3x) sets the output resolution.\nQuality sets the percentage of that resolution to render.\n'Match the window' uses the window size as the output (also for DLSS)."));
 #ifndef __linux__  // [XCDE] no frame generation on Linux (the runtime ignores frame_gen / cutscenes = 30fg there)
-        ImGui::Checkbox(T("Generación de frames (FSR 3)"), &g.frame_gen);
-        ImGui::SetItemTooltip("%s", T("Inserta un frame interpolado entre cada dos del juego en todo el juego: el doble de imágenes\n"
-                              "por segundo (p. ej. FPS 30 -> 60 en pantalla). La de AMD: funciona con FSR 3.1 y con DLSS.\n"
-                              "Añade algo de latencia. Se aplica al iniciar el juego."));
+        ImGui::Checkbox(T("Frame generation (FSR 3)"), &g.frame_gen);
+        ImGui::SetItemTooltip("%s", T("Inserts an interpolated frame between every two of the game's, everywhere: twice the images\nper second (e.g. 30 FPS -> 60 on screen). AMD's: works with FSR 3.1 and with DLSS.\nAdds some latency. Applied when the game starts."));
         ImGui::BeginDisabled(g.frame_gen);
-        ImGui::Checkbox(T("Generación de frames solo en cinemáticas"), &g.cut_fg);
+        ImGui::Checkbox(T("Frame generation in cutscenes only"), &g.cut_fg);
         ImGui::EndDisabled();
-        ImGui::SetItemTooltip("%s", T("El juego va a tus FPS sin generación de frames; en las cinemáticas (donde el juego anima a\n"
-                              "los personajes a 30) baja a 30 parejos y la generación las lleva a 60 en pantalla.\n"
-                              "Pensado para jugar a 60 en un monitor de 60 Hz. Se aplica al iniciar el juego."));
+        ImGui::SetItemTooltip("%s", T("The game runs at your FPS without frame generation; in cutscenes (where the game animates\ncharacters at 30) it drops to an even 30 and generation brings them to 60 on screen.\nMeant for playing at 60 on a 60 Hz monitor. Applied when the game starts."));
 #endif
     } else {
-        ImGui::TextDisabled("%s", T("Se aplica cuando la resolución interna es menor que la ventana."));
+        ImGui::TextDisabled("%s", T("Applies when the internal resolution is below the window."));
     }
     // [XCDE] One place per option, grouped as in Monado-Reborn: anti-aliasing, shadows, detail, effects, indicators.
-    const bool en = g.ui_lang != 0;
-    ImGui::SeparatorText("Antialiasing");
+    const int lang = g.ui_lang;
+    ImGui::SeparatorText(T("Antialiasing"));
     {
-        static const char *aa_es[] = {"Desactivado", "SMAA", "SSAA 1,5x (2,25x p\xC3\xADxeles)", "SSAA 2x (4x p\xC3\xADxeles)"};
         static const char *aa_en[] = {"Off", "SMAA", "SSAA 1.5x (2.25x pixels)", "SSAA 2x (4x pixels)"};
         g.antialias = xcde_aa_valid(g.antialias);
+        const char *aa_items[AA_COUNT];
+        xcde_ui_tr_array(lang, aa_en, AA_COUNT, aa_items);
         ImGui::SetNextItemWidth(320 * g_scale);
-        monado_combo(en ? "Anti-aliasing" : "Antialiasing", &g.antialias, en ? aa_en : aa_es, AA_COUNT);
-        ImGui::SetItemTooltip("%s", en
-            ? "SMAA: lightweight edge smoothing.\nSSAA 1.5x / 2x: renders above display resolution and downsamples with Lanczos-2\n(sharpest image, no temporal blur, high GPU cost; overrides FSR 3 / FSR 4 / DLSS)."
-            : "SMAA: suavizado ligero de bordes.\nSSAA 1,5x / 2x: renderiza por encima de la resoluci\xC3\xB3n de pantalla y reduce con Lanczos-2\n(imagen m\xC3\xA1s n\xC3\xADtida, sin emborronado temporal, alto coste de GPU; sustituye a FSR 3 / FSR 4 / DLSS).");
+        monado_combo(T("Anti-aliasing"), &g.antialias, aa_items, AA_COUNT);
+        ImGui::SetItemTooltip("%s", T("SMAA: lightweight edge smoothing.\nSSAA 1.5x / 2x: renders above display resolution and downsamples with Lanczos-2\n(sharpest image, no temporal blur, high GPU cost; overrides FSR 3 / FSR 4 / DLSS)."));
     }
-    ImGui::Checkbox(T("Antialiasing y desenfoque de movimiento del juego"), &g.game_blur);
-    ImGui::SetItemTooltip("%s", T("El antialiasing temporal (TMAA), el desenfoque de movimiento y el del pelo que el juego\n"
-                          "aplica para los 720p de la Switch: a 1080p o más suavizan toda la imagen.\n"
-                          "Desactivado: imagen nítida (combínalo con SMAA para los bordes)."));
-    ImGui::Checkbox(T("Antialiasing temporal (TAA) del juego"), &g.taa);
-    ImGui::SetItemTooltip("%s", T("Solo el TAA, sin tocar el desenfoque de movimiento ni el del pelo.\nDesactivado: quita el emborronado del TAA (combínalo con SMAA para los bordes)."));
-    ImGui::SeparatorText(en ? "Shadows" : "Sombras");
-    monado_gfx_group(&g.graphics, gfx_ui_shadows, en, 260 * g_scale);
-    ImGui::SeparatorText(en ? "Detail" : "Detalle");
+    ImGui::Checkbox(T("The game's anti-aliasing and motion blur"), &g.game_blur);
+    ImGui::SetItemTooltip("%s", T("The temporal anti-aliasing (TMAA), motion blur and hair blur the game applies for the\nSwitch's 720p: at 1080p or more they soften the whole image.\nOff: a sharp image (combine it with SMAA for the edges)."));
+    ImGui::Checkbox(T("The game's temporal anti-aliasing (TAA)"), &g.taa);
+    ImGui::SetItemTooltip("%s", T("Only the TAA, leaving motion blur and hair blur alone.\nOff: removes the TAA smearing (combine with SMAA for the edges)."));
+    ImGui::SeparatorText(T("Shadows"));
+    monado_gfx_group(&g.graphics, gfx_ui_shadows, lang, 260 * g_scale);
+    ImGui::SeparatorText(T("Detail"));
     g.grass_lod = grass_lod_valid(g.grass_lod);
-    const char *const *grass_labels = en ? grass_lod_labels : grass_lod_labels_es;
+    const char *grass_labels[GRASS_PRESET_COUNT];
+    xcde_ui_tr_array_ctx(lang, "grass", grass_lod_labels, GRASS_PRESET_COUNT, grass_labels);
     ImGui::SetNextItemWidth(260 * g_scale);
-    if (monado_begin_combo(en ? "Grass distance" : "Distancia de la hierba", grass_labels[g.grass_lod])) {
+    if (monado_begin_combo(T("Grass distance"), grass_labels[g.grass_lod])) {
         for (int i = 0; i < GRASS_PRESET_COUNT; ++i) {
             if (grass_lod_retired(i)) continue;
             if (ImGui::Selectable(grass_labels[i], i == g.grass_lod)) g.grass_lod = i;
@@ -2666,72 +2415,62 @@ static void tab_graphics() {
         }
         ImGui::EndCombo();
     }
-    ImGui::SetItemTooltip("%s", en
-        ? "Scales grass, flowers, and other foliage. Higher settings increase rendering cost.\n"
-          "Above 4x the CPU work grows with the covered area (10x: 100 times Original): very CPU heavy."
-        : "Escala la distancia de la hierba, las flores y el resto de la vegetación. Los valores más altos aumentan el coste de renderizado.\n"
-          "Por encima de 4x el trabajo de la CPU crece con el área cubierta (10x: 100 veces Original): muy exigente para la CPU.");
+    ImGui::SetItemTooltip("%s", T("Scales grass, flowers, and other foliage. Higher settings increase rendering cost.\nAbove 4x the CPU work grows with the covered area (10x: 100 times Original): very CPU heavy."));
     ImGui::SetNextItemWidth(260 * g_scale);
-    ImGui::SliderInt(en ? "Environment Draw Distance" : "Distancia de dibujado del entorno",
+    ImGui::SliderInt(T("Environment Draw Distance"),
                      &g.environment_draw_distance, XCDE_DRAW_DISTANCE_MIN_PERCENT,
                      XCDE_DRAW_DISTANCE_MAX_PERCENT, "%d%%", ImGuiSliderFlags_AlwaysClamp);
-    ImGui::SetItemTooltip("%s", en
-        ? "Scales visibility and LOD transitions for environment props."
-        : "Escala la visibilidad y las transiciones LOD de los objetos del entorno.");
-    monado_gfx_group(&g.graphics, gfx_ui_detail, en, 260 * g_scale);
-    ImGui::SeparatorText(en ? "Effects" : "Efectos");
-    ImGui::Checkbox(T("Profundidad de campo (desenfoque del juego)"), &g.dof);
-    ImGui::SetItemTooltip("%s", T("El desenfoque de lo cercano y lo lejano que el juego aplica también en Switch.\n"
-                          "Desactivado: toda la escena nítida (y algo menos de trabajo para la GPU)."));
-    monado_gfx_group(&g.graphics, gfx_ui_effects, en, 260 * g_scale);
-    ImGui::TextDisabled("%s", en ? "Original keeps the game's (and mods') own values. Also in F1 (live, except \"restart\")."
-                                 : "Original conserva los valores del juego (y de los mods). También en F1 (en vivo, salvo \"al reiniciar\").");
+    ImGui::SetItemTooltip("%s", T("Scales visibility and LOD transitions for environment props."));
+    monado_gfx_group(&g.graphics, gfx_ui_detail, lang, 260 * g_scale);
+    ImGui::SeparatorText(T("Effects"));
+    ImGui::Checkbox(T("Depth of field (the game's blur)"), &g.dof);
+    ImGui::SetItemTooltip("%s", T("The near / far blur the game also applies on Switch.\nOff: the whole scene sharp (and a bit less GPU work)."));
+    monado_gfx_group(&g.graphics, gfx_ui_effects, lang, 260 * g_scale);
+    ImGui::TextDisabled("%s", T("Original keeps the game's (and mods') own values. Also in F1 (live, except \"restart\")."));
     ImGui::SeparatorText("HDR");
-    ImGui::Checkbox(en ? "Enable HDR" : "Activar HDR", &g.hdr_enabled);
-    ImGui::SeparatorText(en ? "Indicators" : "Indicadores");
+    ImGui::Checkbox(T("Enable HDR"), &g.hdr_enabled);
+    ImGui::SeparatorText(T("Indicators"));
     {   // [XCDE] GitHub #39: off / simple (FPS + frame time) / detailed (frame-time graph, lows, GPU / CPU / memory)
-        const char *modes_en[] = {"Off", "Simple", "Detailed"}, *modes_es[] = {"Desactivado", "Simple", "Detallado"};
+        const char *modes_en[] = {"Off", "Simple", "Detailed"};
+        const char *modes_tr[3];
+        xcde_ui_tr_array(lang, modes_en, 3, modes_tr);
         int mode = !g.fps_overlay ? 0 : g.fps_overlay_style == 1 ? 1 : 2;
-        if (monado_combo(g.ui_lang ? "Performance overlay" : "Superposición de rendimiento", &mode, g.ui_lang ? modes_en : modes_es, 3)) {
+        if (monado_combo(T("Performance overlay"), &mode, modes_tr, 3)) {
             g.fps_overlay = mode != 0;
             if (mode) g.fps_overlay_style = mode == 1 ? 1 : 0;
         }
-        ImGui::SetItemTooltip("%s", g.ui_lang ? "Simple: FPS and frame time. Detailed: frame-time graph, 1% / 0.1% lows, GPU and CPU load, memory and render resolution."
-                                              : "Simple: FPS y tiempo por frame. Detallado: gráfica de tiempos, mínimos 1% / 0.1%, carga de GPU y CPU, memoria y resolución.");
+        ImGui::SetItemTooltip("%s", T("Simple: FPS and frame time. Detailed: frame-time graph, 1% / 0.1% lows, GPU and CPU load, memory and render resolution."));
         if (mode) {  // GitHub #147: size and corner (also live in F1)
-            ImGui::SliderInt(g.ui_lang ? "Overlay size" : "Tamaño de la superposición", &g.fps_overlay_scale, PERF_OVERLAY_SCALE_MIN, PERF_OVERLAY_SCALE_MAX, "%d %%");
+            ImGui::SliderInt(T("Overlay size"), &g.fps_overlay_scale, PERF_OVERLAY_SCALE_MIN, PERF_OVERLAY_SCALE_MAX, "%d %%");
             g.fps_overlay_scale = perf_overlay_scale_percent(g.fps_overlay_scale);
             const char *pos_en[] = {"Top left", "Top right", "Bottom left", "Bottom right"};
-            const char *pos_es[] = {"Arriba a la izquierda", "Arriba a la derecha", "Abajo a la izquierda", "Abajo a la derecha"};
+            const char *pos_tr[PERF_POS_COUNT];
+            xcde_ui_tr_array(lang, pos_en, PERF_POS_COUNT, pos_tr);
             g.fps_overlay_pos = perf_overlay_pos_valid(g.fps_overlay_pos);
-            monado_combo(g.ui_lang ? "Overlay position" : "Posición de la superposición", &g.fps_overlay_pos, g.ui_lang ? pos_en : pos_es, PERF_POS_COUNT);
+            monado_combo(T("Overlay position"), &g.fps_overlay_pos, pos_tr, PERF_POS_COUNT);
         }
     }
-    ImGui::Checkbox(T("Mostrar FPS en la barra de título"), &g.show_fps);
-    ImGui::SeparatorText(T("Velocidad"));
-    ImGui::Checkbox(T("V-Sync (con 30 / 60 FPS)"), &g.vsync);
-    ImGui::SetItemTooltip("%s", T("Cada imagen se muestra exactamente una vez, sincronizada con la pantalla: movimiento\n"
-                          "fluido (sin imágenes repetidas o saltadas). Con más de 60 FPS o sin límite no se aplica."));
-    static const char *cut_ui[] = {"Como el resto del juego", "30 estables (como en Switch)"};
+    ImGui::Checkbox(T("Show FPS in the title bar"), &g.show_fps);
+    ImGui::SeparatorText(T("Speed"));
+    ImGui::Checkbox(T("V-Sync (at 30 / 60 FPS)"), &g.vsync);
+    ImGui::SetItemTooltip("%s", T("Each image is shown exactly once, in sync with the display: smooth motion\n(no repeated or skipped images). Not applied above 60 FPS or unlimited."));
+    static const char *cut_ui[] = {"Like the rest of the game", "Steady 30 (like Switch)"};
     ImGui::SetNextItemWidth(320 * g_scale);
-    monado_combo(T("Cinemáticas"), &g.cutscenes, TL(cut_ui, 2).p, 2);
-    ImGui::SetItemTooltip("%s", T("Como el resto del juego: las cinemáticas en tiempo real se animan suavemente a tus FPS.\n"
-                          "30 estables: las cinemáticas van a 30 parejos como en Switch (con V-Sync en un monitor\n"
-                          "de 60 Hz cada imagen dura exactamente dos refrescos).\n"
-                          "Con 'Generación de frames solo en cinemáticas' también van a 30, con generación encima."));
-    {   // [XCDE] Background FPS cap when unfocused
-        const char *bg_en[] = {"Off (uncapped)", "15 FPS", "30 FPS"};
-        const char *bg_es[] = {"Desactivado", "15 FPS", "30 FPS"};
-        int bi = g.bg_fps == 15 ? 1 : g.bg_fps == 30 ? 2 : 0;
+    monado_combo(T("Cutscenes"), &g.cutscenes, TL(cut_ui, 2).p, 2);
+    ImGui::SetItemTooltip("%s", T("Like the rest of the game: in-engine cutscenes animate smoothly at your FPS setting.\nSteady 30: cutscenes run at an even 30 like on Switch (with V-Sync on a 60 Hz monitor\neach image lasts exactly two refreshes).\nWith 'Frame generation in cutscenes only' they also run at 30, with generation on top."));
+    {   // [XCDE] Background FPS cap when unfocused; GH-406 adds Paused (suspends the game entirely)
+        const char *bg_en[] = {"Off (uncapped)", "15 FPS", "30 FPS", "Paused"};
+        const char *bg_tr[BG_FPS_CHOICE_COUNT];
+        xcde_ui_tr_array(lang, bg_en, BG_FPS_CHOICE_COUNT, bg_tr);
+        int bi = xcde_bg_fps_index(g.bg_fps);
         ImGui::SetNextItemWidth(260 * g_scale);
-        if (monado_combo(g.ui_lang ? "Background FPS limit" : "Límite de FPS en segundo plano", &bi, g.ui_lang ? bg_en : bg_es, 3))
-            g.bg_fps = bi == 1 ? 15 : bi == 2 ? 30 : 0;
-        ImGui::SetItemTooltip("%s", g.ui_lang ? "Caps frame rate while the window is unfocused to reduce GPU/CPU load."
-                                              : "Limita los FPS cuando la ventana está en segundo plano para reducir la carga.");
+        if (monado_combo(T("Background FPS limit"), &bi, bg_tr, BG_FPS_CHOICE_COUNT))
+            g.bg_fps = xcde_bg_fps_from_index(bi);
+        ImGui::SetItemTooltip("%s", T("While the window is unfocused, cap the frame rate -- or pause the game entirely (simulation, rendering and audio stop) until it regains focus, to save CPU/GPU."));
     }
     editable=quality_settings();
     if (g.quality_preset==preset_before && !xcde_quality_equal(before,xcde_quality_current(&editable))) g.quality_preset=QUALITY_CUSTOM;
-    if (ImGui::Button(g.ui_lang ? "Restore graphics" : "Restaurar gráficos")) {
+    if (ImGui::Button(T("Restore graphics"))) {
         xcde_quality_apply(&editable,QUALITY_BALANCED); quality_from_settings(editable);
         g.environment_draw_distance = 100;
         g.sharpness = -1.0f;
@@ -2743,14 +2482,26 @@ static void tab_controls() {
     if (cap_dev >= 0) {
         int left = (int)((cap_until - SDL_GetTicks()) / 1000) + 1;
         if (SDL_GetTicks() > cap_until) cap_dev = -1;
-        ImGui::TextColored(ImVec4(1, 0.8f, 0.2f, 1), T("Pulsa %s para \"%s\"... (%d s, Supr = ninguna)"),
-                           cap_dev == 1 ? T("un botón del mando") : T("una tecla o un botón del ratón"), T(k_names[cap_slot]), left);
+        ImGui::TextColored(ImVec4(1, 0.8f, 0.2f, 1), T("Press %s for \"%s\"... (%d s, Del = none)"),
+                           cap_dev == 1 ? T("a controller button") : T("a key or a mouse button"), T(k_names[cap_slot]), left);
     } else {
-        ImGui::TextDisabled("%s", T("Haz clic en una asignación y pulsa la tecla, botón del ratón o del mando nuevo. Si ya estaba en uso, se intercambian."));
+        ImGui::TextDisabled("%s", T("Click a binding and press the new key, mouse button or controller button. If it was in use, they swap."));
     }
-    if (ImGui::Button(T("Restaurar teclado"))) for (int i = 0; i < NACT; i++) g.key[i] = k_def_key[i], g.key2[i] = k_def_key2[i];
+    if (ImGui::Button(T("Reset keyboard"))) for (int i = 0; i < NACT; i++) g.key[i] = k_def_key[i], g.key2[i] = k_def_key2[i];
     ImGui::SameLine();
-    if (ImGui::Button(T("Restaurar mando"))) for (int i = 0; i < NPAD; i++) g.pad[i] = k_def_pad[i];
+    if (ImGui::Button(T("Reset controller"))) for (int i = 0; i < NPAD; i++) g.pad[i] = k_def_pad[i];
+    ImGui::SameLine();
+    {   // [XCDE] GitHub #387: A / B / X / Y in one go (key_names.h xcde_pad_face_layouts; also in the F1 menu)
+        int layout = -1;
+        for (int l = 0; l < 2 && layout < 0; l++)
+            if (std::equal(g.pad, g.pad + 4, xcde_pad_face_layouts[l])) layout = l;
+        static const char *fl_ui[] = {"By position (Switch)", "By the letters on the pad", "Custom"};
+        int shown = layout < 0 ? 2 : layout;
+        ImGui::SetNextItemWidth(200 * g_scale);
+        if (monado_combo(T("Face buttons"), &shown, TL(fl_ui, 3).p, layout < 0 ? 3 : 2) && shown < 2)
+            for (int i = 0; i < 4; i++) g.pad[i] = xcde_pad_face_layouts[shown][i];
+        ImGui::SetItemTooltip("%s", T("By position: A is the right face button and B the bottom one, as on a Switch controller, whatever is printed on them.\nBy the letters: A is the button marked A (or Cross). Pick it if A and B (and X and Y) feel swapped,\nfor example on an 8BitDo or GuliKit controller in XInput mode."));
+    }
     ImGui::SameLine();
     static uint64_t pad_at; static std::string pad_name;
     if (!pad_at || SDL_GetTicks()-pad_at>500) {
@@ -2758,68 +2509,59 @@ static void tab_controls() {
         const char *name=npads>0 ? SDL_GetGamepadNameForID(ids[0]) : nullptr;
         pad_name=name ? name : ""; SDL_free(ids); pad_at=SDL_GetTicks();
     }
-    if (!pad_name.empty()) ImGui::Text(T("   Mando conectado: %s"),pad_name.c_str());
-    else ImGui::TextDisabled("%s", T("   (ningún mando detectado)"));
-    ImGui::Checkbox(T("Cambiar de personaje como en Xenoblade 3 (mantén L2 y pulsa L1 / R1: el de arriba / abajo; F2)"), &g.party_switch);
-    ImGui::SetItemTooltip("%s", T("Pasa el control al siguiente miembro del grupo, en el campo y en combate. Cada uno se queda\n"
-                          "donde está y conserva sus recargas de artes; el anterior pasa a la IA. No funciona en menús ni\n"
-                          "escenas, y en combate salta a los miembros caídos."));
-    ImGui::Checkbox(T("Ranura de gema Paso Veloz dedicada (Cambiar equipo, a la derecha de las botas)"), &g.quickstep_slot);
-    ImGui::SetItemTooltip("%s", T("Cada personaje tiene una ranura extra solo para una gema Paso Veloz que ya tengas.\n"
-                          "Se guarda con cada partida (en una carpeta oculta junto a la partida). Actívalo antes de jugar."));
-    ImGui::Checkbox(T("Vibración del mando"), &g.rumble);  // [XCDE] the game's vibration -> SDL gamepad rumble
-    ImGui::SetItemTooltip("%s", T("Activa el motor del mando cuando el juego manda vibración (por ejemplo en combate).\n"
-                            "También se puede cambiar dentro del juego, en el menú, pestaña Controles."));
+    if (!pad_name.empty()) ImGui::Text(T("   Controller connected: %s"),pad_name.c_str());
+    else ImGui::TextDisabled("%s", T("   (no controller detected)"));
+    ImGui::Checkbox(T("Switch characters like in Xenoblade 3 (hold L2 and press L1 / R1: the one above / below; F2)"), &g.party_switch);
+    ImGui::SetItemTooltip("%s", T("Hands control to the next party member, in the field and in battle. Each stays where it is\nand keeps its art cooldowns; the previous one goes to the AI. Not in menus or scenes,\nand in battle it skips downed members."));
+    ImGui::Checkbox(T("Dedicated Quick Step gem slot (Change Equipment, right of the boots)"), &g.quickstep_slot);
+    ImGui::SetItemTooltip("%s", T("Each character gets an extra slot just for a Quick Step gem you already own.\nIt is saved with each save file (in a hidden folder beside it). Turn it on before playing."));
+    ImGui::Checkbox(T("Gamepad vibration"), &g.rumble);  // [XCDE] the game's vibration -> SDL gamepad rumble
+    ImGui::SetItemTooltip("%s", T("Turns on the controller's motor when the game sends vibration (for example in battle).\nIt can also be changed in the game, in the menu's Controls tab."));
     {
-        static const char *ic_ui[] = {"Automático (dinámico: mando / teclado)", "Switch", "Xbox", "PlayStation",
-                                      "Teclado (las teclas asignadas)"};
+        static const char *ic_ui[] = {"Automatic (dynamic: controller / keyboard)", "Switch", "Xbox", "PlayStation",
+                                      "Keyboard (the bound keys)"};
         ImGui::SetNextItemWidth(340 * g_scale);
-        monado_combo(T("Iconos de botones"), &g.icons, TL(ic_ui, 5).p, 5);
-        ImGui::SetItemTooltip("%s", T("Automático cambia los iconos al instante al alternar entre mando y teclado/ratón.\n"
-                              "Switch, Xbox, PlayStation y Teclado se generan integrados (los packs en mods/icons_* siguen teniendo prioridad)."));
+        monado_combo(T("Button icons"), &g.icons, TL(ic_ui, 5).p, 5);
+        ImGui::SetItemTooltip("%s", T("Automatic switches icons live whenever you alternate between controller and keyboard/mouse.\nSwitch, Xbox, PlayStation and Keyboard prompts are built in (custom packs in mods/icons_* still take priority)."));
     }
     {
-        static const char *ml_ui[] = {"No", "Manteniendo el botón derecho", "Siempre"};
+        static const char *ml_en[] = {"Off", "Hold right mouse button", "Always"};
+        const char *ml_tr[3];
+        xcde_ui_tr_array_ctx(g.ui_lang, "mouse", ml_en, 3, ml_tr);
         ImGui::SetNextItemWidth(260 * g_scale);
-        monado_combo(T("Cámara con el ratón"), &g.mouse_look, TL(ml_ui, 3).p, 3);
-        ImGui::SetItemTooltip("%s", T("Siempre: el ratón mueve la cámara directamente y el cursor queda oculto dentro del juego.\n"
-                              "F1 (menú) o Alt+Tab lo liberan; al mover el ratón sobre el juego vuelve a capturarse."));
+        monado_combo(T("Mouse camera"), &g.mouse_look, ml_tr, 3);
+        ImGui::SetItemTooltip("%s", T("Always: the mouse moves the camera directly and the cursor is hidden in the game.\nF1 (menu) or Alt+Tab release it; moving the mouse over the game captures it again."));
     }
     ImGui::BeginDisabled(!g.mouse_look);
     ImGui::SameLine();
     ImGui::SetNextItemWidth(140 * g_scale);
-    ImGui::SliderInt(T("Sensibilidad"), &g.mouse_sens, 1, 100);
+    ImGui::SliderInt(T("Sensitivity"), &g.mouse_sens, 1, 100);
     ImGui::SameLine();
-    ImGui::Checkbox(T("Invertir eje Y"), &g.mouse_invert);
+    ImGui::Checkbox(T("Invert Y axis"), &g.mouse_invert);
     ImGui::EndDisabled();
     ImGui::SetNextItemWidth(140 * g_scale);
-    ImGui::SliderInt(T("Zona muerta de los sticks (%)"), &g.stick_deadzone, 0, 30);
-    ImGui::SetItemTooltip("%s", T("Para un mando con drift (el personaje o la cámara se mueven solos): esa parte del recorrido\n"
-                          "del stick cuenta como centrada. 0 = sin cambios (el juego ya tiene la suya)."));
+    ImGui::SliderInt(T("Stick dead zone (%)"), &g.stick_deadzone, 0, 30);
+    ImGui::SetItemTooltip("%s", T("For a controller with drift (the character or camera move by themselves): that part of the\nstick's travel counts as centred. 0 = unchanged (the game has its own)."));
     {
-        const bool en = g.ui_lang != 0;
         const char *dp_labels[XCDE_DPAD_ACTION_COUNT];
-        for (int i = 0; i < XCDE_DPAD_ACTION_COUNT; i++) dp_labels[i] = xcde_dpad_action_label(i, en);
+        for (int i = 0; i < XCDE_DPAD_ACTION_COUNT; i++) dp_labels[i] = T(xcde_dpad_action_label(i));
         g.dpad_left_action = xcde_dpad_action_valid(g.dpad_left_action);
         g.dpad_right_action = xcde_dpad_action_valid(g.dpad_right_action);
         ImGui::SetNextItemWidth(240 * g_scale);
-        monado_combo(en ? "Exploration D-pad Left" : "Cruceta izquierda (exploración)", &g.dpad_left_action, dp_labels, XCDE_DPAD_ACTION_COUNT);
-        ImGui::SetItemTooltip("%s", en
-            ? "Action triggered by pressing D-pad Left during normal field exploration (e.g. Change Time).\nBattle Arts navigation, menus, and L/R/ZL/ZR combos stay unchanged."
-            : "Acción al pulsar Cruceta izquierda durante la exploración en el campo (p. ej. Cambiar hora).\nLa navegación de artes en combate, menús y combos con L/R/ZL/ZR no cambian.");
+        monado_combo(T("Exploration D-pad Left"), &g.dpad_left_action, dp_labels, XCDE_DPAD_ACTION_COUNT);
+        ImGui::SetItemTooltip("%s", T("Action triggered by pressing D-pad Left during normal field exploration (e.g. Change Time).\nBattle Arts navigation, menus, and L/R/ZL/ZR combos stay unchanged."));
         ImGui::SameLine();
         ImGui::SetNextItemWidth(240 * g_scale);
-        monado_combo(en ? "Exploration D-pad Right" : "Cruceta derecha (exploración)", &g.dpad_right_action, dp_labels, XCDE_DPAD_ACTION_COUNT);
-        ImGui::SetItemTooltip("%s", en
-            ? "Action triggered by pressing D-pad Right during normal field exploration (e.g. Change Time).\nBattle Arts navigation, menus, and L/R/ZL/ZR combos stay unchanged."
-            : "Acción al pulsar Cruceta derecha durante la exploración en el campo (p. ej. Cambiar hora).\nLa navegación de artes en combate, menús y combos con L/R/ZL/ZR no cambian.");
+        monado_combo(T("Exploration D-pad Right"), &g.dpad_right_action, dp_labels, XCDE_DPAD_ACTION_COUNT);
+        ImGui::SetItemTooltip("%s", T("Action triggered by pressing D-pad Right during normal field exploration (e.g. Change Time).\nBattle Arts navigation, menus, and L/R/ZL/ZR combos stay unchanged."));
     }
-    if (ImGui::CollapsingHeader(g.ui_lang ? "Overlay, Party Switch, Screenshot & HUD Hotkeys" : "Atajos de menú, cambio de personaje, captura y HUD")) {
-        auto hk_combo = [](const char *label, int *sc, int fb, bool allow_none, bool en) {
+    if (ImGui::CollapsingHeader(T("Overlay, Party Switch, Screenshot & HUD Hotkeys"))) {
+        auto hk_combo = [](const char *label, int *sc, int fb, bool allow_none, int lang) {
+            (void)lang;  // (texts go through T(), which reads g.ui_lang)
             ImGui::SetNextItemWidth(180 * g_scale);
-            if (monado_begin_combo(label, xcde_hotkey_label(*sc, fb, en))) {
+            if (monado_begin_combo(label, T(xcde_hotkey_label(*sc, fb)))) {
                 for (int i = allow_none ? 0 : 1; i < XCDE_HOTKEY_COUNT; i++) {
-                    const char *txt = i == 0 ? (en ? "None" : "Ninguna") : xcde_hotkey_choices[i].label;
+                    const char *txt = i == 0 ? (T("None")) : xcde_hotkey_choices[i].label;
                     bool sel = (*sc == xcde_hotkey_choices[i].scancode);
                     const int *const all[] = {&g.hotkey_menu, &g.hotkey_party, &g.hotkey_screenshot,
                                               &g.hotkey_hud_config, &g.hotkey_hud};
@@ -2831,23 +2573,23 @@ static void tab_controls() {
                 ImGui::EndCombo();
             }
         };
-        const bool en = g.ui_lang != 0;
-        hk_combo(en ? "Overlay menu key" : "Tecla del menú de opciones", &g.hotkey_menu, XCDE_KEY_F1, false, en);
+        const int lang = g.ui_lang;
+        hk_combo(T("Overlay menu key"), &g.hotkey_menu, XCDE_KEY_F1, false, lang);
         ImGui::SameLine();
-        ImGui::Checkbox(en ? "Start + Select opens overlay" : "Start + Select abre el menú", &g.menu_pad_combo);
-        hk_combo(en ? "Party switch key" : "Tecla cambio de personaje", &g.hotkey_party, XCDE_KEY_F2, true, en);
+        ImGui::Checkbox(T("Start + Select opens overlay"), &g.menu_pad_combo);
+        hk_combo(T("Party switch key"), &g.hotkey_party, XCDE_KEY_F2, true, lang);
         ImGui::SameLine();
-        hk_combo(en ? "Screenshot key" : "Tecla captura de pantalla", &g.hotkey_screenshot, XCDE_KEY_F12, true, en);
-        hk_combo(en ? "HUD Scaling menu key" : "Tecla del menú de escala del HUD", &g.hotkey_hud_config, XCDE_KEY_F3, true, en);
-        hk_combo(en ? "Toggle field HUD key" : "Tecla ocultar/mostrar HUD", &g.hotkey_hud, XCDE_KEY_F4, true, en);
+        hk_combo(T("Screenshot key"), &g.hotkey_screenshot, XCDE_KEY_F12, true, lang);
+        hk_combo(T("HUD Scaling menu key"), &g.hotkey_hud_config, XCDE_KEY_F3, true, lang);
+        hk_combo(T("Toggle field HUD key"), &g.hotkey_hud, XCDE_KEY_F4, true, lang);
     }
-    ImGui::TextDisabled("%s", T("Artes 1-8 y talento: en combate seleccionan el arte de ese hueco de la paleta y lo usan."));
+    ImGui::TextDisabled("%s", T("Arts 1-8 and talent: in battle they select the art in that palette slot and use it."));
     if (ImGui::BeginTable("binds", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_ScrollY,
                           ImVec2(0, ImGui::GetContentRegionAvail().y))) {
-        ImGui::TableSetupColumn(T("Acción (botón de Switch)"), ImGuiTableColumnFlags_WidthFixed, 220 * g_scale);
-        ImGui::TableSetupColumn(T("Tecla"), ImGuiTableColumnFlags_WidthFixed, 130 * g_scale);
-        ImGui::TableSetupColumn(T("Tecla 2"), ImGuiTableColumnFlags_WidthFixed, 130 * g_scale);
-        ImGui::TableSetupColumn(T("Mando"));
+        ImGui::TableSetupColumn(T("Action (Switch button)"), ImGuiTableColumnFlags_WidthFixed, 220 * g_scale);
+        ImGui::TableSetupColumn(T("Key"), ImGuiTableColumnFlags_WidthFixed, 130 * g_scale);
+        ImGui::TableSetupColumn(T("Key 2"), ImGuiTableColumnFlags_WidthFixed, 130 * g_scale);
+        ImGui::TableSetupColumn(T("Controller"));
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableHeadersRow();
         for (int i = 0; i < NACT; i++) {
@@ -2867,9 +2609,9 @@ static void tab_controls() {
                 snprintf(lbl, sizeof lbl, "%s##p", cap_dev == 1 && cap_slot == i ? "..." : T(k_pad_label[g.pad[i]]));
                 if (ImGui::Button(lbl, ImVec2(-1, 0))) { cap_dev = 1; cap_slot = i; cap_since = SDL_GetTicks(); cap_until = cap_since + 5000; }
             } else if (i < NSTICK) {
-                ImGui::TextDisabled("%s", T("(stick del mando)"));
+                ImGui::TextDisabled("%s", T("(controller stick)"));
             } else if (i < NACT - 2) {
-                ImGui::TextDisabled("%s", T("(cruceta + A)"));
+                ImGui::TextDisabled("%s", T("(d-pad + A)"));
             } else {
                 ImGui::TextDisabled(i == NACT - 2 ? "(L2 + L1)" : "(L2 + R1)");
             }
@@ -2882,34 +2624,41 @@ static void tab_controls() {
 // Cheats: options that are not part of the original game. The game reads them from xcde.ini at launch
 // (runtime/host/settings_ini.c); the F1 menu changes the same keys live.
 static void tab_cheats() {
-    ImGui::TextDisabled(g.ui_lang ? "Options that are not part of the original game. They apply when the game starts."
-                                  : "Opciones que no forman parte del juego original. Se aplican al iniciar el juego.");
-    ImGui::SeparatorText(T("Partidas guardadas"));
-    ImGui::Checkbox(T("99 ranuras de guardado manuales (además del autoguardado)"), &g.save_slots_99);
-    ImGui::SetItemTooltip("%s", T("El juego muestra cuatro tarjetas y permite 99 partidas manuales. Desactivado, vuelve a\n"
-                                  "sus 3 ranuras manuales nativas más el autoguardado.\n"
-                                  "Se aplica al iniciar el juego. Las partidas de las ranuras 04-99 siguen en save/, pero\n"
-                                  "no se listan hasta volver a activarlo."));
-    ImGui::SeparatorText(g.ui_lang ? "Movement" : "Movimiento");
-    static const char *rs_ui[] = {"Normal (x1)", "Rápida (x1.5)", "Muy rápida (x2)"};
+    ImGui::TextDisabled(T("Options that are not part of the original game. They apply when the game starts."));
+    ImGui::Checkbox(T("Enable cheats"), &g.cheats.cheats_enabled);  // [XCDE] master switch, off by default
+    ImGui::SetItemTooltip("%s", T("When off, no cheats are active and the game plays as originally intended;\nthe F1 menu also has no Cheats tab. The settings below are kept but greyed out\nand have no effect until cheats are enabled."));
+    ImGui::BeginDisabled(!g.cheats.cheats_enabled);
+    ImGui::SeparatorText(T("Movement"));
+    static const char *rs_ui[] = {"Normal (x1)", "Fast (x1.5)", "Very fast (x2)"};
     static const float rs_val[] = {1.0f, 1.5f, 2.0f};
     int rsi = g.run_speed >= 1.75f ? 2 : g.run_speed >= 1.25f ? 1 : 0;
     ImGui::SetNextItemWidth(340 * g_scale);
-    if (monado_combo(T("Velocidad al correr"), &rsi, TL(rs_ui, 3).p, 3)) g.run_speed = rs_val[rsi];
-    ImGui::SetItemTooltip("%s", T("Multiplica la velocidad del personaje controlado (también en combate). El juego sigue\n"
-                            "resolviendo el suelo y las colisiones; las animaciones mantienen su ritmo original.\n"
-                            "También se puede cambiar dentro del juego, en el menú, pestaña Trucos."));
+    if (monado_combo(T("Run speed"), &rsi, TL(rs_ui, 3).p, 3)) g.run_speed = rs_val[rsi];
+    int csi = g.climb_speed >= 1.75f ? 2 : g.climb_speed >= 1.25f ? 1 : 0;  // [XCDE] GH-402
+    ImGui::SetNextItemWidth(340 * g_scale);
+    if (monado_combo(T("Climbing speed"), &csi, TL(rs_ui, 3).p, 3)) g.climb_speed = rs_val[csi];
+    ImGui::SetItemTooltip("%s", T("Multiplies the speed of climbing ladders and vines. The run speed multiplier does not\naffect climbing; the game still resolves the climb and collisions.\nIt can also be changed in the game, in the menu's Cheats tab."));
+    ImGui::SetItemTooltip("%s", T("Multiplies the controlled character's movement speed (in battle too). The game still\nresolves the ground and collisions; animations keep their original timing.\nIt can also be changed in the game, in the menu's Cheats tab."));
     ImGui::BeginDisabled(g.run_speed <= 1.0f);
-    ImGui::Checkbox(g.ui_lang ? "Default speed during combat" : "Velocidad normal en combate", &g.run_speed_combat_default);
-    ImGui::SetItemTooltip("%s", g.ui_lang
-        ? "Uses the game's normal (x1) movement speed during combat while keeping the run speed multiplier in the field."
-        : "Usa la velocidad normal (x1) del juego durante el combate manteniendo el multiplicador de velocidad al explorar.");
+    ImGui::Checkbox(T("Default speed during combat"), &g.run_speed_combat_default);
+    ImGui::SetItemTooltip("%s", T("Uses the game's normal (x1) movement speed during combat while keeping the run speed multiplier in the field."));
     ImGui::EndDisabled();
     // [XCDE] Monado II cheats, with the F1 menu's own controls (runtime/ui/cheats_controls.h): Combat, Rewards and
     // Exploration. live = false: the game is not running, so they apply at the next launch.
-    monado_cheat_controls(&g.cheats, g.ui_lang != 0);
-    ImGui::TextWrapped("%s", g.ui_lang ? "You can also change them in the F1 menu during play, where they apply at once."
-                                       : "También puedes cambiarlos en el menú F1 durante la partida, donde se aplican al momento.");
+    monado_cheat_controls(&g.cheats, g.ui_lang);
+    ImGui::TextWrapped("%s", T("You can also change them in the F1 menu during play, where they apply at once."));
+    ImGui::EndDisabled();
+}
+
+// Quality of life: convenience features that give no advantage (99 save slots, auto-loot, loot-popup suppression and
+// the overflow stash). They are not gated by the cheats master switch and have their own toggles.
+static void tab_qol() {
+    ImGui::TextDisabled(T("Options that are not part of the original game. They apply when the game starts."));
+    ImGui::SeparatorText(T("Save files"));
+    ImGui::Checkbox(T("99 manual save slots (plus the autosave)"), &g.save_slots_99);
+    ImGui::SetItemTooltip("%s", T("The game shows four cards and allows 99 manual saves. Off, it goes back to\nits native 3 manual slots plus the autosave.\nApplies when the game starts. Saves in slots 04-99 stay in save/ but\nare not listed until it is turned back on."));
+    ImGui::SeparatorText(T("Exploration"));
+    monado_qol_controls(&g.cheats, g.ui_lang);
 }
 
 // Mods: every folder in mods/ with a romfs/ inside (runtime/services/romfs_virtual.c applies them alphabetically,
@@ -2990,7 +2739,7 @@ static void make_report() {
     }
     std::vector<std::string> crashes = list_dir("crash", "crash_*.txt");
     if (!crashes.empty()) files.push_back("crash/" + crashes.back());  // (crash_<stamp>.txt sorts by date)
-    if (files.empty()) { g_status = T("No hay nada que reportar todavía (ni logs ni xcde.ini)"); return; }
+    if (files.empty()) { g_status = T("Nothing to report yet (no logs or xcde.ini)"); return; }
     SDL_CreateDirectory(path("reports").c_str());
     char stamp[32];
     time_t now = time(NULL);
@@ -3004,7 +2753,7 @@ static void make_report() {
         g_status = "Could not create the report (bsdtar from libarchive is needed)";
         return;
     }
-    g_status = std::string(T("Reporte creado: ")) + zip + T(" (adjúntalo al reportar el problema)");
+    g_status = std::string(T("Report created: ")) + zip + T(" (attach it to the bug report)");
     open_folder(path("reports"));
 #else
     std::vector<std::string> files;
@@ -3038,7 +2787,7 @@ static void make_report() {
         std::string dmp = "crash/" + newest.substr(0, newest.size() - 4) + ".dmp";
         if (GetFileAttributesW(WPath(path(dmp.c_str())).c_str()) != INVALID_FILE_ATTRIBUTES) files.push_back(dmp);
     }
-    if (files.empty()) { g_status = T("No hay nada que reportar todavía (ni logs ni xcde.ini)"); return; }
+    if (files.empty()) { g_status = T("Nothing to report yet (no logs or xcde.ini)"); return; }
     SDL_CreateDirectory(path("reports").c_str());
     char stamp[32];
     time_t now = time(NULL);
@@ -3053,7 +2802,7 @@ static void make_report() {
     PROCESS_INFORMATION pi;
     std::wstring wtar = WPath(tar), wcmd = W(cmd);
     if (!CreateProcessW(wtar.c_str(), wcmd.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, WPath(g_root).c_str(), &si, &pi)) {
-        g_status = T("No se pudo crear el reporte (falta tar.exe de Windows)");
+        g_status = T("Could not create the report (Windows' tar.exe is missing)");
         return;
     }
     WaitForSingleObject(pi.hProcess, 30000);
@@ -3061,8 +2810,8 @@ static void make_report() {
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
-    if (code) { g_status = T("No se pudo crear el reporte"); return; }
-    g_status = std::string(T("Reporte creado: ")) + zip + T(" (adjúntalo al reportar el problema)");
+    if (code) { g_status = T("Could not create the report"); return; }
+    g_status = std::string(T("Report created: ")) + zip + T(" (attach it to the bug report)");
     shell_open(path("reports"));
 #endif
 }
@@ -3087,26 +2836,21 @@ static void sync_mod_order() {
 }
 
 static void tab_mods() {
-    const bool en = g.ui_lang != 0;
     static bool scanned;
     if (!scanned) { scanned = true; scan_mods(); g_conflicts_dirty = true; }
     if (g_conflicts_dirty) scan_mod_conflicts();
-    ImGui::TextWrapped("%s", en
-        ? "Place each mod in mods/<name>/romfs/... (same layout as Ryujinx / yuzu). Mods load from top to bottom: if two mods change the same file, the lower one wins. Code mods (exefs, .pchtxt / IPS) do not apply."
-        : "Pon cada mod en mods/<nombre>/romfs/... (misma estructura que Ryujinx / yuzu). Los mods se aplican de arriba a abajo: si dos mods cambian el mismo archivo, gana el de más abajo. Los mods de código (exefs, .pchtxt / IPS) no funcionan.");
-    ImGui::TextWrapped("%s", en
-        ? "BDAT patches (mods/<name>/bdat/<file>.json) change single table values instead of whole .bdat files, so several of them combine."
-        : "Los parches BDAT (mods/<nombre>/bdat/<archivo>.json) cambian valores sueltos de las tablas en vez del .bdat entero, así que varios se combinan.");
-    if (ImGui::Button(T("Abrir carpeta de mods"))) open_or_create_folder("mods");
+    ImGui::TextWrapped("%s", T("Place each mod in mods/<name>/romfs/... (same layout as Ryujinx / yuzu). Mods load from top to bottom: if two mods change the same file, the lower one wins. Code mods (exefs, .pchtxt / IPS) do not apply."));
+    ImGui::TextWrapped("%s", T("BDAT patches (mods/<name>/bdat/<file>.json) change single table values instead of whole .bdat files, so several of them combine."));
+    if (ImGui::Button(T("Open mods folder"))) open_or_create_folder("mods");
     ImGui::SameLine();
-    if (ImGui::Button(T("Actualizar lista"))) { scan_mods(); g_conflicts_dirty = true; }
+    if (ImGui::Button(T("Refresh list"))) { scan_mods(); g_conflicts_dirty = true; }
     if (!g_mod_conflicts.empty()) {
         ImGui::SameLine();
-        ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f), en ? "  %zu file conflict(s)" : "  %zu conflicto(s) de archivos",
+        ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f), T("  %zu file conflict(s)"),
                            g_mod_conflicts.size());
         if (ImGui::IsItemHovered()) {
             ImGui::BeginTooltip();
-            ImGui::TextUnformatted(en ? "Overlapping files (bottom-most mod wins):" : "Archivos repetidos (gana el mod más abajo):");
+            ImGui::TextUnformatted(T("Overlapping files (bottom-most mod wins):"));
             for (size_t i = 0; i < g_mod_conflicts.size() && i < 12; i++) {
                 const auto &c = g_mod_conflicts[i];
                 ImGui::BulletText("%s -> %s", c.file.c_str(), c.mods.back().c_str());
@@ -3120,7 +2864,7 @@ static void tab_mods() {
     for (size_t i = 0; i < g_mods.size(); i++)
         if (g_mods[i].present && !is_icon_mod(g_mods[i].name)) visible.push_back(i);
     if (visible.empty()) {
-        ImGui::TextDisabled("%s", T("No hay mods instalados."));
+        ImGui::TextDisabled("%s", T("No mods installed."));
         return;
     }
     for (size_t vi = 0; vi < visible.size(); vi++) {
@@ -3141,11 +2885,10 @@ static void tab_mods() {
             xcde_mod_conflict_counts(g_mod_conflicts, m.name, &nconf, &lost);
             if (nconf > 0) {
                 ImGui::SameLine();
-                ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f), en ? "[%d conflict%s]" : "[%d conflicto%s]",
+                ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f), T("[%d conflict%s]"),
                                    nconf, nconf == 1 ? "" : "s");
                 if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip(en ? "%d of these files are replaced by a mod lower in the list; this mod wins the other %d."
-                                         : "%d de estos archivos los reemplaza un mod más abajo; este mod gana los otros %d.",
+                    ImGui::SetTooltip(T("%d of these files are replaced by a mod lower in the list; this mod wins the other %d."),
                                       lost, nconf - lost);
             }
         }
@@ -3154,19 +2897,18 @@ static void tab_mods() {
 }
 
 static void tab_audio() {
-    const bool en = g.ui_lang != 0;
     ImGui::SeparatorText(T("Audio"));
     ImGui::SetNextItemWidth(300 * g_scale);
-    ImGui::SliderInt(T("Volumen"), &g.volume, 0, 200, "%d%%");
+    ImGui::SliderInt(T("Volume"), &g.volume, 0, 200, "%d%%");
     {   // [XCDE] Audio output device picker
         static bool audio_inited;
         if (!audio_inited) { SDL_InitSubSystem(SDL_INIT_AUDIO); audio_inited = true; }
         int ndev = 0;
         SDL_AudioDeviceID *devs = SDL_GetAudioPlaybackDevices(&ndev);
-        const char *cur = g.audio_device[0] ? g.audio_device : (en ? "System default" : "Predeterminado del sistema");
+        const char *cur = g.audio_device[0] ? g.audio_device : (T("System default"));
         ImGui::SetNextItemWidth(340 * g_scale);
-        if (monado_begin_combo(en ? "Audio device" : "Dispositivo de audio", cur)) {
-            if (ImGui::Selectable(en ? "System default" : "Predeterminado del sistema", !g.audio_device[0]))
+        if (monado_begin_combo(T("Audio device"), cur)) {
+            if (ImGui::Selectable(T("System default"), !g.audio_device[0]))
                 g.audio_device[0] = 0;
             for (int i = 0; devs && i < ndev; i++) {
                 const char *dn = SDL_GetAudioDeviceName(devs[i]);
@@ -3178,20 +2920,24 @@ static void tab_audio() {
         }
         SDL_free(devs);
     }
-    static const char *audio_modes[] = {"Automático (5.1 si es compatible)", "Estéreo (2.0)", "Envolvente 5.1"};
+    static const char *audio_modes[] = {"Auto (5.1 if supported)", "Stereo (2.0)", "Surround 5.1"};
     ImGui::SetNextItemWidth(300 * g_scale);
     int am = audio_out_valid(g.audio_channels);
-    if (monado_combo(T("Salida de audio"), &am, TL(audio_modes, AUDIO_OUT_COUNT).p, AUDIO_OUT_COUNT))
+    if (monado_combo(T("Audio output"), &am, TL(audio_modes, AUDIO_OUT_COUNT).p, AUDIO_OUT_COUNT))
         g.audio_channels = audio_out_valid(am);
-    ImGui::SetItemTooltip("%s", g.ui_lang
-        ? "Auto uses 5.1 LPCM surround on 5.1/7.1 devices and Stereo otherwise.\nThe Switch game mixes up to 5.1 (SDL maps 5.1 onto 7.1 devices)."
-        : "Automático usa sonido envolvente 5.1 LPCM en dispositivos 5.1/7.1 y estéreo en el resto.\nEl juego de Switch mezcla hasta 5.1 (SDL adapta 5.1 a dispositivos 7.1).");
-    ImGui::Checkbox(en ? "Mute audio when unfocused" : "Silenciar audio en segundo plano", &g.mute_unfocused);
-    ImGui::Checkbox(T("Sonido de los vídeos"), &g.movie_audio);
-    ImGui::SeparatorText(T("Idioma del juego"));
+    ImGui::SetItemTooltip("%s", T("Auto uses 5.1 LPCM surround on 5.1/7.1 devices and Stereo otherwise.\nThe Switch game mixes up to 5.1 (SDL maps 5.1 onto 7.1 devices)."));
+    ImGui::Checkbox(T("Mute audio when unfocused"), &g.mute_unfocused);
+    ImGui::Checkbox(T("Video sound"), &g.movie_audio);
+    ImGui::Checkbox(T("Battle/Overworld subtitles"), &g.battle_overworld_subtitles);
+    ImGui::SeparatorText(T("Game language"));
     ImGui::SetNextItemWidth(260 * g_scale);
-    monado_combo(T("Idioma"), &g.lang, TL(k_lang_ui, 10).p, 10);
-    ImGui::TextDisabled("%s", T("Textos del juego. Solo los idiomas que incluya tu copia; si uno falla, vuelve a Inglés."));
+    monado_combo(T("Language"), &g.lang, TL(k_lang_ui, 10).p, 10);
+    monado_combo(T("Second language"), &g.lang2, TL(k_lang_ui, 10).p, 10);
+    ImGui::Checkbox(T("Enable text language swap"), &g.textswap);
+    ImGui::BeginDisabled(!g.textswap);
+    ImGui::Checkbox(T("Show text swap notification"), &g.textswap_notify);
+    ImGui::EndDisabled();
+    ImGui::TextDisabled("%s", T("The game's text. Only the languages your copy includes; if one fails, it goes back to English."));
 }
 
 // [XCDE] start-up trace (build/launcher.log) and a visible error instead of a silent exit: a PC where the launcher "did
@@ -3254,9 +3000,19 @@ static ImFont *g_heading_font;
 static void launcher_fonts(ImGuiIO &io, float scale, float density) {
     io.Fonts->Clear();
     ImFontConfig cfg; cfg.OversampleH = 2; cfg.OversampleV = 2;
+    // [XCDE] Glyph coverage by UI language: Latin-extended for en/es (the ImGui default stops at U+00FF, which lacks
+    // e.g. 'œ'/'€'); CJK fallback fonts below are always merged (full coverage for the active CJK language, just
+    // the language-selector endonyms otherwise), because Segoe UI / base Noto Sans have no CJK glyphs.
+    static const ImWchar ranges_latin[] = {0x0020, 0x00FF, 0x0100, 0x024F, 0x0400, 0x052F, 0x1E00, 0x1EFF, 0x2000, 0x206F, 0x20A0, 0x20BF, 0};
+    cfg.GlyphRanges = ranges_latin;
 #ifdef _WIN32
     static const char *body_files[] = {"C:\\Windows\\Fonts\\segoeui.ttf"};
     static const char *head_files[] = {"C:\\Windows\\Fonts\\seguisb.ttf", "C:\\Windows\\Fonts\\segoeui.ttf"};
+    static const char *ja_body_files[] = {"C:\\Windows\\Fonts\\YuGothR.ttc", "C:\\Windows\\Fonts\\YuGothM.ttc", "C:\\Windows\\Fonts\\msgothic.ttc"};
+    static const char *ja_head_files[] = {"C:\\Windows\\Fonts\\YuGothB.ttc", "C:\\Windows\\Fonts\\YuGothR.ttc", "C:\\Windows\\Fonts\\msgothic.ttc"};
+    // (Microsoft JhengHei for Traditional Chinese, as in the zh-TW contribution patch; MingLiu/SimSun as fallbacks.)
+    static const char *zh_body_files[] = {"C:\\Windows\\Fonts\\msjh.ttc", "C:\\Windows\\Fonts\\mingliu.ttc", "C:\\Windows\\Fonts\\simsun.ttc"};
+    static const char *zh_head_files[] = {"C:\\Windows\\Fonts\\msjhbd.ttc", "C:\\Windows\\Fonts\\msjh.ttc", "C:\\Windows\\Fonts\\mingliu.ttc", "C:\\Windows\\Fonts\\simsun.ttc"};
 #else
     static bool fc_checked = false;
     static std::string fc_body, fc_head;
@@ -3279,6 +3035,21 @@ static void launcher_fonts(ImGuiIO &io, float scale, float density) {
                                        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
                                        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
                                        "/usr/share/fonts/liberation/LiberationSans-Bold.ttf", "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Bold.ttf"};
+    // (TrueType/glyf Japanese fallbacks first; CFF-flavored Noto CJK is skipped by xcde_ui_font_is_truetype.)
+    static const char *ja_body_files[] = {"/usr/share/fonts/truetype/takao/TakaoPGothic.ttf", "/usr/share/fonts/truetype/takao/TakaoGothic.ttf",
+                                          "/usr/share/fonts/truetype/ipaexfont-gothic/ipaexg.ttf", "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
+                                          "/usr/share/fonts/truetype/vlgothic/VL-Gothic-Regular.ttf", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                                          "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"};
+    static const char *ja_head_files[] = {"/usr/share/fonts/truetype/takao/TakaoPGothic-Bold.ttf", "/usr/share/fonts/truetype/takao/TakaoGothic-Bold.ttf",
+                                          "/usr/share/fonts/truetype/ipaexfont-gothic/ipaexg.ttf", "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
+                                          "/usr/share/fonts/truetype/vlgothic/VL-Gothic-Regular.ttf", "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+                                          "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc"};
+    static const char *zh_body_files[] = {"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+                                          "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+                                          "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", "/usr/share/fonts/truetype/arphic/uming.ttc"};
+    static const char *zh_head_files[] = {"/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
+                                          "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc", "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+                                          "/usr/share/fonts/truetype/arphic/ukai.ttc", "/usr/share/fonts/truetype/arphic/uming.ttc"};
 #endif
     auto add = [&](const char *const *files, size_t n, float px) -> ImFont * {
         for (size_t i = 0; i < n; i++) {
@@ -3289,17 +3060,58 @@ static void launcher_fonts(ImGuiIO &io, float scale, float density) {
         }
         return nullptr;
     };
+    // Merge a CJK fallback font into the just-loaded font (must run right after it: MergeMode joins the last font).
+    // The active CJK language merges its full coverage (Japanese: ImGui's Japanese set; Chinese: exactly the
+    // catalog's characters - ImGui's sets are Simplified-only or ~21000 glyphs); any other language merges only
+    // the selector endonyms' glyphs (ranges_endonym: 日本語/繁體中文 otherwise show as "???", Segoe UI has no CJK).
+    static ImWchar ranges_endonym[129] = {};  // (static: ImGui keeps the GlyphRanges pointer and rasterizes at atlas build, after this returns; 2*64+1: the helper caps at 64 code points)
+    (void)xcde_ui_endonym_glyph_ranges(ranges_endonym, (int)(sizeof ranges_endonym / sizeof *ranges_endonym));
+    static ImWchar ranges_zh_buf[8192] = {};
+    const ImWchar *ranges_zh = xcde_ui_glyph_ranges_for_locale(XCDE_UI_ZH_TW, ranges_zh_buf, (int)(sizeof ranges_zh_buf / sizeof *ranges_zh_buf))
+        ? ranges_zh_buf : io.Fonts->GetGlyphRangesChineseSimplifiedCommon();  // (fallback if the catalog ever outgrows the buffer)
+    static ImWchar ranges_cn_buf[8192] = {};
+    const ImWchar *ranges_cn = xcde_ui_glyph_ranges_for_locale(XCDE_UI_ZH_CN, ranges_cn_buf, (int)(sizeof ranges_cn_buf / sizeof *ranges_cn_buf))
+        ? ranges_cn_buf : io.Fonts->GetGlyphRangesChineseSimplifiedCommon();
+    auto add_cjk_fallback = [&](const char *const *files, size_t n, float px, const ImWchar *ranges, const char *fc_lang) {
+        ImFontConfig m = cfg; m.MergeMode = true; m.GlyphRanges = ranges;
+        for (size_t i = 0; i < n; i++) {
+            SDL_PathInfo pi;
+            if (SDL_GetPathInfo(files[i], &pi) && xcde_ui_font_is_truetype(files[i]) && io.Fonts->AddFontFromFileTTF(files[i], px, &m)) return;
+        }
+#ifndef _WIN32
+        static std::string fc_ja, fc_tw, fc_cn;
+        static bool fc_ja_checked = false, fc_tw_checked = false, fc_cn_checked = false;
+        std::string &fc = !strcmp(fc_lang, "ja") ? fc_ja : !strcmp(fc_lang, "zh-CN") ? fc_cn : fc_tw;
+        bool &fc_checked = !strcmp(fc_lang, "ja") ? fc_ja_checked : !strcmp(fc_lang, "zh-CN") ? fc_cn_checked : fc_tw_checked;
+        if (!fc_checked) { fc_checked = true; fc = fc_match_font((std::string("sans-serif:lang=") + fc_lang).c_str()); }
+        if (!fc.empty() && xcde_ui_font_is_truetype(fc.c_str())) io.Fonts->AddFontFromFileTTF(fc.c_str(), px, &m);
+#endif
+    };
     ImFont *body = nullptr;
 #ifndef _WIN32
     if (!fc_body.empty()) body = io.Fonts->AddFontFromFileTTF(fc_body.c_str(), 17.0f * scale * density, &cfg);
 #endif
     if (!body) body = add(body_files, sizeof body_files / sizeof *body_files, 17.0f * scale * density);
     if (!body) { ImFontConfig d; d.SizePixels = 13.0f * scale * density; body = io.Fonts->AddFontDefault(&d); }
+    add_cjk_fallback(ja_body_files, sizeof ja_body_files / sizeof *ja_body_files, 17.0f * scale * density,
+                     g.ui_lang == XCDE_UI_JA ? io.Fonts->GetGlyphRangesJapanese() : ranges_endonym, "ja");
+    add_cjk_fallback(zh_body_files, sizeof zh_body_files / sizeof *zh_body_files, 17.0f * scale * density,
+                     g.ui_lang == XCDE_UI_ZH_TW ? ranges_zh : ranges_endonym, "zh-TW");
+    add_cjk_fallback(zh_body_files, sizeof zh_body_files / sizeof *zh_body_files, 17.0f * scale * density,
+                     g.ui_lang == XCDE_UI_ZH_CN ? ranges_cn : ranges_endonym, "zh-CN");
     ImFont *head = nullptr;
 #ifndef _WIN32
     if (!fc_head.empty()) head = io.Fonts->AddFontFromFileTTF(fc_head.c_str(), 34.0f * scale * density, &cfg);
 #endif
     if (!head) head = add(head_files, sizeof head_files / sizeof *head_files, 34.0f * scale * density);
+    if (head && head != body) {
+        add_cjk_fallback(ja_head_files, sizeof ja_head_files / sizeof *ja_head_files, 34.0f * scale * density,
+                         g.ui_lang == XCDE_UI_JA ? io.Fonts->GetGlyphRangesJapanese() : ranges_endonym, "ja");
+        add_cjk_fallback(zh_head_files, sizeof zh_head_files / sizeof *zh_head_files, 34.0f * scale * density,
+                         g.ui_lang == XCDE_UI_ZH_TW ? ranges_zh : ranges_endonym, "zh-TW");
+        add_cjk_fallback(zh_head_files, sizeof zh_head_files / sizeof *zh_head_files, 34.0f * scale * density,
+                         g.ui_lang == XCDE_UI_ZH_CN ? ranges_cn : ranges_endonym, "zh-CN");
+    }
     g_heading_font = head ? head : body;
     io.FontGlobalScale = 1.0f / density;
 }
@@ -3322,7 +3134,7 @@ static void launcher_header(float scale) {
     art->AddLine(ImVec2(ring.x-16*scale, ring.y+25*scale), ImVec2(ring.x-36*scale, ring.y+59*scale), IM_COL32(219,48,76,255), 6*scale);
     art->AddCircle(ring, 15*scale, IM_COL32(95,221,230,255), 48, 2*scale);
     ImGui::SetCursorScreenPos(ImVec2(hp.x + 22*scale, hp.y + 19*scale));
-    ImGui::TextColored(monado_teal(), "%s", g.ui_lang ? "NATIVE PC EDITION" : "EDICIÓN NATIVA PARA PC");
+    ImGui::TextColored(monado_teal(), "%s", T("NATIVE PC EDITION"));
     ImGui::SetCursorScreenPos(ImVec2(hp.x + 22*scale, ImGui::GetCursorScreenPos().y));
     ImGui::PushFont(g_heading_font);
     ImGui::TextUnformatted("MONADO");
@@ -3354,6 +3166,18 @@ int main(int argc, char **argv) {
     bool shot_pc = shot && argc > 4 && !strcmp(argv[4], "precompile");  // (... <tab> precompile: the bar after ~5 s of a run)
     bool force_launcher = false;
     for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--launcher")) force_launcher = true;
+    // Diagnostic modes (formerly the "Play Monado (performance metrics).bat" / "(stutter diagnostics).bat"
+    // wrappers): setting the variables here, the launcher starts the game the same way with no wrapper file.
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--metrics")) {
+            SDL_CreateDirectory(path("build").c_str());
+            env_set_u8("XCDE_METRICS", path("build/native_metrics.csv"));
+        } else if (!strcmp(argv[i], "--stutter-diagnostics")) {
+            env_set_u8("XCDE_HITCH_SAMPLE", "1");
+            env_set_u8("XCDE_SAMPLE_HZ", "500");
+            env_set_u8("XCDE_SAMPLE_CALLERS", "1");
+        }
+    }
 #ifdef _WIN32
     g_llog = xcde_utf8_fopen((g_root + "\\build\\launcher.log").c_str(), "w");
     SetUnhandledExceptionFilter(crash_filter);
@@ -3363,7 +3187,7 @@ int main(int argc, char **argv) {
     llog("launcher start, root %s", g_root.c_str());
     load();
     check_game_version();  // [XCDE] GitHub #18: refuse launching on another game version's files
-    if (!shot && !force_launcher && g.skip_launcher && exists("targets/exefs/main") && have_game_exe() &&
+    if (!shot && !force_launcher && g.skip_launcher && dump_is_valid(effective_dump_dir()) && have_game_exe() &&
         !*g_mismatch_desc && gc_ready()) {
         llog("skip_launcher enabled and gamebuild ready: starting game directly");
         launch_game_process();
@@ -3418,7 +3242,12 @@ int main(int argc, char **argv) {
     }
     if (shot && argc>5) { int h=std::clamp(atoi(argv[5]),540,2160); SDL_SetWindowSize(win,h*16/9,h); }
     SDL_SetWindowPosition(win, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+    if (shot && argc>4) { int sl = xcde_ui_lang_find(argv[4]); if (sl >= 0) g.ui_lang = sl; }  // (--shot <file> <tab> <lang>)
     launcher_fonts(io, scale, density);
+    int fonts_lang = g.ui_lang;  // (the language the current font atlas was built for)
+    int pending_ui_lang = g.ui_lang;  // (a language pick, applied at the top of the next frame together with the font
+                                       // rebuild below: applying it mid-frame would draw the new language's strings with
+                                       // the old atlas - every not-yet-loaded glyph (e.g. Japanese) shows as '?' for that frame)
     monado_launcher_theme(scale);
     ImGui_ImplSDL3_InitForSDLRenderer(win, ren);
     ImGui_ImplSDLRenderer3_Init(ren);
@@ -3427,7 +3256,6 @@ int main(int argc, char **argv) {
     // release itself, so a banner sending the player to download one by hand would only confuse them.
     bool from_recomplauncher = !env_u8("RECOMPLAUNCHER").empty();
     if (!shot && g_upd_auto && upd_is_release_build() && !from_recomplauncher) upd_start(false);
-    if (shot && argc>4 && !strcmp(argv[4],"es")) g.ui_lang=0;
     bool have_game = dump_is_valid(effective_dump_dir());
     bool have_exe = have_game_exe();
     bool run = true, launched = false;
@@ -3439,14 +3267,14 @@ int main(int argc, char **argv) {
     auto save_pending = [&]() -> bool {
         if (g_mod_dirty || memcmp(&saved_cfg, &g, sizeof g) != 0) {
             pc_forget();  // (the memoized answer described the old settings and/or environment)
-            if (!save()) { g_status = T("No se pudieron guardar los ajustes"); return false; }
+            if (!save()) { g_status = T("Could not save the settings"); return false; }
             memcpy(&saved_cfg, &g, sizeof g);
             g_mod_dirty = false;
         }
         return true;
     };
-    static const int shot_section[] = {1, 2, 4, 5, 0, 6, 3};  // --shot tab: graphics, controls, audio, mods, home, diagnostics, cheats
-    int section=shot ? (shot_tab >= 0 && shot_tab < 7 ? shot_section[shot_tab] : 0) : 0;
+    static const int shot_section[] = {1, 2, 5, 6, 0, 7, 3, 4};  // --shot tab: graphics, controls, audio, mods, home, diagnostics, cheats, quality of life
+    int section=shot ? (shot_tab >= 0 && shot_tab < 8 ? shot_section[shot_tab] : 0) : 0;
     uint64_t last_input=SDL_GetTicks(); bool got_event=false;
     // [XCDE] T282 review: answer "shaders prepared?" once before the window appears. The status walk measured 71-72 ms on
     // the full dump, but a cold / network drive can take seconds: do it before the first frame instead of freezing one,
@@ -3463,12 +3291,14 @@ int main(int argc, char **argv) {
             if (e.type == SDL_EVENT_QUIT) run = false;
             if (e.type == SDL_EVENT_GAMEPAD_ADDED) SDL_OpenGamepad(e.gdevice.which);
         }
+        if (pending_ui_lang != g.ui_lang) g.ui_lang = pending_ui_lang;  // (apply last frame's pick before the rebuild check, never mid-frame)
         if (!shot) {  // the window moved to a monitor with another scale: re-rasterize the fonts and resize the style
             float nd = SDL_GetWindowPixelDensity(win); if (nd <= 0) nd = 1;
             float ns = SDL_GetWindowDisplayScale(win) / nd; if (ns <= 0) ns = 1;
-            if (fabsf(nd - density) > 0.01f || fabsf(ns - scale) > 0.01f) {
+            if (fabsf(nd - density) > 0.01f || fabsf(ns - scale) > 0.01f || g.ui_lang != fonts_lang) {
                 ImGui_ImplSDLRenderer3_DestroyFontsTexture();
                 launcher_fonts(io, ns, nd);
+                fonts_lang = g.ui_lang;
                 ImGui::GetStyle().ScaleAllSizes(ns / scale);
                 scale = ns; density = nd; g_scale = scale;
             }
@@ -3489,62 +3319,61 @@ int main(int argc, char **argv) {
             g_gc_auto = false;
         }
         ImGui::BeginDisabled(pc_running() || gc_running() || g_dump_pending);
-        if (ImGui::Button(g_dump_pending ? "..." : g.ui_lang ? "Select game dump" : "Elegir volcado del juego")) {
+        if (ImGui::Button(g_dump_pending ? "..." : T("Select game dump"))) {
             if (!g_dump_lock) g_dump_lock = SDL_CreateMutex();
             g_dump_pending = true;
             SDL_ShowOpenFolderDialog(dump_selected, nullptr, win, NULL, false);
         }
         ImGui::EndDisabled();
-        ImGui::SetItemTooltip("%s", g.ui_lang ? "The folder with exefs/ and romfs/ (version 2.0.0). Saved in xcde.ini."
-                                              : "La carpeta con exefs/ y romfs/ (versión 2.0.0). Se guarda en xcde.ini.");
+        ImGui::SetItemTooltip("%s", T("The folder with exefs/ and romfs/ (version 2.0.0). Saved in xcde.ini."));
         ImGui::SameLine();
-        ImGui::TextUnformatted(have_game ? (g.ui_lang ? "Game files found" : "Archivos del juego encontrados")
-                                         : (g.ui_lang ? "Select your game files" : "Elige los archivos del juego"));
+        ImGui::TextUnformatted(have_game ? (T("Game files found"))
+                                         : (T("Select your game files")));
         ImGui::SameLine();
-        {   // [XCDE] the launcher's own language (Spanish / English), saved with the settings
-            static const char *ll[] = {"Español", "English"};
-            const char *lbl = T("Idioma del launcher");
+        {   // [XCDE] the launcher's own language (endonyms from runtime/ui_locale.h), saved with the settings
+            const char *lbl = T("Launcher language");
             float w = 150 * scale + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize(lbl).x;
             ImGui::SetCursorPosX(fmaxf(ImGui::GetCursorPosX(), ImGui::GetContentRegionMax().x - w));
             ImGui::SetNextItemWidth(150 * scale);
-            ImGui::Combo(lbl, &g.ui_lang, ll, 2);
+            {   // (listed alphabetically by endonym via xcde_ui_display_order; the pick maps back to the registry
+                // index and into pending_ui_lang, applied next frame with the font rebuild)
+                int order[XCDE_UI_LANG_COUNT];
+                const char *names_sorted[XCDE_UI_LANG_COUNT];
+                xcde_ui_display_order(order);
+                int pick = 0;
+                for (int i = 0; i < XCDE_UI_LANG_COUNT; i++) {
+                    names_sorted[i] = xcde_ui_names[order[i]];
+                    if (order[i] == g.ui_lang) pick = i;
+                }
+                if (ImGui::Combo(lbl, &pick, names_sorted, XCDE_UI_LANG_COUNT)) pending_ui_lang = order[pick];
+            }
         }
         float bottom = ImGui::GetFrameHeightWithSpacing() * (pc_running() ? 3.3f : 2.2f) + ImGui::GetStyle().ItemSpacing.y;
 
         ImGui::BeginChild("navigation",ImVec2(224*scale,-bottom),0,ImGuiWindowFlags_AlwaysUseWindowPadding);
-        ImGui::TextDisabled("%s", g.ui_lang ? "CONFIGURATION" : "CONFIGURACIÓN");
+        ImGui::TextDisabled("%s", T("CONFIGURATION"));
         ImGui::Spacing();
-        const char *es[]={"Inicio","Gráficos","Controles","Trucos","Audio e idioma","Mods","Diagnóstico"};
-        const char *en[]={"Home","Graphics","Controls","Cheats","Audio & language","Mods","Diagnostics"};
+        const char *en[]={"Home","Graphics","Controls","Cheats","Quality of life","Audio & language","Mods","Diagnostics"};
         static int shown_section = -1;
         ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(.50f,.13f,.19f,1));  // the selected page: the crimson accent
         ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(.65f,.18f,.24f,1));
         ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(.75f,.20f,.26f,1));
-        for (int i=0;i<7;i++) if (ImGui::Selectable(g.ui_lang ? en[i] : es[i],section==i,0,ImVec2(0,38*scale))) section=i;
+        for (int i=0;i<8;i++) if (ImGui::Selectable(T(en[i]),section==i,0,ImVec2(0,38*scale))) section=i;
         ImGui::PopStyleColor(3);
-        ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
-        ImGui::TextColored(monado_teal(), "MONADO");
-        ImGui::TextWrapped("%s", g.ui_lang ? "Your world. Your setup." : "Tu mundo. Tu configuración.");
         ImGui::EndChild(); ImGui::SameLine();
         if (shown_section != section) { ImGui::SetNextWindowScroll(ImVec2(0, 0)); shown_section = section; }
         ImGui::BeginChild("content",ImVec2(0,-bottom),0,ImGuiWindowFlags_AlwaysUseWindowPadding);
         ImGui::PushItemWidth(fminf(340*scale,ImGui::GetContentRegionAvail().x*0.60f));
         switch(section) {
         case 0: tab_home(); break; case 1: tab_graphics(); break; case 2: tab_controls(); break;
-        case 3: tab_cheats(); break; case 4: tab_audio(); break; case 5: tab_mods(); break; default: tab_diagnostics(); break;
+        case 3: tab_cheats(); break; case 4: tab_qol(); break; case 5: tab_audio(); break; case 6: tab_mods(); break; default: tab_diagnostics(); break;
         }
         ImGui::PopItemWidth(); ImGui::EndChild();
         ImGui::Separator();
         int frame_pc_status = pc_status();  // (the central backoff keeps a slow UNKNOWN probe from freezing every frame)
-        if (!have_game) ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s", T("Faltan los archivos del juego en targets/ (exefs y romfs de tu copia)."));
-        else if (!have_exe) ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), T("Falta %s (compila el juego primero)."), GAME_EXE);
-        else if (*g_mismatch_desc) ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), g.ui_lang ?
-            "The game files in targets\\exefs\\%s are from another game version (their build id is %s).\n"
-            "This build only works with the game version inside this package (build id %s). Restore the\n"
-            "package's original targets\\exefs (the exact same game version) and start again." :
-            "Los archivos targets\\exefs\\%s son de otra versión del juego (su build id es %s).\n"
-            "Este build solo funciona con la versión que trae el paquete (build id %s). Restaura los\n"
-            "targets\\exefs originales del paquete (esa misma versión del juego) y vuelve a empezar.",
+        if (!have_game) ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s", T("The game files are missing in targets/ (exefs and romfs of your copy)."));
+        else if (!have_exe) ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), T("%s is missing (build the game first)."), GAME_EXE);
+        else if (*g_mismatch_desc) ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), T("The game files in targets\\exefs\\%s are from another game version (their build id is %s).\nThis build only works with the game version inside this package (build id %s). Restore the\npackage's original targets\\exefs (the exact same game version) and start again."),
             g_mismatch_desc, g_mismatch_got, g_mismatch_want);
         else ImGui::TextDisabled(T("%s"), g_status.empty() ? pc_idle_text(frame_pc_status) : g_status.c_str());
         pc_poll();
@@ -3565,9 +3394,9 @@ int main(int argc, char **argv) {
         if (pc_running()) {
             ImGui::ProgressBar(g_pc_frac, ImVec2(-150 * scale, 0), g_pc_text.c_str());
             ImGui::SameLine();
-            if (ImGui::Button(g_pc_then_play ? T("Omitir") : T("Detener"), ImVec2(-1, 0))) {
+            if (ImGui::Button(g_pc_then_play ? T("Skip") : T("Stop"), ImVec2(-1, 0))) {
                 pc_stop();
-                g_status = T("Precompilación detenida (se puede seguir otro día: lo ya hecho se conserva)");
+                g_status = T("Precompilation stopped (it can go on another day: what's done is kept)");
                 if (g_pc_then_play) g_pc_play_now = true;
             }
         }
@@ -3581,7 +3410,7 @@ int main(int argc, char **argv) {
         ImGui::PushStyleColor(ImGuiCol_Button, monado_crimson());
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.90f, 0.20f, 0.30f, 1));
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.96f, 0.30f, 0.38f, 1));
-        if (ImGui::Button(T("JUGAR"), ImVec2(200 * scale, 0))) {
+        if (ImGui::Button(T("PLAY"), ImVec2(200 * scale, 0))) {
             if (save_pending()) {  // (the status probe and the precompile must read the settings PLAY is about to use)
                 if (!gc_ready()) gc_start(true);
                 else if (pc_status(true) == PC_STATUS_STALE) pc_start(true);
@@ -3592,23 +3421,22 @@ int main(int argc, char **argv) {
         ImGui::EndDisabled();
         ImGui::SameLine();
         ImGui::BeginDisabled(pc_running() || gc_running() || !have_exe || *g_mismatch_desc || pc_persistence_disabled());
-        if (ImGui::Button(T("Precompilar shaders"))) {  // [XCDE] T281: also retries the jobs on the crash skip list
+        if (ImGui::Button(T("Precompile shaders"))) {  // [XCDE] T281: also retries the jobs on the crash skip list
             bool retry = exists("cache/precompile_skip.txt");
             if (save_pending() && pc_start(false, true) && retry)
-                g_status = T("Los trabajos que fallaron se reintentarán en esta pasada (lista de fallidos borrada)");
+                g_status = T("The jobs that failed are retried in this pass (failed list cleared)");
         }
-        ImGui::SetItemTooltip("%s", g.ui_lang ? "Prepare every shader ahead of time, so new areas don't stop to compile them. Progress is kept."
-                                              : "Prepara todos los shaders por adelantado, para que las zonas nuevas no se paren a compilarlos. El progreso se conserva.");
+        ImGui::SetItemTooltip("%s", T("Prepare every shader ahead of time, so new areas don't stop to compile them. Progress is kept."));
         ImGui::EndDisabled();
         ImGui::SameLine();
         bool pending=g_mod_dirty || memcmp(&saved_cfg,&g,sizeof g)!=0;
-        if (ImGui::Button(g.ui_lang ? "Apply" : "Aplicar")) {
-            if (save()) { memcpy(&saved_cfg,&g,sizeof g); g_mod_dirty=false; g_status=T("Ajustes guardados en xcde.ini"); pc_forget(); }
-            else g_status=T("No se pudieron guardar los ajustes");
+        if (ImGui::Button(T("Apply"))) {
+            if (save()) { memcpy(&saved_cfg,&g,sizeof g); g_mod_dirty=false; g_status=T("Settings saved to xcde.ini"); pc_forget(); }
+            else g_status=T("Could not save the settings");
         }
         ImGui::SameLine();
-        if (ImGui::Button(T("Salir"))) run=false;
-        if (pending) { ImGui::SameLine(); ImGui::TextColored(monado_rgb(0xE4C477),"%s",g.ui_lang ? "Unsaved" : "Sin guardar"); }
+        if (ImGui::Button(T("Quit"))) run=false;
+        if (pending) { ImGui::SameLine(); ImGui::TextColored(monado_rgb(0xE4C477),"%s",T("Unsaved")); }
         ImGui::End();
         ImGui::Render();
         // [XCDE] HiDPI: ImGui's vertices are in window coordinates, the renderer draws in pixels. The SDL renderer backend

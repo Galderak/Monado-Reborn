@@ -10,7 +10,7 @@ Native save formats are unchanged throughout.
 
 ## Cheats (F1 → Cheats / Trucos)
 
-Each one starts off. Changes apply at once during play; **Apply** writes them to `xcde.ini` for the next start.
+Every cheat sits behind a master switch, `cheats_enabled` in `xcde.ini` (the launcher's **Enable cheats** checkbox, at the top of its Cheats tab), and it starts off. An `xcde.ini` from before this switch, with cheats already turned on and no `cheats_enabled` key, is treated as enabled, so existing setups keep working with nothing to re-pick; the switch starts off only when no cheats are configured. While it is off no cheat is active — the game plays as originally intended, the F1 menu has no Cheats tab, and the launcher shows every option on its Cheats tab greyed out (the configured values are kept and apply again once cheats are enabled). Features that give no advantage — the 99 save slots, auto-loot, suppressed loot notifications and the overflow stash — are not cheats: they live on the separate **Quality of life** tab (in both the launcher and the F1 menu) and are not gated by this switch. Each cheat also starts off individually. Changes apply at once during play; **Apply** writes them to `xcde.ini` for the next start.
 
 | Option | `xcde.ini` keys | Effect |
 |---|---|---|
@@ -21,12 +21,22 @@ Each one starts off. Changes apply at once during play; **Apply** writes them to
 | Gold gained | `cheat_gold`, `cheat_gold_percent` | Scales new positive gold gains. Spending is unchanged. |
 | Quest material drop rate | `cheat_quest_material_drops`, `cheat_quest_material_drops_percent` | Boosts existing enemy chest material rolls while an active quest still needs the item. Rates cap at 100%; chest rarity, field collectibles and scripted rewards are unchanged. |
 | Party affinity gained | `cheat_party_affinity`, `cheat_party_affinity_percent` | Boosts new affinity gains between party members (1x–20x). Native caps, affinity losses and regional affinity are unchanged. |
+| Affinity Coins gained | `cheat_affinity_coins`, `cheat_affinity_coins_percent` | Scales the coins from level-ups (one per level above a character's highest so far) and the story's coin rewards. The 999 cap still applies. |
+| Arts Coins gained | `cheat_arts_coins`, `cheat_arts_coins_percent` | Future Connected only: scales Arts Coin gains. The 99 cap still applies. |
+| Collectibles per pickup | `cheat_collectibles`, `cheat_collectibles_percent` | Items received from each collection point (natively 1). Stacks still stop at 99. |
+| Enemy chest materials | `cheat_materials`, `cheat_materials_percent` | Items from each enemy chest material roll (natively 1). Drop chances, the quest material boost and the 99 stack cap are unchanged. |
+| Valuables gained | `cheat_valuables`, `cheat_valuables_percent` | Valuables received (quest items, ether cylinders, trade goods), scaled where the game adds them to the bag. Whole items only; the 99 stack cap is unchanged. |
+| Time Attack Noponstones gained | `cheat_noponstones`, `cheat_noponstones_percent` | Noponstones for a cleared Time Attack stage, including the rank bonus. The game's balance cap still applies. |
+| Collectible pickup range | `cheat_collect_range`, `cheat_collect_range_percent` | Multiplies the distance (natively 2.3) from which a collection point is picked up. |
+| Enemy chests | `cheat_chest_tier` (0 = the game's roll, 1 = always silver, 2 = always gold) | Replaces the tier of every chest a defeated enemy drops. Enemies that drop no chest still drop none. |
 | No fall damage | `cheat_no_fall_damage` | Ordinary landing damage for party characters is skipped. Forced or scripted deaths still happen. |
+| No crystal mining delay | `cheat_mine_no_delay` | Crystal deposits (ether/gem mines) can be mined again as soon as the mining action ends, instead of after the game's 1-second cooldown. The mining action, the crystals obtained and the respawn after depletion are unchanged. |
 | High jump | `cheat_high_jump` | Jump height x8, the community "jump x8" code adapted to the 2.0.0 main. The game still computes the impulse, resolves collisions and lands the character. |
 | Camera follows jumps | `camera_follow_jump` | Raises the field camera's vertical look target with the controlled character's jump, so an 8x jump stays in view. The game still computes the camera position, pitch, collisions and cutscenes. |
 
-Multipliers are percentages: 100 = 1.00x, from 0 to 2000 (enemy health from 10; quest material drops and party affinity from 100). Anything malformed reads as 1x.
-EXP, AP, SP, gold and party affinity already earned stay in the save after a cheat is turned off. Damage over time and separate
+Multipliers are percentages: 100 = 1.00x, from 0 to 2000 (enemy health from 10; quest material drops, party affinity, coins, collectibles, materials, valuables, Noponstones and pickup range from 100). Anything malformed reads as 1x.
+Counts of whole items and coins round down (1.5x of one item is still one). EXP, AP, SP, gold, affinity, coins and items
+already earned stay in the save after a cheat is turned off. Damage over time and separate
 status-effect paths are not covered.
 
 The high jump is the XCDE community code for 1.1.2 (`040B0000 004E2F08 1E241000`, jump height x8). The 2.0.0 main
@@ -39,12 +49,16 @@ character leaves the frame. **Camera follows jumps** raises that target with the
 alone. It is independent of the high jump option and off by default. `XCDE_CAM_TRACE=1` logs the followed values as
 `[camera]` lines.
 
-`XCDE_CHEAT_TRACE=1` logs each scaled hit, landing, jump-height scale, award, gold gain, party affinity gain and enemy maximum HP as a
+`XCDE_CHEAT_TRACE=1` logs each scaled hit, landing, jump-height scale, award, gold gain, party affinity gain, coin
+gain, collection point and material count, forced chest tier and enemy maximum HP as a
 `[cheats]` line, with native and scaled values. With the cheats off it still logs native hits and landings at 1x.
 For quest materials it logs only rolls in the range where the multiplier could change the result, with the item ID,
 slot, original and effective rates, and the game's `needed` result.
 
 Monado II's movement-speed cheat was not ported: this recomp already has its own run speed (T270, F1 → Cheats).
+The run speed multiplier does not affect climbing (ladders and vines use their own speed in the game), so
+**Climbing speed** (`climb_speed`, F1 → Cheats or the launcher) scales that separately: Normal / Fast (1.5x) /
+Very fast (2x), like run speed. The game still resolves the climb and its collisions.
 
 ## Exit to desktop
 
@@ -76,7 +90,7 @@ On by default. The Save and Load lists hold 99 manual slots plus the autosave. T
 the logical record list and the separate CPU thumbnail arena are larger. Title *Continue* and the title's save-presence
 check scan the extra files too. Files keep the game's own names and format.
 
-Turn it off in the launcher (Cheats → Save files) or with `save_slots_99 = 0` in `xcde.ini`, before starting the game.
+Turn it off in the launcher (Quality of life → Save files) or with `save_slots_99 = 0` in `xcde.ini`, before starting the game.
 The game's own list returns: the autosave plus three manual slots (files `00`–`02`), and *Continue* and the save-presence
 check only look at those. Saves in slots 4–99 stay in `save/` but are not listed until the option is turned back on;
 while it is off, new saves use the native slots. The larger buffers stay reserved, but every save-list, sort and
@@ -98,6 +112,8 @@ load normally with an empty slot.
 
 Put each mod in `mods/<name>/romfs/...` (the Ryujinx / yuzu layout). Mods load from top to bottom, so when two mods
 change the same file, the lower one wins. Code mods (exefs, `.pchtxt` / IPS) do not apply to recompiled code.
+The one such patch localization mods need, growing the `GM_MEM_BDAT` pool from 12 MiB to 16 MiB,
+is built in, so leave out their `exefs` folder.
 
 The F1 Mods tab lists the same folders as the launcher's Mods tab, with on/off and Up/Down (`mod_<name>` and
 `mod_order` in `xcde.ini`), plus what each mod changed in this run. The game's files are built into one image at

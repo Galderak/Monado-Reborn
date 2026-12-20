@@ -44,6 +44,7 @@ void rt_logf(const char *fmt, ...) { (void)fmt; }
 bool bind_settings_load(const char *key, const char *value) { (void)key; (void)value; return false; }
 void bind_settings_save(FILE *f) { (void)f; }
 void xcde_achievements_cheats(bool any_active) { (void)any_active; }
+void voice_subtitles_set_enabled(bool enabled) { (void)enabled; }
 int main(int argc, char **argv) {
     if (argc < 2 || setenv("XCDE_INI", argv[1], 1)) return 2;
     settings_load();
@@ -61,6 +62,7 @@ BINDINGS_C = r'''
 #include <string.h>
 #include "input_bind.h"
 int input_pad_family(void) { return 0; }
+int input_face_label_button(int i) { return i; }
 void rt_logf(const char *fmt, ...) { (void)fmt; }
 int main(int argc, char **argv) {
     FILE *f = argc == 2 ? fopen(argv[1], "r") : NULL;
@@ -190,6 +192,9 @@ class ManifestSettings(unittest.TestCase):
             elif key.startswith('bind_keys_'):
                 self.assertIn('if (!strncmp(key, "bind_keys_", 10)) {', bindings)
                 self.assertIn(f'"{key[len("bind_keys_"):]}"', bindings[bindings.index('k_ini[BIND_KEY_COUNT]'):], key)
+            elif key.startswith('bind_pads_'):
+                self.assertIn('if (!strncmp(key, "bind_pads_", 10)) {', bindings)
+                self.assertIn(f'"{key[len("bind_pads_"):]}"', bindings[bindings.index('k_ini[BIND_KEY_COUNT]'):], key)
             else:
                 self.assertTrue(f'"{key}"' in parser or f'"{key}"' in graphics, key)
 
@@ -202,8 +207,8 @@ class ManifestSettings(unittest.TestCase):
             if not seen or seen[-1] != g:
                 self.assertNotIn(g, seen, f'group {g} is split')
                 seen.append(g)
-        self.assertEqual({g['id'] for g in self.manifest['groups']}, {'Cheats', 'Troubleshooting'})
-        self.assertTrue(all(g['advanced'] for g in self.manifest['groups']))
+        self.assertEqual({g['id'] for g in self.manifest['groups']}, {'Cheats', 'Quality of life', 'Troubleshooting'})
+        self.assertEqual({g['id'] for g in self.manifest['groups'] if g['advanced']}, {'Cheats', 'Troubleshooting'})  # Quality of life is a normal visible group
 
     def test_every_setting_has_defaults_for_what_it_shows(self):
         # Before the game first saves xcde.ini, the launcher shows a setting from its defaults.
@@ -253,16 +258,16 @@ class ManifestSettings(unittest.TestCase):
             fresh = resave({})
             for s in self.manifest['settings']:
                 for k, v in s['defaults'].items():
-                    if k.startswith('bind_keys_'):
-                        continue  # (BindingsOnOneLine: bindings.c, SDL)
+                    if k.startswith(('bind_keys_', 'bind_pads_')):
+                        continue  # (BindingsOnOneLine / ControllerBindings: bindings.c, SDL)
                     self.assertEqual(mouse[k] if k in mouse else fresh.get(k), v, f'{s["id"]}: default {k}')
                 written = [c['set'] for c in s.get('choices', [])]
                 if 'slider' in s:
                     sl = s['slider']
                     written += [{sl['key']: sl['format'] % sl['min']}, {sl['key']: sl['format'] % sl['max']}]
                 for values in written:
-                    if set(values) <= set(mouse):
-                        continue
+                    if set(values) <= set(mouse) or all(k.startswith('bind_pads_') for k in values):
+                        continue  # (bind_pads_: ControllerBindings)
                     back = resave(values)
                     for k, v in values.items():
                         self.assertEqual(back.get(k), v, f'{s["id"]}: {k} = {v}')
@@ -293,6 +298,13 @@ class ManifestSettings(unittest.TestCase):
         self.assertIn('fprintf(f, "bind_keys_%s = %s%s%s\\n", k_ini[i], a, *a && *b ? "|" : "", b);', launcher)
         self.assertIn('xcde_key_ini_safe(key_ini_name(g.key[i]))', launcher)
         self.assertIn('const char *alias = sc ? nullptr : xcde_key_alias(v);', launcher)
+        # bind_pads_ (GitHub #387): read with the game's names and precedence, written after bind_pad_
+        self.assertIn('int h = xcde_pad_from_name(v, k_pad_ini);', launcher)
+        self.assertIn('if (h >= 0 && !pad_joined[i]) g.pad[i] = h;', launcher)
+        self.assertIn('fprintf(f, "bind_pads_%s = %s\\n", k_ini[i], xcde_pad_name(g.pad[i], k_pad_ini));', launcher)
+        game = text('runtime/hle/bindings.c')
+        ini = lambda src, start: re.findall(r'"(\w+)"', src[src.index(start):src.index('};', src.index(start))])
+        self.assertEqual(ini(launcher, 'k_pad_ini[PADB_COUNT] = {'), ini(game, 'k_pad_ini[PADB_HOST_COUNT] = {'))
 
     def test_hdr_and_button_prompt_settings(self):
         ids = [s['id'] for s in self.manifest['settings']]
@@ -381,6 +393,72 @@ class BindingsOnOneLine(unittest.TestCase):
             self.assertEqual(rl_value.match(f'bind_keys_y = {written}')[2], written, name)  # (the launcher reads it back)
             self.assertNotRegex(written, r'["\']', name)  # (the launcher unquotes a quoted value)
             self.assertEqual(self.load(f'bind_keys_y = {written}')['bind_keys_y'], written, name)
+
+
+@unittest.skipUnless(sys.platform.startswith('linux') and CLANG and SDL_FLAGS, 'requires Linux Clang and SDL3')
+class ControllerBindings(unittest.TestCase):
+    """bind_pads_<input> (GitHub #387; runtime/hle/bindings.c, key_names.h): RecompLauncher's controller list and the
+    face-button row, beside bind_pad_ (which older builds read)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        d = Path(cls.tmp.name)
+        (d / 'b.c').write_text(BINDINGS_C, encoding='utf-8')
+        cls.exe = d / 'b'
+        subprocess.run([CLANG, '-O1', '-std=gnu11', '-w', '-Iruntime', '-Iruntime/nvn', '-Ithird_party', str(d / 'b.c'),
+                        'runtime/hle/bindings.c', *SDL_FLAGS, '-o', str(cls.exe)], cwd=ROOT, check=True)
+        cls.ini = d / 'x.ini'
+        settings = json.loads(text('recomplauncher.json'))['settings']
+        cls.pad = next(s for s in settings if s['id'] == 'pad')
+        cls.face = next(s for s in settings if s['id'] == 'face_buttons')
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    load = BindingsOnOneLine.load
+
+    def test_the_manifest_lists_every_button_with_the_games_defaults(self):
+        fresh = {k: v for k, v in self.load().items() if k.startswith('bind_pads_')}
+        self.assertEqual(self.pad['defaults'], fresh)
+        self.assertEqual([a['key'] for a in self.pad['bindings']['actions']], list(fresh))
+        self.assertTrue(all(a.get('pad') for a in self.pad['bindings']['actions']))
+        self.assertEqual(self.pad['bindings']['max'], 1)
+        self.assertEqual(self.face['defaults'], {k: fresh[k] for k in self.face['defaults']})
+
+    def test_the_face_button_choices_come_back_as_written(self):
+        for choice in self.face['choices']:
+            out = self.load(*(f'{k} = {v}' for k, v in choice['set'].items()))
+            self.assertEqual({k: out[k] for k in choice['set']}, choice['set'], choice['label'])
+        out = self.load('bind_pads_a = A', 'bind_pads_b = B', 'bind_pads_x = X', 'bind_pads_y = Y')
+        self.assertEqual([out[f'bind_pad_{k}'] for k in 'abxy'], ['label_a', 'label_b', 'label_x', 'label_y'])
+
+    def test_the_one_line_form_wins_wherever_it_is(self):
+        for lines in (('bind_pad_a = north', 'bind_pads_a = LB'), ('bind_pads_a = LB', 'bind_pad_a = north')):
+            out = self.load(*lines)
+            self.assertEqual((out['bind_pad_a'], out['bind_pads_a']), ('lshoulder', 'LB'), lines)
+
+    def test_an_older_file_keeps_its_buttons_and_gains_the_new_line(self):
+        out = self.load('bind_layout = 2', 'bind_pad_a = south', 'bind_pad_b = east', 'bind_pad_zl = rpaddle1')
+        self.assertEqual((out['bind_pads_a'], out['bind_pads_b'], out['bind_pads_zl']), ('south', 'east', 'rpaddle1'))
+
+    def test_a_line_it_cannot_read_leaves_bind_pad(self):
+        for bad in ('', 'F', 'Space', 'Nonsense', 'A|B'):
+            out = self.load('bind_pad_a = west', f'bind_pads_a = {bad}')
+            self.assertEqual(out['bind_pads_a'], 'west', repr(bad))
+
+    def test_every_name_recomplauncher_writes_is_read(self):
+        # ui/app.js PAD_NAMES: the Xbox name, or the PlayStation one for a PlayStation pad
+        names = {'A': 'A', 'Cross': 'A', 'B': 'B', 'Circle': 'B', 'X': 'X', 'Square': 'X', 'Y': 'Y', 'Triangle': 'Y',
+                 'LB': 'LB', 'L1': 'LB', 'RB': 'RB', 'R1': 'RB', 'LT': 'LT', 'L2': 'LT', 'RT': 'RT', 'R2': 'RT',
+                 'LS': 'LS', 'L3': 'LS', 'RS': 'RS', 'R3': 'RS', 'Back': 'Back', 'Share': 'Back', 'Start': 'Start',
+                 'Options': 'Start', 'D-Pad Up': 'D-Pad Up', 'D-Pad Down': 'D-Pad Down', 'D-Pad Left': 'D-Pad Left',
+                 'D-Pad Right': 'D-Pad Right'}
+        for name, written in names.items():
+            out = self.load('bind_pad_minus = rpaddle2', f'bind_pads_minus = {name}')
+            self.assertEqual(out['bind_pads_minus'], written, name)
+            self.assertEqual(self.load(f'bind_pads_minus = {written}')['bind_pads_minus'], written, name)
 
 
 class SetupStepWrongInput(unittest.TestCase):

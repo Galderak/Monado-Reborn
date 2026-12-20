@@ -19,5 +19,7 @@
 // 6: EDS3 pipeline keys canonicalize write masks, blend state and polygon mode for every caller.
 // 7: HDR Vision fade and save thumbnail shader variants.
 // 8: [XCDE] GitHub #58: char_light_src matches all deferred character lighting variants (including no-fog space scene).
-// 9: [XCDE] T-ORB-EDGE: the orb particle patch (orb_edge_src) is off by default; the game's program is built again.
-#define XCDE_PRECOMPILE_ARTIFACTS_REV 9u
+// 9: Resolve recorded vertex formats against the compiling GPU before building pipelines.
+// 10: [XCDE] T-ORB-EDGE: the orb particle patch (orb_edge_src) is off by default; the game's program is built again.
+//     (custom merge of upstream v21.0.1: both sides had taken 9)
+#define XCDE_PRECOMPILE_ARTIFACTS_REV 10u

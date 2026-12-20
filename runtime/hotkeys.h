@@ -104,8 +104,7 @@ static inline int xcde_hotkey_hud_config_resolve(int hud_config, int menu, int p
     return hud_config;
 }
 
-static inline const char *xcde_hotkey_label(int scancode, int fallback, bool en) {
-    int idx = xcde_hotkey_index(scancode, fallback);
-    if (idx == 0) return en ? "None" : "Ninguna";
-    return xcde_hotkey_choices[idx].label;
+// The keycap label in English; callers pass it through xcde_ui_text() so "None" localizes with the catalog.
+static inline const char *xcde_hotkey_label(int scancode, int fallback) {
+    return xcde_hotkey_choices[xcde_hotkey_index(scancode, fallback)].label;
 }

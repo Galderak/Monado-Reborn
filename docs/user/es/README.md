@@ -25,8 +25,8 @@ fácil de usar:
    permiten versiones portables listas para usar.
 2. **Correcciones y mejoras de rendimiento:** parches orientados a la estabilidad, a los bajones de FPS y a los
    crashes (gestión de shaders pesados y compatibilidad con hardware AMD e Intel).
-3. **Scripts y diagnóstico:** archivos batch para ejecutar y analizar (`Play Monado.bat`,
-   `Play Monado (performance metrics).bat`, `Play Monado (stutter diagnostics).bat`, etc.) y gestión de la
+3. **Scripts y diagnóstico:** el lanzador con opciones de diagnóstico (`--metrics`,
+   `--stutter-diagnostics`) para ejecutar y analizar, y gestión de la
    precarga de shaders para reducir el *stuttering*.
 
 Consulta todas las actualizaciones en la página de
@@ -36,18 +36,18 @@ Consulta todas las actualizaciones en la página de
 
 1. Coloca tus carpetas `exefs` y `romfs` extraídas (versión 2.0.0) dentro de `targets/`, de modo que existan
    `targets/exefs` y `targets/romfs`. Los nombres de carpeta son en minúsculas en todos los sistemas.
-2. **Versión portable:** ejecuta `Play Monado.bat`. **Compilar desde el código:** ejecuta `Build Monado.bat`
+2. **Versión portable:** ejecuta `build/xcde_launcher.exe` (en un ZIP de release, `Monado.exe` en la carpeta superior; el ZIP trae una carpeta `targets/` vacía con un readme dentro). **Compilar desde el código:** ejecuta `Build Monado.bat`
    (Windows; instala las herramientas necesarias, varios GB) o sigue [`docs/guides/BUILD-CMAKE.md`](../../guides/BUILD-CMAKE.md)
    / [`docs/guides/LINUX.md`](../../guides/LINUX.md).
-3. Inicia el juego con `Play Monado.bat`: abre el lanzador (gráficos, escalado, controles, idioma) y después el
+3. Inicia el juego con `build/xcde_launcher.exe` (ZIP de release: `Monado.exe`): abre el lanzador (gráficos, escalado, controles, idioma) y después el
    juego. La primera vez compila los shaders y puede tardar; las siguientes usa la caché.
 4. Desde otro lanzador o acceso directo: `build/xcde.exe --game <carpeta con exefs/ y romfs/>`; la forma anterior
    `build/xcde.exe <carpeta>` sigue funcionando.
 
-Lanzadores adicionales: `Play Monado (performance metrics).bat` y `Play Monado (stutter diagnostics).bat` son
-variantes de diagnóstico; `Crear Monado Portable.bat` crea una carpeta portable para otro PC o USB (solo para tu
-uso personal) y `Limpiar Monado.bat` borra la caché de shaders, los reportes de crash y los logs de este PC antes
-de mover la carpeta.
+Diagnóstico: `build/xcde_launcher.exe --metrics` escribe métricas de fotogramas en `build/native_metrics.csv` y
+`build/xcde_launcher.exe --stutter-diagnostics` muestrea qué hacía la CPU en los fotogramas lentos; `Crear Monado Portable.bat` crea una carpeta portable para otro PC o USB (solo para tu
+uso personal) y, en una carpeta portable, `Limpiar Monado.bat` borra la caché de shaders, los reportes de crash y los logs de este PC antes
+de mover la carpeta (los ZIP de release no lo incluyen).
 
 ## Problemas corregidos
 
@@ -55,7 +55,7 @@ de mover la carpeta.
   ciertos shaders problemáticos.
 - **Compatibilidad ampliada:** ajustes para mejorar la estabilidad general en configuraciones variadas (gráficas
   integradas y componentes AMD/Intel).
-- **Versión portable sin dependencias obligatorias:** estructura de directorios y scripts `.bat` que permiten una
+- **Versión portable sin dependencias obligatorias:** estructura de directorios y el lanzador directo que permiten una
   ejecución directa sin instalar herramientas de desarrollo adicionales.
 - **Diagnóstico de errores:** scripts dedicados al registro de métricas de rendimiento y a la identificación de
   bloqueos por *stuttering*.

@@ -5,8 +5,7 @@ enum class HudSampleAnchor { Element, TopLeft, TopRight, TopCenter, RightCenter,
 
 struct HudPreviewSample {
     HudScaleGroup group;
-    const char *label;
-    const char *spanish;
+    const char *label;  // English catalog msgid, localized with xcde_ui_text()
     const char *example;
     OverlayArt art;
     ImVec2 center;
@@ -15,55 +14,55 @@ struct HudPreviewSample {
 };
 
 static const HudPreviewSample exploration_samples[] = {
-    {HUD_SCALE_MAP, "Minimap", "Minimapa", "", PreviewMap, {1191, 90}, {176, 176}, HudSampleAnchor::TopRight},
-    {HUD_SCALE_MAP, "Time / icon", "Hora / icono", "3:42", PreviewMoon, {1193, 184}, {88, 30}, HudSampleAnchor::TopRight},
-    {HUD_SCALE_MAP, "Location", "Lugar", "Commercial District", OverlayArtWithPreviewCount, {1228, 211}, {270, 24}, HudSampleAnchor::TopRight},
-    {HUD_SCALE_COMMANDS, "Commands", "Controles", "", PreviewL, {1194, 236}, {164, 15}, HudSampleAnchor::TopRight},
-    {HUD_SCALE_COMMANDS, "Move Camera", "Mover cámara", "", PreviewZL, {1197, 249}, {150, 15}, HudSampleAnchor::TopRight},
-    {HUD_SCALE_COMMANDS, "Auto-run", "Correr automáticamente", "", PreviewDpad, {1197, 262}, {150, 15}, HudSampleAnchor::TopRight},
-    {HUD_SCALE_MEMO, "Story", "Historia", "", PreviewZR, {1228, 706}, {89, 20}, HudSampleAnchor::BottomRight},
-    {HUD_SCALE_SPEECH, "Speech bubble", "Bocadillo", "Roll up!", PreviewSpeechCenter, {683, 241}, {512, 157}},
-    {HUD_SCALE_INTERACTION, "Interaction prompts", "Acciones de interacción", "", PreviewTalk, {724, 409}, {380, 100}},
-    {HUD_SCALE_NPC_NAME, "NPC name and marker", "Nombre y marcador de PNJ", "Kenny Rohan", PreviewNpcTriangle, {614, 352}, {170, 53}},
-    {HUD_SCALE_WORLD_MARKER, "World marker", "Marcador del mundo", "", PreviewMarker, {1007, 237}, {48, 48}},
-    {HUD_SCALE_ENEMY_MARKER, "Enemy marker", "Marcador enemigo", "", PreviewEnemyMarker, {1002, 390}, {48, 44}},
-    {HUD_SCALE_TIME_NOTICE, "Time-of-day notice", "Aviso de hora del día", "", PreviewNight, {640, 113}, {288, 70}},
-    {HUD_SCALE_ITEMS, "Items window", "Ventana de objetos", "", PreviewItemsPlate, {640, 565}, {384, 118}},
-    {HUD_SCALE_AUTOSAVE, "Autosave icon", "Guardado automático", "", PreviewAutosave, {84, 635}, {144, 144}, HudSampleAnchor::BottomLeft},
+    {HUD_SCALE_MAP, "Minimap", "", PreviewMap, {1191, 90}, {176, 176}, HudSampleAnchor::TopRight},
+    {HUD_SCALE_MAP, "Time / icon", "3:42", PreviewMoon, {1193, 184}, {88, 30}, HudSampleAnchor::TopRight},
+    {HUD_SCALE_MAP, "Location", "Commercial District", OverlayArtWithPreviewCount, {1228, 211}, {270, 24}, HudSampleAnchor::TopRight},
+    {HUD_SCALE_COMMANDS, "Commands", "", PreviewL, {1194, 236}, {164, 15}, HudSampleAnchor::TopRight},
+    {HUD_SCALE_COMMANDS, "Move Camera", "", PreviewZL, {1197, 249}, {150, 15}, HudSampleAnchor::TopRight},
+    {HUD_SCALE_COMMANDS, "Auto-run", "", PreviewDpad, {1197, 262}, {150, 15}, HudSampleAnchor::TopRight},
+    {HUD_SCALE_MEMO, "Story", "", PreviewZR, {1228, 706}, {89, 20}, HudSampleAnchor::BottomRight},
+    {HUD_SCALE_SPEECH, "Speech bubble", "Roll up!", PreviewSpeechCenter, {683, 241}, {512, 157}},
+    {HUD_SCALE_INTERACTION, "Interaction prompts", "", PreviewTalk, {724, 409}, {380, 100}},
+    {HUD_SCALE_NPC_NAME, "NPC name and marker", "Kenny Rohan", PreviewNpcTriangle, {614, 352}, {170, 53}},
+    {HUD_SCALE_WORLD_MARKER, "World marker", "", PreviewMarker, {1007, 237}, {48, 48}},
+    {HUD_SCALE_ENEMY_MARKER, "Enemy marker", "", PreviewEnemyMarker, {1002, 390}, {48, 44}},
+    {HUD_SCALE_TIME_NOTICE, "Time-of-day notice", "", PreviewNight, {640, 113}, {288, 70}},
+    {HUD_SCALE_ITEMS, "Items window", "", PreviewItemsPlate, {640, 565}, {384, 118}},
+    {HUD_SCALE_AUTOSAVE, "Autosave icon", "", PreviewAutosave, {84, 635}, {144, 144}, HudSampleAnchor::BottomLeft},
 };
 
 static const HudPreviewSample fight_samples[] = {
-    {HUD_SCALE_ENEMY, "Enemy name", "Nombre del enemigo", "", PreviewEnemy, {640, 61}, {544, 88}, HudSampleAnchor::TopCenter},
-    {HUD_SCALE_ENEMY, "Special attack", "Ataque especial", "Poison Hit", PreviewAttack, {640, 134}, {400, 40}, HudSampleAnchor::TopCenter},
-    {HUD_SCALE_ENEMY_EFFECTS, "Enemy buffs / debuffs", "Efectos del enemigo", "", PreviewEffect, {816, 21}, {108, 40}, HudSampleAnchor::TopCenter},
-    {HUD_SCALE_COMBAT_TEXT, "Buff / debuff", "Efectos de combate", "", PreviewDebuff, {640, 251}, {116, 56}},
-    {HUD_SCALE_TIMING, "B prompt", "Indicador B", "", PreviewTimingDisk, {640, 360}, {156, 156}},
-    {HUD_SCALE_COMBAT_TEXT, "Damage numbers", "Números de daño", "", PreviewDigit1, {815, 334}, {150, 68}},
-    {HUD_SCALE_COMBAT_TEXT, "Miss / Resist", "Fallo / Resistencia", "RESIST", OverlayArtWithPreviewCount, {880, 425}, {200, 46}},
-    {HUD_SCALE_CHANCE, "Chance", "Oportunidad", "Chance!", PreviewChance, {640, 490}, {400, 56}, HudSampleAnchor::BottomCenter},
-    {HUD_SCALE_ARTS, "Arts", "Artes", "", PreviewArtDisk, {640, 606}, {592, 210}, HudSampleAnchor::BottomCenter},
-    {HUD_SCALE_WARNING, "Warning / Stripes", "Aviso y franjas", "", PreviewWarning, {116, 700}, {232, 40}, HudSampleAnchor::BottomLeft},
-    {HUD_SCALE_WARNING, "Warning / Stripes", "Aviso y franjas", "", PreviewWarning, {1164, 700}, {232, 40}, HudSampleAnchor::BottomRight},
+    {HUD_SCALE_ENEMY, "Enemy name", "", PreviewEnemy, {640, 61}, {544, 88}, HudSampleAnchor::TopCenter},
+    {HUD_SCALE_ENEMY, "Special attack", "Poison Hit", PreviewAttack, {640, 134}, {400, 40}, HudSampleAnchor::TopCenter},
+    {HUD_SCALE_ENEMY_EFFECTS, "Enemy buffs / debuffs", "", PreviewEffect, {816, 21}, {108, 40}, HudSampleAnchor::TopCenter},
+    {HUD_SCALE_COMBAT_TEXT, "Buff / debuff", "", PreviewDebuff, {640, 251}, {116, 56}},
+    {HUD_SCALE_TIMING, "B prompt", "", PreviewTimingDisk, {640, 360}, {156, 156}},
+    {HUD_SCALE_COMBAT_TEXT, "Damage numbers", "", PreviewDigit1, {815, 334}, {150, 68}},
+    {HUD_SCALE_COMBAT_TEXT, "Miss / Resist", "RESIST", OverlayArtWithPreviewCount, {880, 425}, {200, 46}},
+    {HUD_SCALE_CHANCE, "Chance", "Chance!", PreviewChance, {640, 490}, {400, 56}, HudSampleAnchor::BottomCenter},
+    {HUD_SCALE_ARTS, "Arts", "", PreviewArtDisk, {640, 606}, {592, 210}, HudSampleAnchor::BottomCenter},
+    {HUD_SCALE_WARNING, "Warning / Stripes", "", PreviewWarning, {116, 700}, {232, 40}, HudSampleAnchor::BottomLeft},
+    {HUD_SCALE_WARNING, "Warning / Stripes", "", PreviewWarning, {1164, 700}, {232, 40}, HudSampleAnchor::BottomRight},
 };
 
 static constexpr ImVec2 notification_center{1104, 366};
 
 static const HudPreviewSample exploration_notices[] = {
-    {HUD_SCALE_PARTY, "Party HUD", "Grupo", "", PreviewShulk, {83, 106}, {150, 260}, HudSampleAnchor::TopLeft},
-    {HUD_SCALE_LANDMARK, "Landmark discovery", "Lugar emblemático", "", PreviewLandmark, {640, 346}, {656, 432}},
-    {HUD_SCALE_ACHIEVEMENT, "Notifications", "Avisos", "", PreviewToast, notification_center, {344, 88}, HudSampleAnchor::RightCenter},
-    {HUD_SCALE_AFFINITY, "Affinity Change", "Cambio de afinidad", "", PreviewAffinityRing, notification_center, {344, 88}, HudSampleAnchor::RightCenter},
+    {HUD_SCALE_PARTY, "Party HUD", "", PreviewShulk, {83, 106}, {150, 260}, HudSampleAnchor::TopLeft},
+    {HUD_SCALE_LANDMARK, "Landmark discovery", "", PreviewLandmark, {640, 346}, {656, 432}},
+    {HUD_SCALE_ACHIEVEMENT, "Notifications", "", PreviewToast, notification_center, {344, 88}, HudSampleAnchor::RightCenter},
+    {HUD_SCALE_AFFINITY, "Affinity Change", "", PreviewAffinityRing, notification_center, {344, 88}, HudSampleAnchor::RightCenter},
 };
 
 static constexpr ImVec2 fight_target_center{685, 321};
 
 static const HudPreviewSample fight_targeting[] = {
-    {HUD_SCALE_PARTY, "Party HUD", "Grupo", "", PreviewShulk, {83, 106}, {150, 260}, HudSampleAnchor::TopLeft},
-    {HUD_SCALE_TARGET, "Target reticle", "Retícula de objetivo", "", PreviewTarget, fight_target_center, {78, 78}},
-    {HUD_SCALE_WORLD_HP, "Overhead HP", "Vida flotante", "", PreviewEnemyPin, {565, 387}, {68, 12}},
-    {HUD_SCALE_AGGRO, "Aggro indicator", "Indicador de alerta", "", PreviewAggro, {fight_target_center.x + 120, fight_target_center.y + 20}, {128, 176}},
-    {HUD_SCALE_SPELL_TARGET, "Spell target", "Objetivo de arte", "", PreviewSpellRing, {565, 425}, {92, 40}},
-    {HUD_SCALE_VISION, "Incoming attack vision", "Visión de ataque", "", PreviewVision, {1128, 92}, {288, 180}, HudSampleAnchor::TopRight},
+    {HUD_SCALE_PARTY, "Party HUD", "", PreviewShulk, {83, 106}, {150, 260}, HudSampleAnchor::TopLeft},
+    {HUD_SCALE_TARGET, "Target reticle", "", PreviewTarget, fight_target_center, {78, 78}},
+    {HUD_SCALE_WORLD_HP, "Overhead HP", "", PreviewEnemyPin, {565, 387}, {68, 12}},
+    {HUD_SCALE_AGGRO, "Aggro indicator", "", PreviewAggro, {fight_target_center.x + 120, fight_target_center.y + 20}, {128, 176}},
+    {HUD_SCALE_SPELL_TARGET, "Spell target", "", PreviewSpellRing, {565, 425}, {92, 40}},
+    {HUD_SCALE_VISION, "Incoming attack vision", "", PreviewVision, {1128, 92}, {288, 180}, HudSampleAnchor::TopRight},
 };
 
 static ImVec2 hud_sample_anchor(const HudPreviewSample &sample) {
@@ -119,7 +118,7 @@ static float hud_sample_text_midpoint(ImFont *font, float px, const char *str) {
 }
 
 static bool hud_sample_composite(ImDrawList *draw, const HudPreviewSample &sample, ImVec2 center,
-                                 float scale, bool en) {
+                                 float scale, int lang) {
     auto point = [&](float x, float y) {
         return ImVec2(center.x + x * scale, center.y + y * scale);
     };
@@ -150,16 +149,16 @@ static bool hud_sample_composite(ImDrawList *draw, const HudPreviewSample &sampl
 
     switch (sample.art) {
     case PreviewL:
-        label(en ? "Target" : "Objetivo", 54, 0, 12, 1);
+        label(xcde_ui_text(lang, "Target"), 54, 0, 12, 1);
         sprite(PreviewL, 65, 0, 15, 15);
         sprite(PreviewR, 77, 0, 15, 15);
         return true;
     case PreviewZL:
     case PreviewDpad:
     case PreviewZR:
-        label(sample.art == PreviewZL ? (en ? "Move Camera" : "Mover cámara") :
-              sample.art == PreviewDpad ? (en ? "Auto-run" : "Correr automáticamente") :
-              (en ? "Story" : "Historia"), sample.art == PreviewZR ? 26 : 54, 0, 12, 1);
+        label(sample.art == PreviewZL ? (xcde_ui_text(lang, "Move Camera")) :
+              sample.art == PreviewDpad ? (xcde_ui_text(lang, "Auto-run")) :
+              (xcde_ui_text(lang, "Story")), sample.art == PreviewZR ? 26 : 54, 0, 12, 1);
         sprite(sample.art, sample.art == PreviewZR ? 35 : 62, 0, 15, 15);
         return true;
     case PreviewNpcTriangle:
@@ -173,8 +172,8 @@ static bool hud_sample_composite(ImDrawList *draw, const HudPreviewSample &sampl
         sprite(PreviewPromptDot, 0, 47, 28, 28);
         sprite(PreviewCommandY, -29, 18, 30, 30);
         sprite(PreviewCommandA, 29, 18, 30, 30);
-        label(en ? "Trade" : "Intercambiar", -49, 18, 19, 1);
-        label(en ? "Talk" : "Hablar", 48, 18, 19, 0);
+        label(xcde_ui_text(lang, "Trade"), -49, 18, 19, 1);
+        label(xcde_ui_text(lang, "Talk"), 48, 18, 19, 0);
         return true;
     case PreviewSpeechCenter: {
         constexpr float left = -256, right = 256, top = -59, bottom = 49, corner = 20;
@@ -192,7 +191,7 @@ static bool hud_sample_composite(ImDrawList *draw, const HudPreviewSample &sampl
         stretch(PreviewSpeechNameCenter, left+18, top-17, 118, 35);
         stretch(PreviewSpeechNameRight, left+136, top-17, 18, 35);
         label("Gem Man", left+77, top, 24);
-        label(en ? sample.example : "¡Acercaos!", left+40, top+45, 24, 0, IM_COL32(43,38,33,255));
+        label(xcde_ui_text(lang, sample.example), left+40, top+45, 24, 0, IM_COL32(43,38,33,255));
         return true;
     }
     case PreviewAutosave:
@@ -221,7 +220,7 @@ static bool hud_sample_composite(ImDrawList *draw, const HudPreviewSample &sampl
             stretch(PreviewWarningGlow, -113, -74, 175, 76, .52f);
             stretch(PreviewWarningPlate, -108, -19, 108, 21);
             stretch(PreviewWarning, 3, -19, 81, 21);
-            label(en ? "Warning!" : "¡Aviso!", -57, -8, 15);
+            label(xcde_ui_text(lang, "Warning!"), -57, -8, 15);
         } else {
             mirror(PreviewWarningGlow, -62, -74, 175, 76, .52f);
             mirror(PreviewWarningPlate, 0, -19, 108, 21);
@@ -231,7 +230,7 @@ static bool hud_sample_composite(ImDrawList *draw, const HudPreviewSample &sampl
     case PreviewChance: {
         sprite(PreviewChance, 0, 0, 400, 56);
         ImFont *face = overlay_mincho;
-        label(en ? "Chance!" : "¡Oportunidad!", 0, 0, 30, .5f, IM_COL32_WHITE, face);
+        label(xcde_ui_text(lang, "Chance!"), 0, 0, 30, .5f, IM_COL32_WHITE, face);
         return true;
     }
     case PreviewArtDisk: {
@@ -262,8 +261,7 @@ static bool hud_sample_composite(ImDrawList *draw, const HudPreviewSample &sampl
         sprite(PreviewArtUp, 0, -50, 50, 37);
         sprite(PreviewArtDown, 0, 51, 49, 35);
         artIcon(PreviewArtRun, 0, 50, 17, 255);
-        label(en ? "Back Slash: Attack from behind to deal additional damage." :
-                   "Tajo trasero: Ataca por detrás para infligir daño adicional.", 0, 90, 20);
+        label(xcde_ui_text(lang, "Back Slash: Attack from behind to deal additional damage."), 0, 90, 20);
         return true;
     }
     case PreviewEnemy:
@@ -289,7 +287,7 @@ static bool hud_sample_composite(ImDrawList *draw, const HudPreviewSample &sampl
         };
         ImFont *face = overlay_mincho;
         card(-47, PreviewVisionEnemy);
-        label(en ? "Ripple Laser I" : "Láser ondulante I", -12, -28, 19, .5f,
+        label(xcde_ui_text(lang, "Ripple Laser I"), -12, -28, 19, .5f,
               IM_COL32(232,250,255,255), face);
         sprite(PreviewVisionAttack, 118, -28, 31, 31);
         card(21, PreviewVisionReyn);
@@ -304,7 +302,7 @@ static bool hud_sample_composite(ImDrawList *draw, const HudPreviewSample &sampl
     }
     case PreviewLandmark: {
         sprite(PreviewLandmark, 0, 0, 656, 432);
-        const char *caption = en ? "Landmark" : "Lugar emblemático";
+        const char *caption = xcde_ui_text(lang, "Landmark");
         constexpr char name[] = "Glowing Obelisk";
         ImFont *standard = ImGui::GetFont();
         ImFont *mincho = overlay_mincho ? overlay_mincho : standard;
@@ -321,13 +319,13 @@ static bool hud_sample_composite(ImDrawList *draw, const HudPreviewSample &sampl
     }
     case PreviewToast:
         sprite(PreviewToast, 0, 0, 344, 88);
-        label(en ? "Achievement" : "Logro", -144, -13, 16, 0, IM_COL32(232,205,149,255));
-        label(en ? "Seasoned Traveller" : "Viajero experimentado", -144, 12, 22, 0);
+        label(xcde_ui_text(lang, "Achievement"), -144, -13, 16, 0, IM_COL32(232,205,149,255));
+        label(xcde_ui_text(lang, "Seasoned Traveller"), -144, 12, 22, 0);
         return true;
     case PreviewNight:
         sprite(PreviewNightGlow, 0, 0, 266, 58);
         sprite(PreviewNight, -66, 0, 42, 42);
-        label(en ? "Night-time" : "Noche", 14, 0, 23);
+        label(xcde_ui_text(lang, "Night-time"), 14, 0, 23);
         return true;
     case PreviewEnemyMarker:
         sprite(PreviewEnemyPin, 0, 2, 40, 40);
@@ -378,7 +376,7 @@ static bool hud_sample_composite(ImDrawList *draw, const HudPreviewSample &sampl
     case PreviewAffinityRing:
         sprite(PreviewToast, 0, 0, 344, 88);
         // Positions are measured from the visible face of the plate in the reference.
-        label(en ? "Affinity Change" : "Cambio de afinidad", -145, -16, 18, 0, IM_COL32(232, 213, 184, 255));
+        label(xcde_ui_text(lang, "Affinity Change"), -145, -16, 18, 0, IM_COL32(232, 213, 184, 255));
         sprite(PreviewAffinitySharla, -135, 7, 31, 31);
         sprite(PreviewAffinityShulk, -98, 7, 31, 31);
         sprite(PreviewAffinityRing, -135, 7, 34, 34);
@@ -387,8 +385,8 @@ static bool hud_sample_composite(ImDrawList *draw, const HudPreviewSample &sampl
         return true;
     case PreviewItemsPlate:
         stretch(PreviewItemsPlate, -192, -59, 384, 118);
-        label(en ? "Items" : "Objetos", -171, -40, 20, 0);
-        label(en ? "Collect all" : "Recoger todo", -171, 4, 17, 0, IM_COL32(57,49,42,255));
+        label(xcde_ui_text(lang, "Items"), -171, -40, 20, 0);
+        label(xcde_ui_text(lang, "Collect all"), -171, 4, 17, 0, IM_COL32(57,49,42,255));
         sprite(PreviewCommandA, 158, 33, 28, 28);
         return true;
     case PreviewShulk: {
@@ -430,7 +428,7 @@ static bool hud_sample_composite(ImDrawList *draw, const HudPreviewSample &sampl
     }
 }
 
-static void hud_preview_draw_samples(bool en, ImVec2 lo, ImVec2 hi, bool block_input) {
+static void hud_preview_draw_samples(int lang, ImVec2 lo, ImVec2 hi, bool block_input) {
     const HudPreviewSample *samples = exploration_samples;
     unsigned count = IM_ARRAYSIZE(exploration_samples);
     switch (hud_preview_mode) {
@@ -474,7 +472,7 @@ static void hud_preview_draw_samples(bool en, ImVec2 lo, ImVec2 hi, bool block_i
         const float width = sample.size.x * fit * scale;
         const float height = sample.size.y * fit * scale;
         const int first_vertex = draw->VtxBuffer.Size;
-        if (!hud_sample_composite(draw, sample, center, fit * scale, en)) {
+        if (!hud_sample_composite(draw, sample, center, fit * scale, lang)) {
             hud_sample_art(draw, sample.art, center, width, height);
             if (sample.example[0]) {
                 ImFont *font = ImGui::GetFont();
@@ -492,7 +490,7 @@ static void hud_preview_draw_samples(bool en, ImVec2 lo, ImVec2 hi, bool block_i
         }
         HudPreviewHit &hit = hits[i];
         hit = {{FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX}, sample.group,
-               en ? sample.label : sample.spanish};
+               xcde_ui_text(lang, sample.label)};
         for (int v = first_vertex; v < draw->VtxBuffer.Size; ++v) {
             const ImVec2 pos = draw->VtxBuffer[v].pos;
             hit.box[0] = ImMin(hit.box[0], pos.x);
@@ -505,5 +503,5 @@ static void hud_preview_draw_samples(bool en, ImVec2 lo, ImVec2 hi, bool block_i
 
     // Sample hit rectangles are already in screen coordinates.
     const float region[] = {lo.x, lo.y, hi.x - lo.x, hi.y - lo.y};
-    if (!block_input) hud_preview_pick(en, lo, hi, hits, count, region, region, false, false);
+    if (!block_input) hud_preview_pick(lang, lo, hi, hits, count, region, region, false, false);
 }

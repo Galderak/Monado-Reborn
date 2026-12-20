@@ -136,9 +136,13 @@ GuestFn dispatch_lookup(uint64_t addr) {
     return NULL;
 }
 
-// Direct-mapped cache in front of the binary search (16K entries = 256 KB/thread to avoid conflict misses).
-#define DCACHE 16384
+// Direct-mapped cache in front of the binary search (2K entries = 32 KB/thread, L1D-resident).
+#define DCACHE 2048
+#ifdef __linux__
+static __thread __attribute__((tls_model("initial-exec"))) struct { uint64_t addr; GuestFn fn; } dcache[DCACHE];
+#else
 static __thread struct { uint64_t addr; GuestFn fn; } dcache[DCACHE];
+#endif
 
 // [XCDE] Perf: keep dispatch_slow out-of-line so rt_dispatch's dcache-hit fast path stays leaf/zero-frame.
 __attribute__((noinline, cold)) static GuestFn dispatch_slow(Cpu *c) {

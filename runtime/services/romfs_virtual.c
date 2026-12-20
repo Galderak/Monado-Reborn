@@ -284,8 +284,8 @@ static int by_mod_order(const void *a, const void *b) {
 static const char *mods_base(char *buf, size_t size) {
     return xcde_utf8_getenv("XCDE_MODS_DIR", buf, size) ? buf : "mods";
 }
-// The folders in base with a romfs/ or a bdat/ (BDAT patches, bdat_patch.h) inside, in load order (xcde.ini mod_order,
-// then alphabetical). Caller frees.
+// The folders in base with a romfs/, bdat/ (BDAT patches, bdat_patch.h), or textures/ (HD texture overrides,
+// tex_override.c) inside, in load order (xcde.ini mod_order, then alphabetical). Caller frees.
 static int mod_folders(const char *base, char **names, int max) {
     XcdeDir *d = xcde_opendir(base);
     if (!d) return 0;
@@ -293,11 +293,14 @@ static int mod_folders(const char *base, char **names, int max) {
     XcdeDirent *e;
     while ((e = xcde_readdir(d)) && n < max) {
         if (e->d_name[0] == '.') continue;
-        char p[1024], q[1024];
+        char p[1024], q[1024], t[1024];
         snprintf(p, sizeof p, "%s/%s/romfs", base, e->d_name);
         snprintf(q, sizeof q, "%s/%s/bdat", base, e->d_name);
+        snprintf(t, sizeof t, "%s/%s/textures", base, e->d_name);
         struct stat st;
-        if ((xcde_utf8_stat(p, &st) == 0 && S_ISDIR(st.st_mode)) || (xcde_utf8_stat(q, &st) == 0 && S_ISDIR(st.st_mode)))
+        if ((xcde_utf8_stat(p, &st) == 0 && S_ISDIR(st.st_mode)) ||
+            (xcde_utf8_stat(q, &st) == 0 && S_ISDIR(st.st_mode)) ||
+            (xcde_utf8_stat(t, &st) == 0 && S_ISDIR(st.st_mode)))
             names[n++] = strdup(e->d_name);
     }
     xcde_closedir(d);

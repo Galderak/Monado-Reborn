@@ -21,4 +21,4 @@ scripts/build_fsr4_windows.sh || echo "(continuing without FSR 4 Lite)"
 step "5/5 Building the launcher (build/xcde_launcher.exe)"
 tools/launcher/build.sh
 echo
-echo "Done: $exe and build/xcde_launcher.exe. Start the game with \"Play Monado.bat\" (the first time: Precompile shaders)."
+echo "Done: $exe and build/xcde_launcher.exe. Start the game with build/xcde_launcher.exe (the first time: Precompile shaders)."

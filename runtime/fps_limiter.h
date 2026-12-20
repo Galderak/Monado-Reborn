@@ -41,6 +41,44 @@ static inline int xcde_fps_limiter_parse(const char *v) {
     return FPS_LIMITER_DEFAULT;
 }
 
+// [XCDE] GH-406: what the game does while its window is unfocused (xcde.ini bg_fps). BG_FPS_PAUSED is a
+// suspend, not a frame-rate target: the frame-boundary hook blocks until the window regains focus (and
+// audio is silenced), so callers must never feed it to a limiter as an fps value. Anything unrecognised
+// reads as BG_FPS_OFF, which old builds also map to (their parser only knew 0 / 15 / 30).
+enum { BG_FPS_PAUSED = -1, BG_FPS_OFF = 0, BG_FPS_CHOICE_COUNT = 4 };
+
+static inline int xcde_bg_fps_valid(int bg_fps) {
+    return bg_fps == BG_FPS_PAUSED || bg_fps == 0 || bg_fps == 15 || bg_fps == 30 ? bg_fps : BG_FPS_OFF;
+}
+
+static inline int xcde_bg_fps_parse(const char *v) {
+    if (!v || !*v) return BG_FPS_OFF;
+    if (!strcmp(v, "pause") || !strcmp(v, "paused") || !strcmp(v, "-1")) return BG_FPS_PAUSED;
+    char *end = NULL;
+    long n = strtol(v, &end, 10);
+    if (end == v || *end != '\0') return BG_FPS_OFF;
+    return n == 15 || n == 30 ? (int)n : BG_FPS_OFF;
+}
+
+// Suspend active: Paused selected and the window unfocused (the caller adds the deterministic-run guard).
+static inline bool xcde_bg_pause_active(int bg_fps, bool focused) {
+    return bg_fps == BG_FPS_PAUSED && !focused;
+}
+
+// A positive background cap active: Paused is a suspend, not a cap, so it never counts here.
+static inline bool xcde_bg_cap_active(int bg_fps, bool focused) {
+    return bg_fps > 0 && !focused;
+}
+
+// UI combo index <-> value, shared by the F1 menu and the launcher: off, 15, 30, paused.
+static inline int xcde_bg_fps_index(int bg_fps) {
+    return bg_fps == 15 ? 1 : bg_fps == 30 ? 2 : bg_fps == BG_FPS_PAUSED ? 3 : 0;
+}
+
+static inline int xcde_bg_fps_from_index(int index) {
+    return index == 1 ? 15 : index == 2 ? 30 : index == 3 ? BG_FPS_PAUSED : BG_FPS_OFF;
+}
+
 // Exact rounded frame period in nanoseconds for a positive integer FPS target.
 static inline uint64_t xcde_fps_period_ns(int fps) {
     if (fps <= 0) return 0;

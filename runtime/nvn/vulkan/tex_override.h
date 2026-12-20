@@ -6,6 +6,7 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
+#include <vulkan/vulkan.h>
 
 typedef struct NvnTexture NvnTexture;
 typedef struct TexBackend TexBackend;
@@ -15,9 +16,14 @@ typedef struct TexBackend TexBackend;
 // and XCDE_TEX_DUMP is unset.
 uint32_t vk_tex_override_match(const NvnTexture *t, const TexBackend *b, const uint8_t *mem, uint64_t mip0_size);
 
-// Returns the lazily uploaded override TexBackend for `b` (matching sRGB/UNORM view semantics),
-// or NULL to fall back to `b` directly.
-TexBackend *vk_tex_override_backend(const TexBackend *b, bool want_srgb);
+// Returns the resident override TexBackend for `b` (sharing one GPU image across UNORM/sRGB views)
+// and writes the matching VkFormat to `*out_fmt`. When async streaming is active (default), queues
+// background disk read/decode and returns NULL until ready so the base game texture renders without
+// stuttering. Set XCDE_TEX_OVERRIDE_SYNC=1 for synchronous first-use loading.
+TexBackend *vk_tex_override_backend(const TexBackend *b, bool want_srgb, VkFormat *out_fmt);
+
+// Evicts least-recently-used resident override GPU images to fit the memory pressure level.
+void vk_tex_override_trim(int mem_level);
 
 // Releases all cached override GPU images/views on in-place reboot (vk_textures_reset).
 void vk_tex_override_reset(void);

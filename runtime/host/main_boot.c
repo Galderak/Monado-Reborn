@@ -197,7 +197,7 @@ static void *watchdog_main(void *p)
 }
 
 // [XCDE] --game <dir> (launchers): xcde.ini, save/, cache/ and gamebuild/ are found from the folder above build/ (where
-// "Play Monado.bat" starts us), but a launcher may start us from anywhere. On Windows, go to that install folder.
+// the launcher starts us), but a launcher may start us from anywhere. On Windows, go to that install folder.
 // (Linux AppImages/launchers already run from the writable data root, so the working folder is left alone there.)
 #ifdef _WIN32
 static bool enter_install_dir(void) {

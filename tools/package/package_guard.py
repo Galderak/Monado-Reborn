@@ -16,11 +16,23 @@ LIFTED_RE = re.compile(rb'void f_[0-9a-f]{6,}\(Cpu \*c\)')
 TEXT_SCAN_MAX = 8 * 1024 * 1024
 
 
+def _is_placeholder_targets(path):
+    """A shipped targets/ holding only README.txt: the empty folder the player fills with their own dump.
+    Anything else in a targets/ is forbidden as before."""
+    try:
+        return os.listdir(path) == ['README.txt']
+    except OSError:
+        return False
+
+
 def scan(root):
     out = []
     for dirpath, dirs, files in os.walk(root):
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
-        for d in dirs:
+        for d in list(dirs):
+            if d.lower() == 'targets' and _is_placeholder_targets(os.path.join(dirpath, d)):
+                dirs.remove(d)  # (the shipped placeholder: do not descend into it either)
+                continue
             if d.lower() in FORBIDDEN_DIRS:
                 out.append(f'forbidden directory: {os.path.relpath(os.path.join(dirpath, d), root)}')
         for f in files:

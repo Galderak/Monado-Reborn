@@ -15,6 +15,7 @@ variables and output formats. This page lists them so a change to one of those p
 | Settings on the game's page | `config`, `settings`, `groups` | Edits `xcde.ini`. Grouped like Monado's own launcher; the Cheats and Troubleshooting groups and the finer graphics and HDR options sit behind Show Advanced Options. |
 | Quality preset | `settings` `gpu_preset` | Each preset choice writes every key that preset sets (`xcde_quality_apply`), so the row shows a preset only while all of them still match, else Custom (its first choice: the launcher falls back to the first). The unit test regenerates them from `quality_policy.h` and fails on drift. |
 | Keyboard and mouse bindings | `settings` `keys`, `runtime/hle/bindings.c`, `runtime/key_names.h` | One line per input, `bind_keys_<input> = F\|Return`, written next to the older two-line form (`bind_key_` / `bind_key2_`), which older builds still read. `bind_keys_` wins wherever it sits; a line with a name it can't read is skipped. The launcher's key names (`Shift`, `Numpad 4`, `Semicolon`...) are read as aliases, and names with `;` `#` `\|` or a quote are written by alias, because the launcher's INI reader would cut them. Monado's own launcher reads and writes the same lines. |
+| Controller buttons (GitHub #387) | `settings` `face_buttons` and `pad`, `runtime/hle/bindings.c`, `runtime/key_names.h` | One line per Switch button, `bind_pads_<input> = LB`, written after the older `bind_pad_` line (which older builds still read) and winning over it wherever it sits; an empty line or a name it can't read (a keyboard key) is skipped. The launcher names a face button by the letter printed on it (`A` or `Cross`...: `pads.rs` `button_name`), so those are the `label_a`..`label_y` hosts, which the game resolves against the open pad's SDL labels (`input.c`); the face buttons by position are written `east` / `south` / `north` / `west` (the defaults). The `face_buttons` row switches all four between the two. The F1 Controls tab and Monado's own launcher edit the same lines. |
 | Saves, logs, crash reports | `folders`, `saves`, `actions` | `save/`, `xcde.ini`, `xcde_env.ini` are backed up. |
 | Big Picture mode | `runtime/nvn/vulkan/device.c` | `RECOMPLAUNCHER_MODE=bigpicture` opens full screen without changing the saved setting. |
 | Controller prompts | `runtime/host/settings_ini.c` | With `button_icons = auto`, `RECOMPLAUNCHER_PAD` (`xbox` / `playstation`) picks the prompt pack. Nothing is saved. The packs are user-installed mods (`mods/icons_xbox`, `mods/icons_playstation`). |
@@ -70,8 +71,7 @@ launchers (section 3).
 ## Not done on purpose
 
 - **Settings the launcher's page can't hold.** Per-PC lists (graphics adapter, monitor, audio device), the RCAS
-  sharpness (its default is the word `default`, not a number), the controller buttons (`bind_pad_*`: the launcher's
-  `bindings` would write pad names into the keyboard line), the hotkeys, and Monado's own launcher options
+  sharpness (its default is the word `default`, not a number), the hotkeys, and Monado's own launcher options
   (`launcher_lang`, `skip_launcher`). They stay in Monado's launcher and the F1 menu.
   `tests/unit/test_recomplauncher_achievements.py` loads and saves every value the manifest writes through
   `settings_ini.c`, so a key or format change on either side fails there.

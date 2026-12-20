@@ -744,3 +744,50 @@ Review follow-ups on the two commits above (the Windows runtime is still not exe
 - **T-STG-RENAME:** its scratch ring now has to end below upstream's world instance banks
   (`XCDE_WORLD_UPLOAD_OFFSET`); with the game's heap there is no room, so it turns itself off (it was opt-in and
   already off while the skin hoist runs).
+
+## 2026-12-07 — Japanese gameplay subtitles
+
+- Added local caption catalog generation and native speaker cards for matched Japanese gameplay dialogue.
+- Select one of the nine supported caption locales at startup and wrap CJK text at UTF-8 character boundaries.
+- Proposed a narrow Article I exception to ship project-authored subtitle catalogs and their match metadata by default (ADR 0014).
+
+## 2026-12-10 - crash on field entry: guest memcpy must not be the host memcpy
+
+- A new-game session died about 25 s after entering the field (`FATAL: no function at 71`, guest lr
+  `f_70004c03bc`): the scene-graph update broadcast a message to SpawnManager, whose slot erase
+  (`f_70004c0270`, mm_mtl vector + intrusive list) called vtable slot 1 of an entry whose list node was
+  already self-linked — the same entry destroyed twice, the second time on freed memory.
+- Cause: `mm_mtl` vector erase shifts elements left through the guest `memcpy` PLT
+  (`f_70004c0368: bl 0x70008b6b48`, dest = src − 16). The SDK memcpy copies forward in order, so that
+  overlap is safe on Switch; the native-PLT replacement (Dec 7) emitted the host `memcpy`, and MinGW's
+  corrupts exactly that shape (32-byte copy shifted by 16 duplicates the last element instead of
+  shifting), leaving `[last, last]` in the vector for the erase loop to destroy twice.
+- Fix: the guest `memcpy` native PLT stub now emits `memmove` (`tools/lifter/gen.py`,
+  `NATIVE_PLT_STUBS`), which has the overlap-safe semantics the guest code was compiled against. Guarded
+  by `tests/unit/test_native_plt.py`. Measured with the build's zig/MinGW CRT: host memcpy corrupts
+  shift-16 copies of length 32–47 (and most shift-8 copies ≥ 16); memmove is correct for all of them.
+- Left: regenerate the game code and rebuild. The published PGO record's lifter digest is refreshed
+  for this change (separate commit): the emitted CFG is unchanged — only the callee name at the memcpy
+  PLT expansions — so the profile's per-function control-flow hashes still match and its counts still
+  apply; a full retrain on Linux remains advisable at the next training round.
+
+## 2026-12-14 — T-VOICE-LOCALES — Battle and overworld subtitles
+
+The launcher game language selects a pair of catalogs. Audio fingerprints select
+the performance, so a Japanese line and its English counterpart can have different
+wording and timing even when they share a media ID. Each track falls back to
+English independently. Local packet checks covered 383 clips per dub in nine
+languages. The new captions are machine-assisted drafts pending language review.
+
+## 2026-12-20 — custom: merge of upstream v21.0.1
+
+- Built on the 2026-12-07 pre2 merge (`custom-v21p2-merge`), so its decisions above still hold.
+- **HUD edges and live subtitles:** upstream's live subtitle plates also run through the HUD path while a menu is
+  latched. A menu draw now goes through `ui_scale_element` with the menu's own state; a subtitle plate keeps
+  upstream's handling, any other menu piece only gets the 16:10 menu edge (never HUD size, Hide HUD or the
+  ultrawide shift).
+- **DLSS log:** upstream's #455 filter ("Cannot have undefined format" logged once) runs first, then custom's
+  repeat limit (any other Streamline message logged at most 3 times).
+- **Precompile revision:** both sides had taken 9 (T-ORB-EDGE, GPU-resolved vertex formats); now 10.
+- **Launcher:** upstream's English-msgid catalog replaces the Spanish-keyed table; custom's extra Steam-shortcut
+  sentence under Environment variables is dropped (every launcher string has to be in the translated catalog).

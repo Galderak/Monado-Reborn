@@ -59,8 +59,17 @@ static inline int xcde_stick_click_edge(XcdeStickClick *s, bool middle, bool zl_
 // always (2: the cursor captured); 0 off. mouse_sens = 1..100, mouse_invert = 0 / 1.
 extern int g_mouse_look, g_mouse_sens;
 extern bool g_mouse_invert;
-// Controller binding values: an SDL_GamepadButton, or the analog triggers as buttons
-enum { PADB_LTRIGGER = 26 /* SDL_GAMEPAD_BUTTON_COUNT */, PADB_RTRIGGER, PADB_HOST_COUNT };
+// Controller binding values: an SDL_GamepadButton, or the analog triggers as buttons, or ([XCDE] GitHub #387) a face
+// button by the letter printed on it (runtime/hle/input.c: SDL's label for the open pad, A or Cross, B or Circle...)
+enum {
+    PADB_LTRIGGER = 26 /* SDL_GAMEPAD_BUTTON_COUNT */, PADB_RTRIGGER,
+    PADB_LABEL_A, PADB_LABEL_B, PADB_LABEL_X, PADB_LABEL_Y,
+    PADB_HOST_COUNT
+};
+// The SDL face button (south / east / west / north) that carries label PADB_LABEL_A + i on the open pad
+int input_face_label_button(int i);
+// host -> the SDL button (or trigger) it is on the open pad: a PADB_LABEL_* resolved, the rest as they are
+int bind_pad_physical(int host);
 
 extern int16_t g_bind_pad[BIND_PAD_COUNT];  // PADB value per Switch button
 extern int16_t g_bind_key[BIND_KEY_COUNT];  // SDL_Scancode (or BIND_MOUSE_*) per input (0 = none)
@@ -71,6 +80,10 @@ const char *bind_pad_label(int host, int fam); // controller button in the pad f
 const char *bind_key_label(int scancode);
 int bind_label_family(void);                   // the connected controller's family (also on the start screen)
 void bind_reset(int dev);
+// [XCDE] GitHub #387: the controller's A / B / X / Y together: 0 the Switch layout by position (the defaults), 1 by the
+// letters printed on the pad (PADB_LABEL_*). bind_pad_face_layout: the one the bindings now match, or -1 (custom).
+void bind_pad_set_face_layout(int layout);
+int bind_pad_face_layout(void);
 bool bind_is_default(int dev);
 bool bind_is_default_slot(int dev, int slot);
 
@@ -87,7 +100,8 @@ bool bind_capture_event(const SDL_Event *e);
 int bind_last_result(int *dev, int *slot, int *other, int *serial);
 
 // larecomp.ini: bind_pad_<input> / bind_key_<input> / bind_key2_<input>, and bind_keys_<input> (both keys on one line,
-// for RecompLauncher; it wins over the two-line form: bindings.c)
+// for RecompLauncher; it wins over the two-line form: bindings.c) and bind_pads_<input> (the controller button by
+// RecompLauncher's name; it wins over bind_pad_)
 bool bind_settings_load(const char *key, const char *val);
 void bind_settings_save(FILE *f);
 
@@ -95,7 +109,8 @@ void bind_settings_save(FILE *f);
 int bind_slot_from_name(const char *name);
 int bind_pad_from_name(const char *name);
 
-// Button prompts (runtime/nvn/texpatch.c): the controller button now driving Switch input `slot` (BIND_A..)
+// Button prompts (runtime/nvn/texpatch.c): the controller button now driving Switch input `slot` (BIND_A..), a
+// PADB_LABEL_* already resolved to the SDL button it is on
 int bind_prompt_host(int slot);
 
 #ifdef __cplusplus

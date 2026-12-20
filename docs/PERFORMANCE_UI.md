@@ -6,7 +6,7 @@ game's original files. The evidence for this machine is recorded in
 
 ## Usage
 
-Run `Play Monado.bat`. In **Home**, choose quality and FPS target separately. For the Ryzen 7 7730U, the proposed
+Run `build/xcde_launcher.exe`. In **Home**, choose quality and FPS target separately. For the Ryzen 7 7730U, the proposed
 starting point is **Potato + 30 FPS**. It is a target, not a performance guarantee.
 
 | Profile | Internal resolution | Settings applied |
@@ -61,7 +61,7 @@ it is converted on load into the Off option of `ambient_occlusion`, `reflections
 `cloud_shadows`, and no longer has its own checkboxes) and `low_memory`. Loading an old INI keeps its individual
 settings: applying a profile is an explicit action. Launcher and menu use `runtime/quality_policy.h`.
 
-`Play Monado (performance metrics).bat` writes `build/native_metrics.csv`. It enables detailed profiling, so
+`build/xcde_launcher.exe --metrics` writes `build/native_metrics.csv`. It enables detailed profiling, so
 comparisons must use the same mode. It records native FPS/intervals, GPU time, CPU/waits/presentation, descriptor
 calls and staging bytes; the time categories can overlap and must not be summed. The writer periodically flushes the
 buffer and on scheduled captures; a forced close can lose its last chunk.

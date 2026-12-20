@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include "host/utf8_path.h"  // [XCDE] T278: UTF-8 paths through the wide APIs
+uint64_t xcde_bg_suspend_generation(void);  // [XCDE] GH-406: device.c (background-suspension counter)
 static inline void xcde_native_interval(uint64_t frame,uint64_t now,const char *gpu,uint32_t driver,int capture) {
     static int initialized; static FILE *output; static uint64_t previous;
     if (!initialized) {
@@ -19,6 +20,9 @@ static inline void xcde_native_interval(uint64_t frame,uint64_t now,const char *
                 gpu,driver,(unsigned long long)hash);
     }
     if (!output) return;
+    static uint64_t suspend_seen;
+    uint64_t gen = xcde_bg_suspend_generation();
+    if (gen != suspend_seen) { suspend_seen = gen; previous = now; }  // [XCDE] GH-406: resume frame has no interval (like the first)
     fprintf(output,"%llu,%.6f,-1\n",(unsigned long long)frame,previous ? (now-previous)/1e6 : 0);
     previous=now;
     if (frame%30==0 || capture) fflush(output);

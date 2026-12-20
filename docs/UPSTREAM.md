@@ -356,3 +356,20 @@ and `audren:u` always downmixed to a 2-channel SDL stream.
 - `runtime/host/settings_ini.c`: `RECOMPLAUNCHER_PAD` picks the prompt pack while `button_icons = auto` (not saved).
 - Build lists: `CMakeLists.txt`, `scripts/build_linux.sh`, `build_rt_gfx.sh`, `link_gfx.sh`, `build_boot.sh`,
   `link_boot.sh`. Docs: `docs/guides/RECOMPLAUNCHER.md`.
+
+### Gameplay subtitles
+
+- T-VOICE-LOCALES — `runtime/services/hwopus.c` matches voice packets to the selected game language and falls back to English separately for each dub.
+- `runtime/hle/party.c` and `runtime/nvn/vulkan/exec.c` own and render separate subtitle panes.
+- `runtime/ui/menu_vk.cpp`, `runtime/ui/overlay_romfs.h` and `runtime/ui/overlay_skin.h` provide portrait resources and fallback captions.
+
+## T-UI-ANIM-FPS — menu and HUD layout animations above 30 FPS (GitHub #388)
+
+- `runtime/hle/collision_bvh.c` `xcde_ui_node_interpolate`, called by the native layout evaluator
+  `xcde_ui_layout_eval` (`f_7000754b30`) for each visible node after its channel setters and before parent
+  composition, next to T-SPEECH-FPS (no `patches.py` change): the layout clock already advances by fractional
+  authored frames above 30 FPS, but the evaluator steps to the key for `(int)time`. Between the last whole frame
+  before key k+1 and that frame, the local transform, colour multiply and additive colour are blended towards key
+  k+1's sample, replaying only the known index selectors and setters (discrete `node[0x6b]` values stay stepped).
+  30 FPS and integer times are untouched. `XCDE_UI_ANIM_FPS=0` turns it off; `XCDE_UI_ANIM_TRACE=1` logs
+  `[ui-anim]` counts once per second.

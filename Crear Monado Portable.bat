@@ -1,6 +1,6 @@
 @echo off
 rem Monado: crea una carpeta PORTATIL con todo adentro (exe, launcher, DLLs, juego, shaders, saves).
-rem Se puede mover o copiar a otro disco / otra PC y se inicia con "Play Monado.bat" sin instalar nada.
+rem Se puede mover o copiar a otro disco / otra PC y se inicia con build\xcde_launcher.exe sin instalar nada.
 rem Uso: doble clic, o:  "Crear Monado Portable.bat" "D:\Juegos\Monado"   (opcional: --no-saves, --no-game)
 setlocal EnableExtensions
 cd /d "%~dp0"

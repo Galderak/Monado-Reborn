@@ -13,10 +13,7 @@ static const char *const grass_lod_labels[GRASS_PRESET_COUNT] = {
     "Low (0.5x)", "Original (1x)", "High (1.7x)", "Very High (2.2x)", "Ultra (3x)",
     "Ultra (3x)", "4x", "5x", "6x", "7x", "8x", "9x", "10x", "10x"
 };
-static const char *const grass_lod_labels_es[GRASS_PRESET_COUNT] = {
-    "Baja (0.5x)", "Original (1x)", "Alta (1.7x)", "Muy alta (2.2x)", "Ultra (3x)",
-    "Ultra (3x)", "4x", "5x", "6x", "7x", "8x", "9x", "10x", "10x"
-};
+// [XCDE] grass_lod_labels are the English catalog msgids; the UI localizes them via xcde_ui_text_ctx(..., "grass").
 static const char *const grass_lod_ini[GRASS_PRESET_COUNT] = {
     "low", "original", "high", "very_high", "ultra",
     "extreme", "4x", "5x", "6x", "7x", "8x", "9x", "10x", "20x"

@@ -8,7 +8,8 @@ It holds build/xcde.exe, build/xcde_launcher.exe, every non-system DLL they need
 tables, recursively, so it does not depend on `ldd`), the Visual C++ runtime the vendor DLLs import (msvcp140.dll /
 vcruntime140*.dll: not part of Windows, shipped beside the application as Microsoft's redistributable allows),
 targets/ (a REAL copy of exefs + romfs, even if your targets/ is a link), data/, mods/, xcde.ini / xcde_env.ini,
-save/ and "Play Monado.bat".
+save/, "Limpiar Monado.bat" (portable packages only) and a copy of the launcher at the top as
+Monado.exe (double-click that; build\xcde_launcher.exe is the same program).
 
 NOT copied: cache/ (shader caches are rebuilt on each PC by the launcher's "Precompile shaders"; --with-cache
 copies the portable part). targets/ is copied as real files and verified (no links to your original folder).
@@ -22,6 +23,8 @@ result is checked with tools/package/package_guard.py.
 Only the standard library is used.
 """
 import argparse
+from bundle_subtitles import bundle_subtitles
+from bundle_ui_locales import bundle_ui_locales
 import glob
 import os
 import shutil
@@ -252,16 +255,6 @@ def tree_size(path):
     return stats(path, True)[1]
 
 
-PLAY_BAT = ('@echo off\r\n'
-            'rem Monado: launcher (graphics, scaling, controls, language), then the game.\r\n'
-            'rem Portable folder: every DLL is in build\\, nothing outside this folder is needed.\r\n'
-            'cd /d "%~dp0"\r\n'
-            'start "" "build\\xcde_launcher.exe" %*\r\n')
-
-
-CLEAN_BAT = '@echo off\r\nrem Monado: borra lo que es de ESTA PC (cache de shaders/pipelines, reportes de crash, logs).\r\nrem Corre esto antes de mover o copiar la carpeta a otra PC. NO toca save\\, xcde.ini / xcde_env.ini ni el juego.\r\ncd /d "%~dp0"\r\necho.\r\necho  Se borrara: cache\\  crash\\  y los .log de build\\\r\necho  (Las partidas en save\\ y los ajustes NO se tocan. En esta PC tendras que volver a pulsar "Precompile shaders".)\r\nchoice /m " Continuar"\r\nif errorlevel 2 exit /b 0\r\nif exist "cache" rmdir /s /q "cache"\r\nif exist "crash" rmdir /s /q "crash"\r\ndel /q "build\\*.log" 2>nul\r\necho.\r\necho  Listo.\r\npause\r\n'
-
-
 def copy_launcher_manifest(out):
     """recomplauncher.json goes at the top of a published package (next to build/ and data/), as it is in the
     repository. It carries no version: RecompLauncher runs the prepare step again after every new release by itself,
@@ -304,6 +297,8 @@ def main():
     if os.path.realpath(out) == os.path.realpath(REPO) or os.path.realpath(out).startswith(os.path.realpath(REPO) + os.sep):
         sys.exit('The destination must be outside the repository folder.')
     exes = [p for p in ('build/xcde.exe', 'build/xcde_launcher.exe')]
+    if not a.release and os.path.isfile('build/xcde_save_editor.exe'):
+        exes.append('build/xcde_save_editor.exe')  # (the standalone save editor: dev builds only, never in a release package)
     for e in exes:
         if not os.path.isfile(e):
             sys.exit(f'{e} not found. Build first ("Build Monado.bat").')
@@ -345,6 +340,8 @@ def main():
     os.makedirs(os.path.join(out, 'build'), exist_ok=True)
     copy_legal(out)
     for e in exes:
+        if a.release and os.path.basename(e) == 'xcde_launcher.exe':
+            continue  # (the release entry point is the top-level Monado.exe copy below)
         shutil.copy2(e, os.path.join(out, 'build', os.path.basename(e)))
     for d in build_dlls:  # DLSS / FSR 3 / FSR 4 (amd_fidelityfx_upscaler_vk.dll) / Reflex / SDL...: loaded by name at run time
         shutil.copy2(d, os.path.join(out, 'build', os.path.basename(d)))
@@ -364,19 +361,39 @@ def main():
         print(f'  MSVC runtime bundled: {", ".join(runtime)} (from {os.path.dirname(found[runtime[0]])})')
     print(f'  {len(os.listdir(os.path.join(out, "build")))} files in build/ ({len(found)} DLLs found through the import tables)')
 
+    # Top-level double-click entry point: a copy of the launcher as Monado.exe, with the DLLs IT needs beside
+    # it (the loader searches the exe's own folder; the game's DLLs stay in build/). Launched from the top
+    # folder, the launcher takes that folder as its root and finds build/xcde.exe by its beside-the-exe fallback.
+    shutil.copy2('build/xcde_launcher.exe', os.path.join(out, 'Monado.exe'))
+    launcher_found, _ = collect_dlls([os.path.join(out, 'Monado.exe')], search, skip, msvc, is_msvc_runtime)
+    for low, p in sorted(launcher_found.items()):
+        dst = os.path.join(out, os.path.basename(p))
+        if not os.path.exists(dst):
+            shutil.copy2(p, dst)
+
     if not a.no_game:
         copy_game(out)
+    bundle_subtitles(os.path.join(HERE, "..", "..", "translations"), os.path.join(out, "build"))
+    bundle_ui_locales(os.path.join(out, "translations", "ui"))  # (runtime-loaded UI locales, beside Monado.exe)
     if a.release:
         copy_tree(os.path.join('build', 'gamebuild'), os.path.join(out, 'build', 'gamebuild'), 'first-start game code builder/')
         copy_launcher_manifest(out)  # published packages only: its prepare step runs the builder above
         for leftover in ('obj', 'generated'):
             shutil.rmtree(os.path.join(out, 'build', 'gamebuild', leftover), ignore_errors=True)
-        # (no targets/ folder in the package itself: tools/package/package_guard.py refuses one in anything published)
-        with open(os.path.join(out, 'GAME FILES - READ ME.txt'), 'w', newline='\r\n') as f:
-            f.write('Create a folder named targets next to this file and copy the exefs and romfs folders of your own\n'
-                    'Xenoblade Chronicles: Definitive Edition 2.0.0 dump into it, so that targets\\exefs\\main and\n'
-                    'targets\\romfs exist. Then start "Play Monado.bat": on first start the launcher builds the game code\n'
-                    'from your files (a few minutes, once). No game files or game code are included in this package.\n')
+        # A targets/ holding only this note: the folder the player has to fill, found where they look for it
+        # (package_guard.py allows exactly that and nothing more). No game files are included.
+        os.makedirs(os.path.join(out, 'targets'), exist_ok=True)
+        with open(os.path.join(out, 'targets', 'README.txt'), 'w', newline='\r\n') as f:
+            f.write('Copy the exefs and romfs folders of your own Xenoblade Chronicles: Definitive Edition 2.0.0\n'
+                    'dump into THIS targets folder, so that targets\\exefs\\main and targets\\romfs exist.\n'
+                    'Then start Monado.exe in the folder above: on first start the launcher builds the game\n'
+                    'code from your files (a few minutes, once).\n')
+        with open(os.path.join(out, 'README.txt'), 'w', newline='\r\n') as f:
+            f.write('Start Monado.exe in this folder. First: copy the exefs and romfs folders of your own\n'
+                    'Xenoblade Chronicles: Definitive Edition 2.0.0 dump into the targets folder next to this\n'
+                    'file (see targets\\README.txt), so that targets\\exefs\\main and targets\\romfs exist. On\n'
+                    'first start the launcher builds the game code from your files (a few minutes, once).\n'
+                    'No game files or game code are included in this package.\n')
     copy_tree('data', os.path.join(out, 'data'), 'data/')
     if os.path.isdir('mods') and not a.release:
         copy_tree('mods', os.path.join(out, 'mods'), 'mods/')
@@ -391,15 +408,20 @@ def main():
     for settings in ('xcde.ini', 'xcde_env.ini'):  # (player settings: never in a release package)
         if os.path.isfile(settings) and not a.release:
             shutil.copy2(settings, os.path.join(out, settings))
-    with open(os.path.join(out, 'Play Monado.bat'), 'w', newline='') as f:
-        f.write(PLAY_BAT)
-    with open(os.path.join(out, 'Limpiar Monado.bat'), 'w', newline='') as f:
-        f.write(CLEAN_BAT)
+    if not a.release:  # (a release download is not a folder being moved to another PC)
+        shutil.copy2(os.path.join(REPO, 'Limpiar Monado.bat'), os.path.join(out, 'Limpiar Monado.bat'))
 
-    # check: everything the copied programs import is either in build\ or a Windows system DLL
-    got, still = collect_dlls([os.path.join(out, 'build', os.path.basename(e)) for e in exes] +
-                              [os.path.join(out, 'build', os.path.basename(d)) for d in build_dlls],
+    # check: everything the copied programs import is beside them (build\, or the top folder for
+    # Monado.exe) or a Windows system DLL
+    build_programs = [os.path.join(out, 'build', 'xcde.exe')]
+    if not a.release:
+        build_programs.append(os.path.join(out, 'build', 'xcde_launcher.exe'))
+    if not a.release and os.path.isfile(os.path.join(out, 'build', 'xcde_save_editor.exe')):
+        build_programs.append(os.path.join(out, 'build', 'xcde_save_editor.exe'))
+    got, still = collect_dlls(build_programs + [os.path.join(out, 'build', os.path.basename(d)) for d in build_dlls],
                               [os.path.join(out, 'build')], skip)
+    _, still_root = collect_dlls([os.path.join(out, 'Monado.exe')], [out], skip)
+    still = set(still) | set(still_root)
     unresolved = sorted(set(still))
     if unresolved:
         print('WARNING: not found in the portable folder (and not in System32): ' + ', '.join(unresolved))
@@ -413,7 +435,7 @@ def main():
         if guard.returncode != 0:
             sys.exit('package_guard: the package holds game or derived files (see above)')
         print('Release package: no game code or game files (checked with tools/package/package_guard.py).')
-    print(f'\nDone. Move or copy the folder anywhere and start "Play Monado.bat".\n{out}')
+    print(f'\nDone. Move or copy the folder anywhere and start Monado.exe in it.\n{out}')
     print('First run on each PC: press "Precompile shaders" once in the launcher (a few minutes), then PLAY.')
 
 

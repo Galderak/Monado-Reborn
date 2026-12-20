@@ -2151,3 +2151,10 @@ Detalle: `docs/PERFORMANCE_UI.md`. Evidencia: `docs/evidence/2026-11-04-performa
 - [x] Add launcher HDR toggle and preserve HDR settings when saving.
 - [ ] Verify HDR and temporal upscaling on additional HDR10 display and driver combinations.
 - [ ] Add HDR support to frame interpolation.
+
+## Gameplay subtitles
+
+- [x] Generate a local caption catalog from reviewed lines and match the Japanese Opus packets during playback.
+- [x] Place party captions in independent native notification panes with shared fitting for wrapped lines.
+- [x] Match the local catalog and font to the configured game text language.
+- [x] T-VOICE-LOCALES — Match both dubs in all nine game languages and verify independent English fallback for missing captions.

@@ -90,7 +90,45 @@ set(RT_WARN_FLAGS -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initial
 set(LAUNCHER_WARN_FLAGS -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-sign-compare -Wno-format-security)
 set(GAME_EXTRA_FLAGS)
 if(MONADO_LOCAL_ISA AND NOT MONADO_RELEASE AND NOT MONADO_MARCH)
-  list(APPEND GAME_EXTRA_FLAGS -mfma -mbmi -mbmi2 -mlzcnt)
+  # Only when the build host CPU actually has these instructions (otherwise the game code crashes with
+  # STATUS_ILLEGAL_INSTRUCTION on the first BMI/FMA instruction emitted, e.g. ANDN/RORX on pre-Haswell CPUs).
+  # The same gate as tools/gamebuild/gamebuild.py: on Windows, PF_AVX2_INSTRUCTIONS_AVAILABLE (40) - every
+  # x86-64 CPU with AVX2 (Haswell+/Excavator+/Zen+) also has FMA3, BMI1, BMI2 and LZCNT; on Linux, /proc/cpuinfo.
+  set(_monado_local_isa_flags)
+  if(WIN32)
+    unset(_monado_isa_probe_rc CACHE)
+    file(WRITE "${CMAKE_BINARY_DIR}/monado_isa_probe.c"
+      "#include <windows.h>\nint main(void) { return IsProcessorFeaturePresent(40) ? 0 : 1; }\n")
+    try_run(_monado_isa_probe_rc _monado_isa_probe_build "${CMAKE_BINARY_DIR}/monado_isa_probe"
+      "${CMAKE_BINARY_DIR}/monado_isa_probe.c")
+    if(_monado_isa_probe_build AND _monado_isa_probe_rc EQUAL 0)
+      set(_monado_local_isa_flags -mfma -mbmi -mbmi2 -mlzcnt)
+    endif()
+    unset(_monado_isa_probe_rc CACHE)
+    unset(_monado_isa_probe_build CACHE)
+  elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EXISTS "/proc/cpuinfo")
+    file(STRINGS "/proc/cpuinfo" _monado_cpu_flags REGEX "^flags")
+    if(_monado_cpu_flags)
+      list(GET _monado_cpu_flags 0 _monado_cpu_flags)
+      string(REGEX REPLACE "^[^:]*:" "" _monado_cpu_flags " ${_monado_cpu_flags} ")
+      foreach(_monado_feat IN ITEMS fma bmi1 bmi2)
+        string(FIND "${_monado_cpu_flags}" " ${_monado_feat} " _monado_feat_pos)
+        if(NOT _monado_feat_pos EQUAL -1)
+          list(APPEND _monado_local_isa_flags "-m${_monado_feat}")
+        endif()
+      endforeach()
+      if(_monado_cpu_flags MATCHES " (abm|lzcnt) ")
+        list(APPEND _monado_local_isa_flags -mlzcnt)
+      endif()
+    endif()
+  endif()
+  if(_monado_local_isa_flags)
+    list(APPEND GAME_EXTRA_FLAGS ${_monado_local_isa_flags})
+    message(STATUS "MONADO_LOCAL_ISA: host CPU has FMA/BMI/BMI2/LZCNT, enabling ${_monado_local_isa_flags}")
+  else()
+    message(STATUS "MONADO_LOCAL_ISA: host CPU lacks FMA/BMI/BMI2 (pre-Haswell?), building game code at the x86_64_v2 baseline; "
+                   "pass -DMONADO_MARCH=... to override the CPU target")
+  endif()
 endif()
 if(MONADO_FAST_FP)
   list(APPEND GAME_EXTRA_FLAGS -DMONADO_FAST_FP)
@@ -99,7 +137,7 @@ endif()
 # ---- unit lists: the one place a new runtime file is added ----
 set(RT_UNITS loader dispatch kernel ipc fnprof log services/fs services/romfs_virtual services/game_files services/am services/acc services/time
     services/hid_set services/kbicons services/misc services/audio services/hwopus hle/heaps hle/pl hle/vi hle/nvn_boot
-    hle/fibers hle/input hle/party hle/dpad_shortcuts hle/bindings hle/movie hle/framepace hle/foliage_distance hle/foliage_pool hle/foliage_build hle/graphics hle/cheats_options hle/cheats_combat hle/cheats_rewards hle/cheats_enemy_health hle/overflow_stash hle/title_exit hle/boot_save hle/system_exit hle/desktop_exit_caption hle/expanded_saves hle/expanded_save_scan hle/quickstep_native hle/quickstep_picker hle/quickstep_save hle/quickstep_slot hle/quickstep_stats hle/quickstep_stats_ui hle/quickstep_ui_memory hle/collision_bvh
+    hle/fibers hle/input hle/party hle/dpad_shortcuts hle/bindings hle/movie hle/framepace hle/foliage_distance hle/foliage_pool hle/foliage_build hle/graphics hle/cheats_options hle/cheats_combat hle/cheats_rewards hle/cheats_enemy_health hle/overflow_stash hle/title_exit hle/boot_save hle/system_exit hle/desktop_exit_caption hle/expanded_saves hle/expanded_save_scan hle/textswap hle/quickstep_native hle/quickstep_picker hle/quickstep_save hle/quickstep_slot hle/quickstep_stats hle/quickstep_stats_ui hle/quickstep_ui_memory hle/collision_bvh
     hle/achievements host/rl_achievements_sdk
     host/stubs host/settings_ini host/env_file host/main_boot diag/diag diag/sampler diag/watchdog
     diag/crashdump paths)
@@ -192,6 +230,18 @@ add_custom_command(OUTPUT "${GEN_INC}/shader_sig.h"
 set_source_files_properties(runtime/nvn/vulkan/precompile_sig.c PROPERTIES
   OBJECT_DEPENDS "${GEN_INC}/shader_sig.h" INCLUDE_DIRECTORIES "${GEN_INC}")
 
+# [XCDE] UI strings: translations/ui/strings.tsv (English msgids + one column per locale) is split into per-locale
+# runtime files under build/translations/ui/ (tools/build/gen_ui_strings.py); the binaries load those at runtime
+# (runtime/ui/i18n.h) and the packagers ship them, so a translation update is a file copy, not a rebuild.
+add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/ui_locales.stamp"
+  COMMAND "${Python3_EXECUTABLE}" tools/build/gen_ui_strings.py translations/ui/strings.tsv --split-dir "${ROOT}/build/translations/ui"
+  COMMAND "${CMAKE_COMMAND}" -E touch "${CMAKE_BINARY_DIR}/ui_locales.stamp"
+  DEPENDS tools/build/gen_ui_strings.py translations/ui/strings.tsv WORKING_DIRECTORY "${ROOT}" VERBATIM)
+add_custom_target(ui_locales ALL DEPENDS "${CMAKE_BINARY_DIR}/ui_locales.stamp")
+set_source_files_properties(tools/launcher/launcher.cpp runtime/ui/menu_vk.cpp runtime/nvn/vulkan/device.c
+  runtime/nvn/vulkan/dlss.cpp runtime/hle/input.c PROPERTIES
+  INCLUDE_DIRECTORIES "${GEN_INC}")
+
 if(NOT MONADO_RUNTIME_ONLY AND NOT MONADO_RELEASE)
   # (another folder of tools/build/gen_all.py output, for A/B builds of a lifter change)
   set(MONADO_GENERATED "${ROOT}/generated" CACHE PATH "Folder with the generated game code (tools/build/gen_all.py --out)")
@@ -217,7 +267,7 @@ if(WIN32)
   target_compile_options(monado_rt PRIVATE ${RT_C_FLAGS})
   target_include_directories(monado_rt PRIVATE ${RT_C_INCLUDES})
   target_compile_definitions(monado_rt PRIVATE "GAMELIB_ID=\"${GAMELIB_ID}\"")
-  set_source_files_properties(runtime/host/main_boot.c PROPERTIES COMPILE_DEFINITIONS XCDE_GFX)
+  set_source_files_properties(runtime/host/main_boot.c runtime/hle/party.c PROPERTIES COMPILE_DEFINITIONS XCDE_GFX)
   set_source_files_properties(runtime/nvn/smaa_data.c PROPERTIES INCLUDE_DIRECTORIES "${GEN_INC};${ROOT}/third_party/smaa/Textures")
 
   add_library(monado_ui OBJECT ${UI_SOURCES})
@@ -265,6 +315,7 @@ if(WIN32)
 
   # tools/launcher/build.sh
   set(LAUNCHER_NAME xcde_launcher)
+  set(SAVE_EDITOR_NAME xcde_save_editor)
   list(APPEND LAUNCHER_SOURCES "${WIN_ICON_OBJ}")
   set(LAUNCHER_FLAGS -O2 ${MARCH} -std=c++17 "SHELL:-idirafter \"${MSYS2_PREFIX}/include\"")
   set(LAUNCHER_LIBS "${MSYS2_PREFIX}/lib/libSDL3.dll.a" "${MSYS2_PREFIX}/lib/libvulkan-1.dll.a")
@@ -312,6 +363,7 @@ else()
 
   # tools/launcher/build_linux.sh
   set(LAUNCHER_NAME monado-launcher)
+  set(SAVE_EDITOR_NAME monado-save-editor)
   set(LAUNCHER_FLAGS -O2 ${MARCH} -std=c++17 -D_GNU_SOURCE)
   set(LAUNCHER_LIBS PkgConfig::LAUNCHER_DEPS ${CMAKE_DL_LIBS})
   set(LAUNCHER_LINK_OPTIONS)
@@ -389,4 +441,29 @@ set_source_files_properties(tools/launcher/launcher.cpp PROPERTIES COMPILE_OPTIO
 target_include_directories(monado_launcher PRIVATE ${IMGUI} ${IMGUI}/backends)
 target_link_libraries(monado_launcher PRIVATE ${LAUNCHER_LIBS})
 target_link_options(monado_launcher PRIVATE ${LAUNCHER_LINK_OPTIONS})
+if(WIN32)
+  # Standalone start (no wrapper putting MSYS2 on PATH): the Windows loader searches the exe's own folder first,
+  # so SDL3 and the Vulkan loader must sit beside the exe, or launching build/xcde_launcher.exe fails silently.
+  add_custom_command(TARGET monado_launcher POST_BUILD
+    COMMAND "${Python3_EXECUTABLE}" "${ROOT}/tools/launcher/copy_runtime_dlls.py" "${OUT}/${LAUNCHER_NAME}.exe" "${MSYS2_PREFIX}/bin" "${OUT}"
+    VERBATIM)
+endif()
 target_compile_definitions(monado_launcher PRIVATE MONADO_VERSION="${MONADO_VERSION}")
+
+# ---- the save editor (standalone tool, tools/saveeditor/save_editor.cpp) ----
+set(SAVE_EDITOR_SOURCES ${IMGUI}/imgui.cpp ${IMGUI}/imgui_draw.cpp ${IMGUI}/imgui_tables.cpp ${IMGUI}/imgui_widgets.cpp
+    ${IMGUI}/backends/imgui_impl_sdl3.cpp ${IMGUI}/backends/imgui_impl_sdlrenderer3.cpp tools/saveeditor/save_editor.cpp)
+if(WIN32)
+  list(APPEND SAVE_EDITOR_SOURCES "${WIN_ICON_OBJ}")
+endif()
+add_executable(monado_save_editor EXCLUDE_FROM_ALL ${SAVE_EDITOR_SOURCES})  # (debug/dev only for now: build explicitly with --target monado_save_editor; not in release builds/packages)
+set_target_properties(monado_save_editor PROPERTIES OUTPUT_NAME ${SAVE_EDITOR_NAME} RUNTIME_OUTPUT_DIRECTORY "${OUT}")
+target_compile_options(monado_save_editor PRIVATE ${LAUNCHER_FLAGS})
+target_include_directories(monado_save_editor PRIVATE ${IMGUI} ${IMGUI}/backends)
+target_link_libraries(monado_save_editor PRIVATE ${LAUNCHER_LIBS})
+target_link_options(monado_save_editor PRIVATE ${LAUNCHER_LINK_OPTIONS})
+if(WIN32)
+  add_custom_command(TARGET monado_save_editor POST_BUILD
+    COMMAND "${Python3_EXECUTABLE}" "${ROOT}/tools/launcher/copy_runtime_dlls.py" "${OUT}/${SAVE_EDITOR_NAME}.exe" "${MSYS2_PREFIX}/bin" "${OUT}"
+    VERBATIM)
+endif()

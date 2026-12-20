@@ -189,26 +189,8 @@ void xcde_set_prop_lod_percent(int value);
 }
 #endif
 
-// [XCDE] Spanish labels and values for the bilingual launcher / F1 menu.
-static const char *const gfx_labels_es[GFX_COUNT] = {"Sombras", "Máscara de sombras (al reiniciar)", "Resolución de efectos (al reiniciar)",
-    "Sombras de nubes", "Oclusión ambiental", "Reflejos en pantalla", "Bloom", "Rayos de luz (god rays)", "Haces de luz",
-    "Desenfoque de movimiento", "Desenfoque del pelo", "Filtrado de texturas", "Mapas de sombras (al reiniciar)",
-    "LOD de árboles / rocas (al reiniciar)", "Distancia de dibujado de monstruos",
-    "Distancia de sombras", "Filtrado de sombras"};
-static inline const char *gfx_label(int i, int en) { return en ? gfx_labels[i] : gfx_labels_es[i]; }
-static inline const char *gfx_display_lang(int i, int v, int en) {
-    if (en) return gfx_display(i, v);
-    static const char *const tri[] = {"Original", "Desactivado", "Activado"}, *const full[] = {"Original", "Resolución completa"};
-    v = gfx_normalize(i, v);
-    if (i == GFX_SHADOW_MAPS) { static const char *const x[] = {"Original (1024 px)", "Alta (2048 px)"}; return x[v]; }
-    if (i == GFX_PROP_LOD) { static const char *const x[] = {"Original (1x)", "Bajo (0,5x)", "Alto (1,5x)", "Ultra (2x)"}; return x[v]; }
-    if (i == GFX_AO) { static const char *const x[] = {"Original", "Desactivado", "Activado", "Clásica, sin estelas (al reiniciar)"}; return x[v]; }
-    if (i == GFX_BLOOM) { static const char *const x[] = {"Original", "Desactivado", "Mejorado"}; return x[v]; }
-    if (i == GFX_SHADOW_DISTANCE) { static const char *const x[] = {"Original (1x)", "Extendida (1,5x)", "Lejana (2x)", "Ultra (3x)"}; return x[v]; }
-    if (i == GFX_SHADOW_FILTER) { static const char *const x[] = {"Original", "PCF suave (9 muestras)", "Ultra suave (16 muestras)"}; return x[v]; }
-    if (i == GFX_FILTERING || i == GFX_ACTOR_DISTANCE) return gfx_display(i, v);
-    return i == GFX_SHADOW_MASK || i == GFX_EFFECTS_RES ? full[v] : tri[v];
-}
+// [XCDE] gfx_labels and gfx_display above are the English catalog msgids: the UI localizes them through
+// xcde_ui_text() (runtime/ui/i18n.h, translations/ui/strings.tsv).
 // [XCDE] The launcher and F1 show every option once, grouped as below (Monado-Reborn's layout). The old
 // "experimental cosmetic reductions" checkboxes (xcde.ini effects_off, a 5-bit mask: TSSAO, SSR, bloom, god rays,
 // cloud shadows) were a second switch for the same effects - two "ambient occlusion" controls in two places. They

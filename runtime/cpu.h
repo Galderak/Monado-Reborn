@@ -103,6 +103,59 @@ EXCL(16, uint16_t)
 EXCL(32, uint32_t)
 EXCL(64, uint64_t)
 
+// ---- fast-path uncontended nn::os::MutexType & InternalCriticalSectionImplByHorizon (sdk_019.c layout)
+// Falls back to the lifted SDK function on contention so wait-queues and diagnostics stay bit-identical.
+static inline void rt_fast_cs_enter(Cpu *c, GuestFn slow) {
+    uint64_t thr = LD64(c->tpidrro + 0x1f8ull);
+    uint32_t handle = LD32(thr + 0x1b0ull);
+    uint32_t expected = 0;
+    if (__builtin_expect(__atomic_compare_exchange_n((uint32_t *)(uintptr_t)c->x[0],
+            &expected, handle, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 1))
+        return;
+    slow(c);
+}
+static inline void rt_fast_cs_leave(Cpu *c, GuestFn slow) {
+    uint64_t thr = LD64(c->tpidrro + 0x1f8ull);
+    uint32_t handle = LD32(thr + 0x1b0ull);
+    uint32_t expected = handle;
+    if (__builtin_expect(__atomic_compare_exchange_n((uint32_t *)(uintptr_t)c->x[0],
+            &expected, 0u, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED), 1))
+        return;
+    slow(c);
+}
+static inline void rt_fast_lock_mutex(Cpu *c, GuestFn slow) {
+    uint64_t m = c->x[0];
+    uint64_t thr = LD64(c->tpidrro + 0x1f8ull);
+    if (LD8(m + 0x1ull) && LD64(m + 0x10ull) == thr) {
+        ST32(m + 0x8ull, LD32(m + 0x8ull) + 1u);
+        return;
+    }
+    uint32_t handle = LD32(thr + 0x1b0ull);
+    uint32_t expected = 0;
+    if (__builtin_expect(__atomic_compare_exchange_n((uint32_t *)(uintptr_t)(m + 0x18ull),
+            &expected, handle, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 1)) {
+        ST32(m + 0x8ull, LD32(m + 0x8ull) + 1u);
+        ST64(m + 0x10ull, thr);
+        return;
+    }
+    slow(c);
+}
+static inline void rt_fast_unlock_mutex(Cpu *c, GuestFn slow_cs_leave) {
+    uint64_t m = c->x[0];
+    uint32_t cnt = LD32(m + 0x8ull) - 1u;
+    ST32(m + 0x8ull, cnt);
+    if (cnt != 0) return;
+    ST64(m + 0x10ull, 0ull);
+    uint64_t thr = LD64(c->tpidrro + 0x1f8ull);
+    uint32_t handle = LD32(thr + 0x1b0ull);
+    uint32_t expected = handle;
+    if (__builtin_expect(__atomic_compare_exchange_n((uint32_t *)(uintptr_t)(m + 0x18ull),
+            &expected, 0u, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED), 1))
+        return;
+    c->x[0] = m + 0x18ull;
+    slow_cs_leave(c);
+}
+
 // ---- flags (packed NZCV in bits 31..28)
 #define FLAG_N(c) (((c)->nzcv >> 31) & 1)
 #define FLAG_Z(c) (((c)->nzcv >> 30) & 1)

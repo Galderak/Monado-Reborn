@@ -41,3 +41,33 @@ static inline const char *xcde_key_ini_safe(const char *name) {
         if (!strcmp(name, xcde_key_aliases[i][1])) return xcde_key_aliases[i][0];
     return name;
 }
+
+// [XCDE] GitHub #387: controller buttons in bind_pads_<input> lines, RecompLauncher's controller list (one button per
+// Switch input). The launcher names a pressed button by its Xbox name, or its PlayStation name for a PlayStation pad,
+// and a face button by the letter printed on it (src-tauri/src/pads.rs button_name: a Switch pad's A is "A" though it
+// sits on the right), so A / B / X / Y and Cross... are the PADB_LABEL_* hosts. Hosts are the bind_pad_ values
+// (runtime/input_bind.h PADB: SDL_GamepadButton order, 26 / 27 the triggers, 28..31 the face letters). Monado writes
+// the launcher's name, and the bind_pad_ name for the rest (south, east... the face buttons by position, rpaddle1...);
+// both are read.
+static const struct { const char *name; int host; } xcde_pad_names[] = {
+    {"A", 28}, {"B", 29}, {"X", 30}, {"Y", 31}, {"Back", 4}, {"Start", 6}, {"LS", 7}, {"RS", 8}, {"LB", 9}, {"RB", 10},
+    {"D-Pad Up", 11}, {"D-Pad Down", 12}, {"D-Pad Left", 13}, {"D-Pad Right", 14}, {"LT", 26}, {"RT", 27},
+    {"Cross", 28}, {"Circle", 29}, {"Square", 30}, {"Triangle", 31}, {"Share", 4}, {"Options", 6}, {"L3", 7},
+    {"R3", 8}, {"L1", 9}, {"R1", 10}, {"L2", 26}, {"R2", 27},
+};
+enum { XCDE_PAD_NAME_COUNT = sizeof xcde_pad_names / sizeof xcde_pad_names[0], XCDE_PAD_HOSTS = 32 };
+// A bind_pads_ value -> host, or -1 (empty, a keyboard key, a name neither side writes). ini: the bind_pad_ names.
+static inline int xcde_pad_from_name(const char *name, const char *const *ini) {
+    for (int i = 0; i < XCDE_PAD_NAME_COUNT; i++) if (xcde_key_name_eq(name, xcde_pad_names[i].name)) return xcde_pad_names[i].host;
+    for (int h = 0; h < XCDE_PAD_HOSTS; h++) if (xcde_key_name_eq(name, ini[h])) return h;
+    return -1;
+}
+// The name to write for host h: the launcher's, else the bind_pad_ one.
+static inline const char *xcde_pad_name(int h, const char *const *ini) {
+    for (int i = 0; i < XCDE_PAD_NAME_COUNT; i++) if (xcde_pad_names[i].host == h) return xcde_pad_names[i].name;
+    return h >= 0 && h < XCDE_PAD_HOSTS ? ini[h] : "";
+}
+// Face buttons in one go: [layout][A, B, X, Y]. 0 the Switch layout by position (the defaults: A right, B bottom,
+// X top, Y left, whatever is printed there), 1 by the letter printed on the pad (A on the button marked A or Cross...):
+// for an 8BitDo / GuliKit pad in XInput mode, which sends its Switch-printed A as the Xbox A (the bottom place).
+static const int xcde_pad_face_layouts[2][4] = {{1, 0, 3, 2}, {28, 29, 30, 31}};

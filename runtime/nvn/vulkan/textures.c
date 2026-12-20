@@ -1735,21 +1735,23 @@ VkImageView vk_view(NvnTexture *t, const NvnTextureView *v, bool has_view, bool 
     TexBackend *b = vk_tex(t, render);
     if (!has_view) v = NULL;
     bool swapped_override = false;
+    VkFormat override_fmt = VK_FORMAT_UNDEFINED;
     if (!render && b->prompt_id) {
         TexBackend *alt = vk_prompt_backend(b);
         if (alt) b = alt;
     } else if (!render && b->override_id) {
         VkFormat req_fmt = (v && (v->setmask & 4)) ? fmt_of(v->format).vf : b->format;
-        TexBackend *alt = vk_tex_override_backend(b, tex_fmt_is_srgb(req_fmt));
+        TexBackend *alt = vk_tex_override_backend(b, tex_fmt_is_srgb(req_fmt), &override_fmt);
         if (alt) { b = alt; swapped_override = true; }
     }
-    VkFormat fmt = b->format;
+    VkFormat fmt = swapped_override && override_fmt != VK_FORMAT_UNDEFINED ? override_fmt : b->format;
     if (!swapped_override && v && (v->setmask & 4) && !(b->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))) {
         VkFormat vf = fmt_of(v->format).vf;
         if (vk_format(t->format) == b->format) fmt = vf;  // (fallback images keep their own format)
     }
     uint32_t lv0 = v && (v->setmask & 1) ? v->base_level : 0;
     uint32_t nlv = v && (v->setmask & 1) && v->num_levels ? v->num_levels : b->levels - (lv0 < b->levels ? lv0 : 0);
+    if (swapped_override && lv0 == 0 && b->levels > nlv) nlv = b->levels;
     uint32_t ly0 = v && (v->setmask & 2) ? v->min_layer : 0;
     uint32_t nly = v && (v->setmask & 2) && v->num_layers ? v->num_layers : b->layers - (ly0 < b->layers ? ly0 : 0);
     if (lv0 >= b->levels) lv0 = b->levels - 1;

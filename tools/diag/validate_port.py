@@ -31,7 +31,7 @@ def main():
     if not (args.clang.is_file() if args.clang else Path(zig).is_file()) or not (sdk / 'include/vulkan/vulkan.h').is_file():
         parser.error('Missing Zig/SDK. See docs/history/port/PORT_VALIDATION.md for project-local setup.')
     inc = ['-Iruntime', '-Iruntime/nvn', '-Ithird_party', '-Ithird_party/imgui',
-           '-Ithird_party/imgui/backends', '-Ithird_party/streamline/include']
+           '-Ithird_party/imgui/backends', '-Ithird_party/streamline/include', '-Ibuild/inc']
     def includes(cpp=False):
         # Zig's libc++ ships its own C headers (string.h, math.h, ...). They have to be found before the SDK's CRT
         # headers, or libc++ mixes two libc header sets and fails to compile; -idirafter still finds SDL3/Vulkan/VMA.

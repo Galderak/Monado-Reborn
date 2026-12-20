@@ -9,6 +9,7 @@
 #include "audio_options.h"  // [XCDE] audio output channel mode (auto / stereo / 5.1)
 #include "hotkeys.h"        // [XCDE] customizable overlay / party / screenshot / HUD hotkeys
 #include "dpad_actions.h"   // [XCDE] GitHub #375: customizable Left/Right D-pad actions during exploration
+#include "ui_locale.h"      // [XCDE] UI language registry (launcher_lang values; XCDE_UI_* enum)
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -73,7 +74,7 @@ typedef struct {
     int audio_channels;  // [XCDE] AUDIO_OUT_*: auto (5.1 on >=6ch device, else stereo), stereo, 5.1 (live hot-swap)
     char audio_device[128]; // [XCDE] SDL3 playback device name (empty = system default; live hot-swap)
     bool mute_unfocused; // [XCDE] mute audio while the game window is unfocused
-    int bg_fps;          // [XCDE] background FPS cap when unfocused: 0 = off, 15 (default), 30
+    int bg_fps;          // [XCDE] GH-406 background behaviour when unfocused: 0 = off, 15 (default) / 30 cap, BG_FPS_PAUSED (-1) = suspend the game (runtime/fps_limiter.h)
     int fullscreen_mode; // [XCDE] FULLSCREEN_BORDERLESS (0) or FULLSCREEN_EXCLUSIVE (1)
     int display_index;   // [XCDE] preferred monitor index (-1 = automatic / current display)
     int hotkey_menu;     // [XCDE] overlay menu key (default XCDE_KEY_F1)
@@ -82,11 +83,13 @@ typedef struct {
     int hotkey_screenshot; // [XCDE] screenshot key (default XCDE_KEY_F12)
     int hotkey_hud_config; // [XCDE] HUD Scaling menu key (default XCDE_KEY_F3)
     int hotkey_hud;      // [XCDE] toggle field HUD visibility key (default XCDE_KEY_F4)
+    int hotkey_textswap; // [XCDE] live text-language swap key (default XCDE_KEY_F6; runtime/hle/textswap.c)
     int dpad_left_action;  // [XCDE] GitHub #375: XCDE_DPAD_ACTION_* for D-pad Left during exploration
     int dpad_right_action; // [XCDE] GitHub #375: XCDE_DPAD_ACTION_* for D-pad Right during exploration
     bool hide_hud;       // [XCDE] live runtime toggle (not saved): hide field/battle HUD for screenshots
     bool reverb;         // room reverb effect
     bool movie_audio;
+    bool battle_overworld_subtitles;
     bool show_fps;
     bool fps_overlay;     // T258: on-screen native-FPS / frame-time display
     int fps_overlay_style; // GitHub #39: FPS_OVERLAY_DETAILED (default) or FPS_OVERLAY_SIMPLE (xcde.ini fps_overlay_style)
@@ -97,11 +100,16 @@ typedef struct {
     int fps;  // [XCDE] frame rate target: 30 (the game's own), 60, 120, 144..., custom 15..1000, 0 = unlimited (runtime/hle/framepace.c)
     int fps_limiter;  // [XCDE] FPS_LIMITER_*: default (game limiter) or early (RTSS / MangoHud style host cap)
     float run_speed;     // [XCDE] GitHub #100: player movement multiplier (1.0 original, 1.5, 2.0): runtime/hle/party.c
+    float climb_speed;   // [XCDE] GitHub #402: ladder-climbing speed multiplier (1.0, 1.5, 2.0): runtime/hle/party.c
     bool run_speed_combat_default; // [XCDE] GitHub #365: keep default 1x movement speed during combat
     uint32_t hud_scale_disabled; // HUD scaling overrides relative to each group’s default.
     bool hud_screen_edges; // Move side HUD groups to the screen edges on ultrawide (default: centered).
     int ui_scale;        // [XCDE] GitHub #121: HUD size in % of the game's (50..100; xcde.ini ui_scale): runtime/ui_scale.h
     int language;        // LANG_AUTO or an index into g_language_codes: the game's text language
+    int language2;       // LANG_AUTO or an index into g_language_codes: live-swap target (runtime/hle/textswap.c)
+    bool text_swap;      // [XCDE] live text-language swap latch (F1 checkbox / hotkey; applied by textswap tick)
+    bool textswap;       // [XCDE] master enable for live text-language swap (xcde.ini textswap, default off/opt-in; latch/hotkey inert while off)
+    bool textswap_notify; // [XCDE] toast shown on text-swap toggle (xcde.ini textswap_notify, default on)
     int prompts;         // PROMPTS_*: button glyphs (auto = dynamic by active input device): runtime/nvn/vulkan/prompt_swap.c
     bool dof_off;        // [XCDE] T183: skip the game's depth of field (xcde.ini depth_of_field = 0)
     bool vsync;          // [XCDE] FIFO presentation at 30 / 60 fps (xcde.ini vsync = 0/1, default 1)
@@ -109,7 +117,7 @@ typedef struct {
     int upscale_quality; // [XCDE] UQ_*: FSR 3 / DLSS render size (xcde.ini upscale_quality = native|quality|balanced|performance|ultra)
     bool frame_gen;      // [XCDE] FSR 3 / DLSS frame generation (xcde.ini frame_gen = 0/1)
     float upscale_sharpness; // [XCDE] RCAS strength 0 (off) .. 1 (max); < 0: each upscaler's own default (xcde_sharpness)
-    int ui_lang;         // [XCDE] launcher and F1-menu language: 0 Spanish, 1 English (xcde.ini launcher_lang = es | en)
+    int ui_lang;         // [XCDE] launcher and F1-menu language (an XCDE_UI_* index; xcde.ini launcher_lang = en | es | ja | ...)
     int stick_deadzone;  // [XCDE] % of the stick's travel read as centred (xcde.ini stick_deadzone = 0-30, default 0: raw)
     int cutscene_mode;   // [XCDE] T224: 0 cutscenes at the FPS setting, 1 at 30, 2 at 30 + FSR 3 frame generation (xcde.ini cutscenes = same|30|30fg)
     bool cutscene_grass_same; // [XCDE] grass distance in cutscenes: false = capped at Original (a camera cut re-selects every grass
@@ -140,13 +148,24 @@ typedef struct {
     int hdr_saturation_percent;
     int hdr_gamma_percent;
     // [XCDE] Optional gameplay cheats (ported from Monado II; runtime/cheats_options.h): each off by default, live from F1.
+    bool cheats_enabled;  // [XCDE] master switch for every cheat below (xcde.ini cheats_enabled, off by default): off = no cheat is active, no F1 Cheats tab, launcher greys them out; the configured values are kept
     bool cheat_damage_dealt, cheat_damage_received, cheat_exp, cheat_ap, cheat_sp, cheat_gold, cheat_enemy_health, cheat_party_affinity;
     int cheat_damage_dealt_percent, cheat_damage_received_percent, cheat_exp_percent, cheat_ap_percent,
         cheat_sp_percent, cheat_gold_percent, cheat_enemy_health_percent;  // 100 = 1.00x (0..2000; enemy health 10..2000)
     bool cheat_quest_material_drops;
     int cheat_quest_material_drops_percent;  // 100..2000, increase only
     int cheat_party_affinity_percent;  // 100..2000, increase only
+    // [XCDE] GH-392: collection point items, enemy chest materials, pickup radius, affinity coins and Future Connected
+    // Arts Coins (each 100..2000, increase only), plus a forced enemy chest tier (XCDE_CHEST_TIER_*).
+    bool cheat_collectibles, cheat_materials, cheat_collect_range, cheat_affinity_coins, cheat_arts_coins;
+    int cheat_collectibles_percent, cheat_materials_percent, cheat_collect_range_percent, cheat_affinity_coins_percent,
+        cheat_arts_coins_percent;
+    // [XCDE] GH-223: valuables (item type 12, e.g. quest/trade grants) and Time Attack Noponstones (each 100..2000).
+    bool cheat_valuables, cheat_noponstones;
+    int cheat_valuables_percent, cheat_noponstones_percent;
+    int cheat_chest_tier;
     bool cheat_no_fall_damage;
+    bool cheat_mine_no_delay; // [XCDE] GH-401: crystal deposits can be mined again at once (no 1s cooldown)
     bool cheat_high_jump; // [XCDE] T276: 8x jump height through the native jump impulse (runtime/hle/cheats_combat.c)
     bool camera_follow_jump; // [XCDE] T276: the field camera rises with the controlled character's jump (runtime/hle/party.c)
     bool auto_loot_enemy_drops; // [XCDE] GH-368: automatically collect defeated enemies' drops without spawning 3D chests

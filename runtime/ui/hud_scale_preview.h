@@ -112,31 +112,41 @@ extern "C" bool menu_hud_debug_advance(uint64_t now_ns, bool *capture) {
     return true;
 }
 
-static const char *const hud_preview_names[][2] = {
-    {"Party HUD", "Grupo"}, {"Minimap and clock", "Minimapa y reloj"},
-    {"Command hints", "Controles"}, {"Enemy bar", "Barra del enemigo"},
-    {"Arts palette", "Paleta de artes"}, {"Warning", "Aviso"},
-    {"Story Memo", "Nota de historia"}, {"Affinity Change", "Cambio de afinidad"},
-    {"Vision cards", "Tarjetas de visión"}, {"Battle timing prompt", "Indicador de combate"},
-    {"Chance", "Oportunidad"}, {"Other HUD prompts", "Otros avisos del HUD"},
-    {"Landmark", "Lugar emblemático"}, {"Achievement and item notifications", "Avisos de logros y objetos"},
-    {"World markers", "Marcadores del mundo"}, {"Enemy markers", "Marcadores de enemigos"},
-    {"Target reticle", "Retícula de objetivo"}, {"Aggro indicators", "Indicadores de alerta"},
-    {"Enemy buffs and debuffs", "Efectos del enemigo"}, {"Overhead HP bars", "Barras de vida flotantes"},
-    {"Floating combat text", "Texto de combate flotante"},
-    {"Interaction prompts and labels", "Acciones y nombres de interacción"},
-    {"Items window", "Ventana de objetos"},
-    {"Time-of-day notice", "Aviso de hora del día"},
-    {"NPC speech bubbles", "Bocadillos de diálogo"},
-    {"NPC names and markers", "Nombres y marcadores de PNJ"},
-    {"Spell target indicators", "Indicadores de objetivo de artes"},
-    {"Auto-save", "Guardado automático"},
+static const char *const hud_preview_names[][1] = {
+    {"Party HUD"},
+    {"Minimap and clock"},
+    {"Command hints"},
+    {"Enemy bar"},
+    {"Arts palette"},
+    {"Warning"},
+    {"Story Memo"},
+    {"Affinity Change"},
+    {"Vision cards"},
+    {"Battle timing prompt"},
+    {"Chance"},
+    {"Other HUD prompts"},
+    {"Landmark"},
+    {"Achievement and item notifications"},
+    {"World markers"},
+    {"Enemy markers"},
+    {"Target reticle"},
+    {"Aggro indicators"},
+    {"Enemy buffs and debuffs"},
+    {"Overhead HP bars"},
+    {"Floating combat text"},
+    {"Interaction prompts and labels"},
+    {"Items window"},
+    {"Time-of-day notice"},
+    {"NPC speech bubbles"},
+    {"NPC names and markers"},
+    {"Spell target indicators"},
+    {"Auto-save"},
 };
 static_assert(IM_ARRAYSIZE(hud_preview_names) == HUD_SCALE_GROUP_COUNT);
 
 static void hud_preview_set_scale(uint32_t groups, bool custom);
 
-static void hud_preview_pick(bool en, ImVec2 scene_min, ImVec2 scene_max,
+static void hud_preview_pick(int lang, ImVec2 scene_min, ImVec2 scene_max,
                              const HudPreviewHit *hits, unsigned hit_count,
                              const float view[4], const float crop[4], bool flip,
                              bool over_controls) {
@@ -212,12 +222,12 @@ static void hud_preview_pick(bool en, ImVec2 scene_min, ImVec2 scene_max,
     if (!best || marquee) return;
 
     const bool scaled = hud_scale_group_enabled(hud_preview_disabled, best->group);
-    ImGui::SetTooltip("%s\n%s", best->label ? best->label : hud_preview_names[best->group][!en],
-                      scaled ? (en ? "Follows HUD scale" : "Sigue la escala del HUD")
-                             : (en ? "Native size" : "Tamaño original"));
+    ImGui::SetTooltip("%s\n%s", best->label ? best->label : xcde_ui_text(lang, hud_preview_names[best->group][0]),
+                      scaled ? (xcde_ui_text(lang, "Follows HUD scale"))
+                             : (xcde_ui_text(lang, "Native size")));
 }
 
-static void hud_preview_pick_live(bool en, float top, float bottom, bool over_controls) {
+static void hud_preview_pick_live(int lang, float top, float bottom, bool over_controls) {
     if (!hud_visible || hud_present_frame != hud_hit_frame || !hud_hit_count ||
         hud_crop[2] <= 0 || hud_crop[3] <= 0 || hud_view[2] <= 0 || hud_view[3] <= 0) {
         hud_selecting = false;
@@ -225,7 +235,7 @@ static void hud_preview_pick_live(bool en, float top, float bottom, bool over_co
     }
     const ImVec2 lo(hud_view[0], ImMax(hud_view[1], top));
     const ImVec2 hi(hud_view[0] + hud_view[2], ImMin(hud_view[1] + hud_view[3], bottom));
-    hud_preview_pick(en, lo, hi, hud_hits, hud_hit_count, hud_view, hud_crop, hud_flip, over_controls);
+    hud_preview_pick(lang, lo, hi, hud_hits, hud_hit_count, hud_view, hud_crop, hud_flip, over_controls);
 }
 
 #include "hud_preview_samples.h"
@@ -246,9 +256,9 @@ static void hud_preview_load_preset(const HudPreset &preset) {
     if (hud_debug_started) hud_debug_refresh = true;
 }
 
-static void hud_preview_preset_picker(bool en, float width, bool focus) {
+static void hud_preview_preset_picker(int lang, float width, bool focus) {
     ImGui::SetNextItemWidth(width);
-    const bool opened = overlay_begin_combo("##hud_presets", en ? "Load preset" : "Cargar preajuste");
+    const bool opened = overlay_begin_combo("##hud_presets", xcde_ui_text(lang, "Load preset"));
     if (focus && !opened) {
         ImGuiWindow *controls = ImGui::GetCurrentWindow();
         ImGui::FocusWindow(controls);
@@ -256,7 +266,7 @@ static void hud_preview_preset_picker(bool en, float width, bool focus) {
         ImGui::SetNavCursorVisibleAfterMove();
     }
     if (opened) {
-        if (ImGui::Selectable(en ? "Default" : "Predeterminado"))
+        if (ImGui::Selectable(xcde_ui_text(lang, "Default")))
             hud_preview_set_scale(HUD_SCALE_DISABLED_MASK, true);
         for (unsigned i = 0; i < hud_preset_count; ++i) {
             ImGui::PushID((int)i);
@@ -271,8 +281,8 @@ static void hud_preview_preset_picker(bool en, float width, bool focus) {
     }
 }
 
-static ImGuiLastItemData hud_preview_save_preset(bool en) {
-    if (overlay_button(en ? "Save preset" : "Guardar preajuste")) {
+static ImGuiLastItemData hud_preview_save_preset(int lang) {
+    if (overlay_button(xcde_ui_text(lang, "Save preset"))) {
         hud_preset_name[0] = 0;
         hud_preset_save_failed = false;
         ImGui::OpenPopup("##save_hud_preset");
@@ -282,7 +292,7 @@ static ImGuiLastItemData hud_preview_save_preset(bool en) {
                               ImGuiWindowFlags_NoTitleBar))
         return save_item;
     if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
-    ImGui::InputText(en ? "Preset name" : "Nombre del preajuste", hud_preset_name, sizeof hud_preset_name);
+    ImGui::InputText(xcde_ui_text(lang, "Preset name"), hud_preset_name, sizeof hud_preset_name);
     HudPreset preset = {{0}, hud_preview_disabled};
     const char *name = hud_preset_name;
     while (*name == ' ') ++name;
@@ -295,8 +305,8 @@ static ImGuiLastItemData hud_preview_save_preset(bool en) {
     const bool valid = length && !strpbrk(preset.name, "\t\r\n") &&
         strcmp(preset.name, hud_default_preset_name) && (replacing || index < HUD_PRESET_LIMIT);
     ImGui::BeginDisabled(!valid);
-    if (overlay_button(replacing ? (en ? "Replace preset" : "Reemplazar preajuste") :
-                                  (en ? "Save" : "Guardar"))) {
+    if (overlay_button(replacing ? (xcde_ui_text(lang, "Replace preset")) :
+                                  (xcde_ui_text(lang, "Save")))) {
         const HudPreset previous = hud_presets[index];
         hud_presets[index] = preset;
         const unsigned count = hud_preset_count + !replacing;
@@ -310,9 +320,9 @@ static ImGuiLastItemData hud_preview_save_preset(bool en) {
     }
     ImGui::EndDisabled();
     ImGui::SameLine();
-    if (overlay_button(en ? "Cancel" : "Cancelar")) ImGui::CloseCurrentPopup();
+    if (overlay_button(xcde_ui_text(lang, "Cancel"))) ImGui::CloseCurrentPopup();
     if (hud_preset_save_failed)
-        ImGui::TextUnformatted(en ? "Could not save preset." : "No se pudo guardar el preajuste.");
+        ImGui::TextUnformatted(xcde_ui_text(lang, "Could not save preset."));
     ImGui::EndPopup();
     return save_item;
 }
@@ -333,7 +343,7 @@ static void hud_preview_shortcut_hint(const char *key, const char *label) {
     ImGui::TextUnformatted(label);
 }
 
-static void hud_preview_render_fullscreen(bool en, const ImGuiViewport &vp, const char *key) {
+static void hud_preview_render_fullscreen(int lang, const ImGuiViewport &vp, const char *key) {
     const ImGuiStyle &style = ImGui::GetStyle();
     const float scene_height = ImMin(vp.Size.y, vp.Size.x * (720.f / 1280.f));
     const float scene_width = scene_height * (1280.f / 720.f);
@@ -349,9 +359,9 @@ static void hud_preview_render_fullscreen(bool en, const ImGuiViewport &vp, cons
     const bool over_slider = ImGui::IsMouseHoveringRect(slider_min, slider_max, false);
 
     if (hud_preview_mode == HudPreviewMode::Live)
-        hud_preview_pick_live(en, vp.Pos.y, vp.Pos.y + vp.Size.y, over_slider);
+        hud_preview_pick_live(lang, vp.Pos.y, vp.Pos.y + vp.Size.y, over_slider);
     else
-        hud_preview_draw_samples(en, vp.Pos, ImVec2(vp.Pos.x + vp.Size.x, vp.Pos.y + vp.Size.y), over_slider);
+        hud_preview_draw_samples(lang, vp.Pos, ImVec2(vp.Pos.x + vp.Size.x, vp.Pos.y + vp.Size.y), over_slider);
 
     ImGui::SetCursorScreenPos(slider_min);
     ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(48, 47, 43, 230));
@@ -367,14 +377,14 @@ static void hud_preview_render_fullscreen(bool en, const ImGuiViewport &vp, cons
                                    slider_min.y - frame));
     ImGui::TextUnformatted(value);
 
-    const char *back = en ? "Exit Fullscreen" : "Salir de pantalla completa";
+    const char *back = xcde_ui_text(lang, "Exit Fullscreen");
     ImGui::SetCursorScreenPos(ImVec2(right - style.WindowPadding.x - hud_preview_shortcut_width(key, back),
                                    top + height * .21f));
     hud_preview_shortcut_hint(key, back);
 }
 
 static void hud_preview_render() {
-    const bool en = g_settings.ui_lang == 1;
+    const int lang = g_settings.ui_lang;
     const ImGuiViewport *vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(vp->Pos);
     ImGui::SetNextWindowSize(vp->Size);
@@ -389,7 +399,7 @@ static void hud_preview_render() {
             hud_selecting = false;
         }
         if (hud_preview_fullscreen) {
-            hud_preview_render_fullscreen(en, *vp, fullscreen_key);
+            hud_preview_render_fullscreen(lang, *vp, fullscreen_key);
             ImGui::End();
             return;
         }
@@ -398,19 +408,18 @@ static void hud_preview_render() {
         const float row = ImGui::GetFrameHeightWithSpacing();
         const float footer_height = skinned ? 84.f : row;
         const float footer = footer_height + style.WindowPadding.y;
-        const char *title = en ? "HUD Scaling" : "Escala del HUD";
-        const char *save = en ? "Save debug frame" : "Guardar fotograma de depuración";
-        const char *instructions = en ? "Click or drag on the scene to select HUD elements."
-                                      : "Pulsa o arrastra sobre la escena para seleccionar elementos del HUD.";
-        const char *key = en ? "Space" : "Espacio";
-        const char *hint = en ? "Advance gameplay" : "Avanzar la partida";
+        const char *title = xcde_ui_text(lang, "HUD Scaling");
+        const char *save = xcde_ui_text(lang, "Save debug frame");
+        const char *instructions = xcde_ui_text(lang, "Click or drag on the scene to select HUD elements.");
+        const char *key = xcde_ui_text(lang, "Space");
+        const char *hint = xcde_ui_text(lang, "Advance gameplay");
         const float controls_width = ImGui::CalcTextSize(key).x + ImGui::GetFontSize() +
             ImGui::CalcTextSize(hint).x + ImGui::CalcTextSize(save).x +
             2 * style.FramePadding.x + 3 * style.ItemSpacing.x;
         const float inset = skinned ? style.FramePadding.x * 2 : 0.f;
         const bool stacked_debug = hud_debug_started && ImGui::GetContentRegionAvail().x <
             ImGui::CalcTextSize(instructions).x + controls_width + inset * 2;
-        if (skinned) overlay_title(en ? HudTitleShadow : HudTitleShadowEs);
+        if (skinned) overlay_title(lang == XCDE_UI_ES ? HudTitleShadowEs : HudTitleShadow);
         else ImGui::TextUnformatted(title);
 
         const ImVec2 header = ImGui::GetCursorScreenPos();
@@ -426,8 +435,8 @@ static void hud_preview_render() {
         ImGuiContext &nav = *GImGui;
         ImGuiWindow *preview = ImGui::GetCurrentWindow();
         const bool gamepad_move = nav.NavMoveSubmitted && nav.NavInputSource == ImGuiInputSource_Gamepad;
-        const char *cancel = en ? "Cancel" : "Cancelar";
-        const char *apply = en ? "Apply" : "Aplicar";
+        const char *cancel = xcde_ui_text(lang, "Cancel");
+        const char *apply = xcde_ui_text(lang, "Apply");
         const bool from_footer = gamepad_move && nav.NavWindow == preview && nav.NavMoveDir == ImGuiDir_Up &&
                                  (nav.NavId == ImGui::GetID("##hud_scale") ||
                                   nav.NavId == ImGui::GetID(cancel) || nav.NavId == ImGui::GetID(apply));
@@ -453,15 +462,15 @@ static void hud_preview_render() {
             if (focus_preset) ImGui::NavMoveRequestCancel();
         }
         const char *modes_en[] = {"Live preview", "Exploration 1", "Exploration 2", "Fight 1", "Fight 2"};
-        const char *modes_es[] = {"Vista en vivo", "Exploración 1", "Exploración 2", "Combate 1", "Combate 2"};
-        const char *const *modes = en ? modes_en : modes_es;
-        const char *fullscreen_label = en ? "Preview in fullscreen" : "Vista previa a pantalla completa";
+        const char *modes[5];
+        xcde_ui_tr_array(lang, modes_en, 5, modes);
+        const char *fullscreen_label = xcde_ui_text(lang, "Preview in fullscreen");
         const float fullscreen_width = hud_preview_shortcut_width(fullscreen_key, fullscreen_label);
         const float header_right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - inset;
         const float scene_picker_width = ImGui::GetContentRegionAvail().x -
             fullscreen_width - inset - style.ItemSpacing.x;
         ImGui::SetNextItemWidth(ImClamp(scene_picker_width, 1.f, 264.f));
-        if (overlay_begin_combo(en ? "##Preview scene" : "##Escena de vista previa",
+        if (overlay_begin_combo(xcde_ui_text(lang, "##Preview scene"),
                                 modes[static_cast<int>(hud_preview_mode)])) {
             for (int i = 0; i < IM_ARRAYSIZE(modes_en); ++i) {
                 const auto mode = static_cast<HudPreviewMode>(i);
@@ -488,11 +497,11 @@ static void hud_preview_render() {
         if (focus_preset) ImGui::SetNextWindowScroll(ImVec2(0, 0));
         ImGui::BeginChild("hud_controls", panel_size, ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoBackground);
         if (skinned) ImGui::PushStyleColor(ImGuiCol_NavCursor, widget_cursor);
-        hud_preview_preset_picker(en, ImGui::GetContentRegionAvail().x, focus_preset);
-        const char *custom = en ? "Custom scaling" : "Escala personalizada";
-        const char *native = en ? "Native scaling" : "Escala nativa";
-        const char *all = en ? "Scale everything" : "Escalar todo";
-        const char *none = en ? "Scale nothing" : "No escalar nada";
+        hud_preview_preset_picker(lang, ImGui::GetContentRegionAvail().x, focus_preset);
+        const char *custom = xcde_ui_text(lang, "Custom scaling");
+        const char *native = xcde_ui_text(lang, "Native scaling");
+        const char *all = xcde_ui_text(lang, "Scale everything");
+        const char *none = xcde_ui_text(lang, "Scale nothing");
         const float pair_width = (ImGui::GetContentRegionAvail().x - style.ItemSpacing.x) * .5f;
         const float longest = ImMax(ImMax(ImGui::CalcTextSize(custom).x, ImGui::CalcTextSize(native).x),
                                     ImMax(ImGui::CalcTextSize(all).x, ImGui::CalcTextSize(none).x));
@@ -506,33 +515,30 @@ static void hud_preview_render() {
         overlay_button(all, button_size);
         if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
             hud_preview_set_scale(HUD_SCALE_DISABLED_MASK, true);
-        ImGui::SetItemTooltip("%s", en ? "Double-click to scale every HUD group."
-                                       : "Haz doble clic para escalar todos los grupos del HUD.");
+        ImGui::SetItemTooltip("%s", xcde_ui_text(lang, "Double-click to scale every HUD group."));
         if (paired) ImGui::SameLine();
         overlay_button(none, button_size);
         if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
             hud_preview_set_scale(HUD_SCALE_DISABLED_MASK, false);
-        ImGui::SetItemTooltip("%s", en ? "Double-click for native scaling in every HUD group."
-                                       : "Haz doble clic para usar la escala nativa en todos los grupos.");
-        ImGui::TextUnformatted(en ? "HUD placement" : "Posición del HUD");
-        const char *centered = en ? "Centered" : "Centrado";
-        const char *edges = en ? "Screen edges" : "Bordes de la pantalla";
+        ImGui::SetItemTooltip("%s", xcde_ui_text(lang, "Double-click for native scaling in every HUD group."));
+        ImGui::TextUnformatted(xcde_ui_text(lang, "HUD placement"));
+        const char *centered = xcde_ui_text(lang, "Centered");
+        const char *edges = xcde_ui_text(lang, "Screen edges");
         ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
         if (overlay_begin_combo("##HudPlacement", hud_preview_screen_edges ? edges : centered)) {
             if (ImGui::Selectable(centered, !hud_preview_screen_edges)) hud_preview_screen_edges = false;
             if (ImGui::Selectable(edges, hud_preview_screen_edges)) hud_preview_screen_edges = true;
             ImGui::EndCombo();
         }
-        ImGui::SetItemTooltip("%s", en ? "Moves side HUD and notifications outward on ultrawide. Use Live preview to see the placement."
-                                       : "Desplaza los elementos laterales y avisos hacia los bordes en pantallas ultrapanorámicas. Usa la vista en vivo para verlo.");
-        ImGuiLastItemData last_control = hud_preview_save_preset(en);
+        ImGui::SetItemTooltip("%s", xcde_ui_text(lang, "Moves side HUD and notifications outward on ultrawide. Use Live preview to see the placement."));
+        ImGuiLastItemData last_control = hud_preview_save_preset(lang);
         const int original_scale = ui_scale_percent(g_settings.ui_scale);
         const uint32_t original_overrides = g_settings.hud_scale_disabled;
         const bool original_edges = g_settings.hud_screen_edges;
         const bool can_revert = hud_preview_scale != original_scale || hud_preview_disabled != original_overrides ||
                                 hud_preview_screen_edges != original_edges;
         ImGui::BeginDisabled(!can_revert);
-        if (overlay_button(en ? "Revert" : "Revertir")) {
+        if (overlay_button(xcde_ui_text(lang, "Revert"))) {
             hud_preview_scale = original_scale;
             hud_preview_disabled = original_overrides;
             hud_preview_screen_edges = original_edges;
@@ -572,9 +578,9 @@ static void hud_preview_render() {
         if (hud_preview_mode != HudPreviewMode::Live) {
             const ImVec2 sample_min(panel.x + panel_size.x + 24.f, top + 12.f);
             const ImVec2 sample_max(vp->Pos.x + vp->Size.x - style.WindowPadding.x, bottom - 12.f);
-            hud_preview_draw_samples(en, sample_min, sample_max, popup_open || over_controls);
+            hud_preview_draw_samples(lang, sample_min, sample_max, popup_open || over_controls);
         } else if (!popup_open) {
-            hud_preview_pick_live(en, top, bottom, over_controls);
+            hud_preview_pick_live(lang, top, bottom, over_controls);
         }
 
         ImGui::SetCursorPosY(vp->Size.y - footer);
@@ -584,7 +590,7 @@ static void hud_preview_render() {
             ImGui::SetCursorScreenPos(ImVec2(p.x+style.FramePadding.x*2.f,
                                            p.y+(footer_height-ImGui::GetFrameHeight())*.5f));
         }
-        const char *scale_label = en ? "HUD scale" : "Escala del HUD";
+        const char *scale_label = xcde_ui_text(lang, "HUD scale");
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted(scale_label);
         ImGui::SameLine();
@@ -600,7 +606,7 @@ static void hud_preview_render() {
         const float actions = ImGui::CalcTextSize(cancel).x + ImGui::CalcTextSize(apply).x +
             style.FramePadding.x * 6 + style.ItemSpacing.x + style.WindowPadding.x;
         if (skinned) {
-            const char *back = en ? "Back" : "Atrás";
+            const char *back = xcde_ui_text(lang, "Back");
             const bool gamepad = input_using_gamepad();
             const float width = overlay_back_prompt_width(back, gamepad);
             ImGui::SameLine(vp->Size.x - actions - width - 24.f);

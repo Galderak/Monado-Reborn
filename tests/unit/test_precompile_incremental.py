@@ -491,15 +491,15 @@ class BuilderAndLauncherContracts(unittest.TestCase):
         self.assertIn('auto save_pending = [&]() -> bool {', main)
         self.assertIn('if (g_mod_dirty || memcmp(&saved_cfg, &g, sizeof g) != 0) {', main)
         self.assertIn('pc_forget();', main[:main.index('static const int shot_section')])
-        self.assertIn('if (!save()) { g_status = T("No se pudieron guardar los ajustes"); return false; }', main)
+        self.assertIn('if (!save()) { g_status = T("Could not save the settings"); return false; }', main)
 
-        play = launcher[launcher.index('if (ImGui::Button(T("JUGAR")'):
-                         launcher.index('ImGui::PopStyleColor(3);', launcher.index('if (ImGui::Button(T("JUGAR")'))]
+        play = launcher[launcher.index('if (ImGui::Button(T("PLAY")'):
+                         launcher.index('ImGui::PopStyleColor(3);', launcher.index('if (ImGui::Button(T("PLAY")'))]
         self.assertIn('if (save_pending()) {', play)
         self.assertLess(play.index('save_pending()'), play.index('pc_status(true)'))
 
-        button = launcher[launcher.index('if (ImGui::Button(T("Precompilar shaders")))'):
-                          launcher.index('ImGui::SetItemTooltip', launcher.index('if (ImGui::Button(T("Precompilar shaders")))'))]
+        button = launcher[launcher.index('if (ImGui::Button(T("Precompile shaders")))'):
+                          launcher.index('ImGui::SetItemTooltip', launcher.index('if (ImGui::Button(T("Precompile shaders")))'))]
         self.assertIn('save_pending() && pc_start(false, true)', button)
 
         gc_play = launcher[launcher.index('if (g_gc_play_now) {'):

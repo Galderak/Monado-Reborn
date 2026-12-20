@@ -2002,32 +2002,26 @@ void xcde_str_hash(Cpu *c) {
 
 // The layout evaluator runs each game frame but its channel callbacks use
 // integer key indices. Read the next affine sample before composing the node.
-void xcde_speech_interpolate(Cpu *c) {
-    if (c->x[23] != 0) return;
-    extern int xcde_present_fps(void);
-    int fps = xcde_present_fps();
-    if (fps > 0 && fps <= 30) return;
-
-    uint64_t desc = c->x[25], list = c->x[20], node = c->x[22];
-    if (LD16(desc + 6) != 0) return;
+static bool xcde_speech_interpolate_node(uint64_t mgr, uint64_t list, uint64_t desc, uint64_t node) {
+    if (LD16(desc + 6) != 0) return false;
     uint64_t track = LD64(list + 24);
     if (LD32(track) != 17 || (LD16(track + 0x32) & 3) ||
         LD16(track + 0x38) != 16 || LD16(track + 0x3a) != 0)
-        return;
+        return false;
 
     unsigned key = LD16(node + 0x68);
-    if (key >= 16) return;
-    uint64_t mgr = LD64(c->sp + 16), times = LD64(mgr + 0x2e0);
+    if (key >= 16) return false;
+    uint64_t times = LD64(mgr + 0x2e0);
     uint32_t time_bits = LD32(times + 12 * LD16(desc + 2) + 4);
     float time;
     memcpy(&time, &time_bits, sizeof time);
     uint64_t data = LD64(list + 16), keys = data + LD32(track + 4);
     unsigned start = LD16(keys + key * 4), end = LD16(keys + (key + 1) * 4);
     if (!(time > start && time < end) || (LD8(keys + (key + 1) * 4 + 2) & 1))
-        return;
+        return false;
 
     unsigned count = LD16(track + 0x30);
-    if (count > 4) return;
+    if (count > 4) return false;
     uint64_t selectors = LD64(0x7000b94aa8ull), setters = LD64(0x7000b94ab8ull);
     float next[6];
     memcpy(next, (const void *)(uintptr_t)(node + 52), sizeof next);
@@ -2078,17 +2072,190 @@ void xcde_speech_interpolate(Cpu *c) {
                 scale[1] > 0.20f * scale[2] && scale[1] < 0.32f * scale[2];
         }
     }
-    if (!opening_curve) return;
+    if (!opening_curve) return false;
     float *local = (float *)(uintptr_t)(node + 52);
     float fraction = (time - start) / (end - start);
     for (unsigned i = 0; i < 6; ++i)
-        if (!isfinite(next[i]) || !isfinite(local[i])) return;
+        if (!isfinite(next[i]) || !isfinite(local[i])) return false;
     for (unsigned i = 0; i < 6; ++i)
         local[i] = fmaf(fraction, next[i] - local[i], local[i]);
+    return true;
 }
 
-// [XCDE] Wave 15: Native replacement for f_7000754b30 (UI/HUD layout animation evaluator on guest t83,
-// 2.37B PGO blocks / 0.41% perf). Replaces emulated NEON sl_ldm/sl_gen keyframe search + 30+ fp_op_s calls.
+// T-UI-ANIM-FPS (GitHub #388): menu and HUD layout animations above 30 FPS.
+// The layout clock (mgr+0x2e0, +4 per timeline) already advances by elapsed
+// authored frames, so it holds fractional frames above 30 FPS, but the
+// evaluator picks the key for (int)time and its setters copy that key's sample
+// unchanged: every animated pane steps at 30 Hz. The authored data is a stepped
+// curve sampled at 30 Hz (a key holds its value until the next key's frame), so
+// between the last whole frame before key k+1 and that frame, blend the node's
+// local transform/colour towards key k+1's sample. Integer times (every frame at
+// 30 FPS) are left untouched, and a key held over several frames still holds
+// until its final frame, so authored holds and pops keep their timing.
+// Only the known index selectors and float/colour setters are replayed; a node
+// using anything else keeps the native stepped value.
+static int g_ui_anim_fps = -1;
+static int g_ui_anim_trace = -1;
+static struct {
+    uint64_t next_ns;
+    unsigned nodes, fractional, blended, span1, span2_3, span4, unknown;
+} g_ui_anim_stats;
+
+static void ui_anim_trace(bool fractional, bool blended, unsigned span, bool unknown) {
+    g_ui_anim_stats.nodes++;
+    g_ui_anim_stats.fractional += fractional;
+    g_ui_anim_stats.blended += blended;
+    g_ui_anim_stats.unknown += unknown;
+    if (blended) {
+        if (span <= 1) g_ui_anim_stats.span1++;
+        else if (span <= 3) g_ui_anim_stats.span2_3++;
+        else g_ui_anim_stats.span4++;
+    }
+    uint64_t now = plat_now_ns();
+    if (now < g_ui_anim_stats.next_ns) return;
+    if (g_ui_anim_stats.next_ns)
+        fprintf(stderr, "[ui-anim] nodes=%u fractional=%u blended=%u span1=%u span2-3=%u span4+=%u unknown=%u\n",
+                g_ui_anim_stats.nodes, g_ui_anim_stats.fractional, g_ui_anim_stats.blended,
+                g_ui_anim_stats.span1, g_ui_anim_stats.span2_3, g_ui_anim_stats.span4,
+                g_ui_anim_stats.unknown);
+    memset(&g_ui_anim_stats, 0, sizeof g_ui_anim_stats);
+    g_ui_anim_stats.next_ns = now + 1000000000ull;
+}
+
+// Replays one channel of the layout evaluator for `key` into local[13]
+// (node +0x34..+0x67: translation, two basis pairs, colour multiply RGBA,
+// additive RGB). Returns false for a selector or setter it doesn't know.
+static bool ui_anim_channel(uint64_t selector, uint64_t setter, uint64_t samples, uint64_t indices,
+                            unsigned key, float local[13]) {
+    uint32_t idx;
+    switch (selector) {
+    case 0x7000755130ull: idx = LD8(indices + key); break;
+    case 0x7000755150ull: idx = LD16(indices + 2ull * key); break;
+    case 0x7000755170ull: idx = LD32(indices + 4ull * key); break;
+    default: return false;
+    }
+    const float *f;
+    const uint8_t *b;
+    switch (setter) {
+    case 0x7000755190ull: // translation
+        f = (const float *)(uintptr_t)(samples + 8ull * idx);
+        local[0] = f[0]; local[1] = f[1];
+        return true;
+    case 0x70007551b0ull: // first basis pair
+        f = (const float *)(uintptr_t)(samples + 8ull * idx);
+        local[2] = f[0]; local[3] = f[1];
+        return true;
+    case 0x70007551d0ull: // second basis pair
+        f = (const float *)(uintptr_t)(samples + 8ull * idx);
+        local[4] = f[0]; local[5] = f[1];
+        return true;
+    case 0x70007551f0ull: // both basis pairs, second pair stored first
+        f = (const float *)(uintptr_t)(samples + 16ull * idx);
+        local[4] = f[0]; local[5] = f[1]; local[2] = f[2]; local[3] = f[3];
+        return true;
+    }
+    float unorm = *(const float *)(uintptr_t)0x70009d3d28ull; // 1/255
+    switch (setter) {
+    case 0x7000755360ull: // discrete node[0x6b] value + flags: stays on key k until its frame
+        return true;
+    case 0x7000755220ull: // additive RGB, u8
+        b = (const uint8_t *)(uintptr_t)(samples + 4ull * idx);
+        for (unsigned i = 0; i < 3; ++i) local[10 + i] = (float)b[i] * unorm;
+        return true;
+    case 0x7000755270ull: // multiply RGBA, u8
+        b = (const uint8_t *)(uintptr_t)(samples + 4ull * idx);
+        for (unsigned i = 0; i < 4; ++i) local[6 + i] = (float)b[i] * unorm;
+        return true;
+    case 0x70007552d0ull: // multiply RGBA + additive RGB, u8
+        b = (const uint8_t *)(uintptr_t)(samples + 8ull * idx);
+        for (unsigned i = 0; i < 7; ++i) local[6 + i] = (float)b[i] * unorm;
+        return true;
+    }
+    return false;
+}
+
+static void xcde_ui_anim_interpolate_node(uint64_t mgr, uint64_t list, uint64_t desc, uint64_t node) {
+    uint64_t track = LD64(list + 0x18) + ((uint64_t)(int64_t)(int16_t)LD16(desc + 6) << 6);
+    if (LD16(track + 0x32) & 3) return;           // static track: always key 0
+    unsigned channels = LD16(track + 0x30);
+    if (channels == 0 || channels > 4) return;
+    unsigned key = LD16(node + 0x68), keys_n = LD16(track);
+    if (key + 1 >= keys_n) return;
+
+    uint64_t times = LD64(mgr + 0x2e0);
+    float time = *(const float *)(uintptr_t)(times + 12ull * LD16(desc + 2) + 4);
+    bool fractional = isfinite(time) && time != truncf(time);
+    if (!fractional) {
+        if (g_ui_anim_trace) ui_anim_trace(false, false, 0, false);
+        return;
+    }
+
+    uint64_t data = LD64(list + 0x10), keys = data + LD32(track + 4);
+    unsigned key_frame = LD16(keys + 4ull * key), next_frame = LD16(keys + 4ull * (key + 1));
+    if ((LD8(keys + 4ull * (key + 1) + 2) & 1) || next_frame > LD16(track + 0x38) || next_frame <= key_frame) {
+        if (g_ui_anim_trace) ui_anim_trace(true, false, 0, false);
+        return;
+    }
+    float fraction = time - (float)(next_frame - 1);
+    if (!(fraction > 0.0f && fraction < 1.0f)) {
+        if (g_ui_anim_trace) ui_anim_trace(true, false, 0, false);
+        return;
+    }
+
+    float *local = (float *)(uintptr_t)(node + 0x34);
+    float next[13];
+    memcpy(next, local, sizeof next);
+    uint64_t selectors = LD64(0x7000b94aa8ull), setters = LD64(0x7000b94ab8ull);
+    for (unsigned i = 0; i < channels; ++i) {
+        uint64_t selector = LD64(selectors + 8ull * LD8(track + 0x2c + i));
+        uint64_t setter = LD64(setters + 8ull * LD8(track + 0x28 + i));
+        if (!ui_anim_channel(selector, setter, data + LD32(track + 8 + 4 * i), data + LD32(track + 0x18 + 4 * i),
+                             key + 1, next)) {
+            if (g_ui_anim_trace) {
+                static uint64_t seen[16];
+                for (unsigned s = 0; s < 16; ++s) {
+                    if (seen[s] == (selector ^ setter << 1)) break;
+                    if (!seen[s]) {
+                        seen[s] = selector ^ setter << 1;
+                        fprintf(stderr, "[ui-anim] unknown channel selector=%#llx setter=%#llx\n",
+                                (unsigned long long)selector, (unsigned long long)setter);
+                        break;
+                    }
+                }
+                ui_anim_trace(true, false, 0, true);
+            }
+            return;
+        }
+    }
+    for (unsigned i = 0; i < 13; ++i)
+        if (!isfinite(next[i]) || !isfinite(local[i])) return;
+    for (unsigned i = 0; i < 13; ++i)
+        local[i] = fmaf(fraction, next[i] - local[i], local[i]);
+    if (g_ui_anim_trace) ui_anim_trace(true, true, next_frame - key_frame, false);
+}
+
+// Called by xcde_ui_layout_eval for every visible node after its channel
+// setters and before parent composition (idx is the node's list index).
+static void xcde_ui_node_interpolate(uint64_t mgr, uint64_t list, uint64_t desc, uint64_t node, int32_t idx) {
+    extern int xcde_present_fps(void);
+    int fps = xcde_present_fps();
+    if (fps > 0 && fps <= 30) return;
+
+    if (idx == 0 && xcde_speech_interpolate_node(mgr, list, desc, node)) return;
+
+    if (g_ui_anim_fps < 0) {
+        const char *e = getenv("XCDE_UI_ANIM_FPS");
+        g_ui_anim_fps = !(e && atoi(e) == 0);
+        e = getenv("XCDE_UI_ANIM_TRACE");
+        g_ui_anim_trace = e && atoi(e) != 0;
+    }
+    if (g_ui_anim_fps) xcde_ui_anim_interpolate_node(mgr, list, desc, node);
+}
+
+// [XCDE] Native replacement for f_7000754b30 (UI/HUD layout animation evaluator on guest t83,
+// 1.74% total CPU + large share of rt_dispatch). Replaces emulated NEON sl_ldm/sl_gen keyframe
+// search, inlines the 8 trivial node initializers + 3 selectors + 7 setters, preserves
+// T-SPEECH-FPS and T-UI-ANIM-FPS via xcde_ui_node_interpolate, and replaces 30+ fp_op_s calls.
 void xcde_ui_layout_eval(Cpu *c) {
     uint64_t mgr = c->x[0];
     uint64_t list_obj = c->x[1];
@@ -2101,8 +2268,10 @@ void xcde_ui_layout_eval(Cpu *c) {
     uint64_t desc_ptr = *(const uint64_t *)(uintptr_t)(list_obj + 0x8ull);
     uint64_t cb_tbl_1 = *(const uint64_t *)(uintptr_t)0x7000b94aa8ull;
     uint64_t cb_tbl_0 = *(const uint64_t *)(uintptr_t)0x7000b94ab0ull;
+    uint64_t cb_tbl_2 = *(const uint64_t *)(uintptr_t)0x7000b94ab8ull;
     uint64_t saved_lr = c->x[30];
 
+    static const float k_ones4[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
     uint64_t last_pc = 0;
     GuestFn last_fn = NULL;
 
@@ -2198,35 +2367,149 @@ void xcde_ui_layout_eval(Cpu *c) {
             }
         }
 
-        // Dispatch node type callback cb_tbl_0[desc[1]]
+        // Dispatch node type initializer cb_tbl_0[desc[1]] (fast-path the 8 known leaf inits)
         uint8_t desc1 = *(const uint8_t *)(uintptr_t)(desc_ptr + 1ull);
         uint64_t cb0_pc = *(const uint64_t *)(uintptr_t)(cb_tbl_0 + ((uint64_t)desc1 << 3));
-        if (cb0_pc != last_pc) { last_pc = cb0_pc; last_fn = rt_resolve_fn(c, cb0_pc); }
-        c->x[0] = node_addr;
-        c->pc = cb0_pc;
-        c->x[30] = 0x7000754eb4ull;
-        last_fn(c);
+        switch (cb0_pc) {
+        case 0x7000755050ull: break;
+        case 0x7000755060ull:
+            *(uint64_t *)(node + 52) = 0ull;
+            break;
+        case 0x7000755070ull:
+            memcpy(node + 60, (const void *)(uintptr_t)0x70009d24c0ull, 16);
+            break;
+        case 0x7000755080ull:
+            *(uint64_t *)(node + 68) = 0ull;
+            memcpy(node + 52, (const void *)(uintptr_t)0x70009d1920ull, 16);
+            break;
+        case 0x70007550a0ull:
+            memcpy(node + 76, k_ones4, 16);
+            *(uint64_t *)(node + 92) = 0ull;
+            *(uint32_t *)(node + 100) = 0u;
+            break;
+        case 0x70007550c0ull:
+            memcpy(node + 76, k_ones4, 16);
+            *(uint64_t *)(node + 92) = 0ull;
+            *(uint32_t *)(node + 100) = 0u;
+            *(uint64_t *)(node + 52) = 0ull;
+            break;
+        case 0x70007550e0ull:
+            memcpy(node + 76, k_ones4, 16);
+            *(uint64_t *)(node + 92) = 0ull;
+            *(uint32_t *)(node + 100) = 0u;
+            memcpy(node + 60, (const void *)(uintptr_t)0x70009d24c0ull, 16);
+            break;
+        case 0x7000755100ull:
+            memcpy(node + 84, (const void *)(uintptr_t)0x70009d24c0ull, 16);
+            memcpy(node + 52, (const void *)(uintptr_t)0x70009d1920ull, 16);
+            *(uint32_t *)(node + 100) = 0u;
+            memcpy(node + 68, (const void *)(uintptr_t)0x70009d1920ull, 16);
+            break;
+        default:
+            if (cb0_pc != last_pc) { last_pc = cb0_pc; last_fn = rt_resolve_fn(c, cb0_pc); }
+            c->x[0] = node_addr;
+            c->pc = cb0_pc;
+            c->x[30] = 0x7000754eb4ull;
+            last_fn(c);
+            break;
+        }
 
-        // Dispatch channel callbacks
+        // Dispatch channel callbacks (fast-path the 3 selectors + 7 setters)
         uint16_t n_ch = *(const uint16_t *)(uintptr_t)(track + 0x30ull);
         if (n_ch != 0u) {
             uint64_t dbase = *(const uint64_t *)(uintptr_t)(list_obj + 0x10ull);
+            uint16_t node_key = *(const uint16_t *)(node + 0x68);
             for (uint32_t j = 0; j < n_ch; j++) {
                 uint8_t ch_cb_idx = *(const uint8_t *)(uintptr_t)(track + 0x2cull + j);
                 uint8_t ch_arg1 = *(const uint8_t *)(uintptr_t)(track + 0x28ull + j);
                 uint32_t off2 = *(const uint32_t *)(uintptr_t)(track + 0x08ull + (uint64_t)j * 4ull);
                 uint32_t off3 = *(const uint32_t *)(uintptr_t)(track + 0x18ull + (uint64_t)j * 4ull);
                 uint64_t cb1_pc = *(const uint64_t *)(uintptr_t)(cb_tbl_1 + ((uint64_t)ch_cb_idx << 3));
-                if (cb1_pc != last_pc) { last_pc = cb1_pc; last_fn = rt_resolve_fn(c, cb1_pc); }
-                c->x[0] = node_addr;
-                c->x[1] = ch_arg1;
-                c->x[2] = dbase + off2;
-                c->x[3] = dbase + off3;
-                c->pc = cb1_pc;
-                c->x[30] = 0x7000754eecull;
-                last_fn(c);
+                uint64_t samples = dbase + off2;
+                uint64_t indices = dbase + off3;
+                uint32_t idx_val;
+                if (cb1_pc == 0x7000755130ull) {
+                    idx_val = *(const uint8_t *)(uintptr_t)(indices + node_key);
+                } else if (cb1_pc == 0x7000755150ull) {
+                    idx_val = *(const uint16_t *)(uintptr_t)(indices + ((uint64_t)node_key << 1));
+                } else if (cb1_pc == 0x7000755170ull) {
+                    idx_val = *(const uint32_t *)(uintptr_t)(indices + ((uint64_t)node_key << 2));
+                } else {
+                    if (cb1_pc != last_pc) { last_pc = cb1_pc; last_fn = rt_resolve_fn(c, cb1_pc); }
+                    c->x[0] = node_addr;
+                    c->x[1] = ch_arg1;
+                    c->x[2] = samples;
+                    c->x[3] = indices;
+                    c->pc = cb1_pc;
+                    c->x[30] = 0x7000754eecull;
+                    last_fn(c);
+                    node_key = *(const uint16_t *)(node + 0x68);
+                    continue;
+                }
+                uint64_t setter_pc = *(const uint64_t *)(uintptr_t)(cb_tbl_2 + ((uint64_t)ch_arg1 << 3));
+                switch (setter_pc) {
+                case 0x7000755190ull:
+                    memcpy(node + 0x34, (const void *)(uintptr_t)(samples + ((uint64_t)(idx_val << 1) << 2)), 8);
+                    break;
+                case 0x70007551b0ull:
+                    memcpy(node + 0x3c, (const void *)(uintptr_t)(samples + ((uint64_t)(idx_val << 1) << 2)), 8);
+                    break;
+                case 0x70007551d0ull:
+                    memcpy(node + 0x44, (const void *)(uintptr_t)(samples + ((uint64_t)(idx_val << 1) << 2)), 8);
+                    break;
+                case 0x70007551f0ull: {
+                    const uint32_t *s = (const uint32_t *)(uintptr_t)(samples + ((uint64_t)(idx_val << 2) << 2));
+                    *(uint32_t *)(node + 0x44) = s[0];
+                    *(uint32_t *)(node + 0x48) = s[1];
+                    *(uint32_t *)(node + 0x3c) = s[2];
+                    *(uint32_t *)(node + 0x40) = s[3];
+                    break;
+                }
+                case 0x7000755220ull: {
+                    const uint8_t *s = (const uint8_t *)(uintptr_t)(samples + (uint64_t)(idx_val << 2));
+                    float sc = *(const float *)(uintptr_t)0x70009d3d28ull;
+                    *(float *)(node + 0x5c) = (float)s[0] * sc;
+                    *(float *)(node + 0x60) = (float)s[1] * sc;
+                    *(float *)(node + 0x64) = (float)s[2] * sc;
+                    break;
+                }
+                case 0x7000755270ull: {
+                    const uint8_t *s = (const uint8_t *)(uintptr_t)(samples + (uint64_t)(idx_val << 2));
+                    float sc = *(const float *)(uintptr_t)0x70009d3d28ull;
+                    *(float *)(node + 0x4c) = (float)s[0] * sc;
+                    *(float *)(node + 0x50) = (float)s[1] * sc;
+                    *(float *)(node + 0x54) = (float)s[2] * sc;
+                    *(float *)(node + 0x58) = (float)s[3] * sc;
+                    break;
+                }
+                case 0x70007552d0ull: {
+                    const uint8_t *s = (const uint8_t *)(uintptr_t)(samples + (uint64_t)(idx_val << 3));
+                    float sc = *(const float *)(uintptr_t)0x70009d3d28ull;
+                    *(float *)(node + 0x4c) = (float)s[0] * sc;
+                    *(float *)(node + 0x50) = (float)s[1] * sc;
+                    *(float *)(node + 0x54) = (float)s[2] * sc;
+                    *(float *)(node + 0x58) = (float)s[3] * sc;
+                    *(float *)(node + 0x5c) = (float)s[4] * sc;
+                    *(float *)(node + 0x60) = (float)s[5] * sc;
+                    *(float *)(node + 0x64) = (float)s[6] * sc;
+                    break;
+                }
+                default:
+                    if (setter_pc != last_pc) { last_pc = setter_pc; last_fn = rt_resolve_fn(c, setter_pc); }
+                    c->x[0] = node_addr;
+                    c->x[1] = samples;
+                    c->x[2] = idx_val;
+                    c->pc = setter_pc;
+                    c->x[30] = 0x7000754eecull;
+                    last_fn(c);
+                    node_key = *(const uint16_t *)(node + 0x68);
+                    break;
+                }
             }
         }
+
+        // T-SPEECH-FPS + T-UI-ANIM-FPS: interpolate between keys before parent composition
+        xcde_ui_node_interpolate(mgr, list_obj, desc_ptr, node_addr, idx);
 
         // Compose 2D affine transform & color/alpha with parent
         if (par_addr == 0ull) {
@@ -2286,6 +2569,2221 @@ void xcde_skel_blend_norm(Cpu *c) {
             o[4] = q0 * inv_len; o[5] = q1 * inv_len; o[6] = q2 * inv_len; o[7] = q3 * inv_len;
         }
     }
+}
+
+// [XCDE] Native C replacement for zlib inflate_fast (f_700079b530, ~10.8% of total CPU cycles on load_walk).
+// Exact struct offsets from generated/main/main_178.c (z_stream + inflate_state).
+typedef struct { uint8_t op; uint8_t bits; uint16_t val; } XcdeZCode;
+
+void xcde_inflate_fast(Cpu *c) {
+    uint8_t *strm = (uint8_t *)(uintptr_t)c->x[0];
+    uint32_t start = (uint32_t)c->x[1];
+    uint8_t *state = *(uint8_t **)(strm + 0x38);
+    const uint8_t *in = *(const uint8_t **)(strm + 0x00);
+    uint32_t avail_in = *(uint32_t *)(strm + 0x08);
+    const uint8_t *in_end = in + avail_in;
+    const uint8_t *last = (avail_in >= 8u) ? (in_end - 8u) : in;
+    uint8_t *out = *(uint8_t **)(strm + 0x18);
+    uint32_t avail_out = *(uint32_t *)(strm + 0x20);
+    uint8_t *beg = out - (start - avail_out);
+    uint8_t *end = out + (avail_out - 257u);
+    uint32_t wsize = *(uint32_t *)(state + 0x3c);
+    uint32_t whave = *(uint32_t *)(state + 0x40);
+    uint32_t wnext = *(uint32_t *)(state + 0x44);
+    const uint8_t *window = *(const uint8_t **)(state + 0x48);
+    uint64_t hold = *(uint64_t *)(state + 0x50);
+    uint32_t bits = *(uint32_t *)(state + 0x58);
+    const XcdeZCode *lcode = *(const XcdeZCode **)(state + 0x68);
+    const XcdeZCode *dcode = *(const XcdeZCode **)(state + 0x70);
+    uint32_t lmask = (1u << *(uint32_t *)(state + 0x78)) - 1u;
+    uint32_t dmask = (1u << *(uint32_t *)(state + 0x7c)) - 1u;
+
+    if (__builtin_expect(avail_in < 8u, 0)) {
+        // Rare tail call (6..7 bytes remaining): decode 1 symbol with safe byte refills.
+        while (bits < 15u && in < in_end) { hold += (uint64_t)(*in++) << bits; bits += 8u; }
+        XcdeZCode here = lcode[hold & lmask];
+    tail_dolen:
+        hold >>= here.bits;
+        bits -= here.bits;
+        uint32_t op = here.op;
+        if (op == 0u) {
+            *out++ = (uint8_t)here.val;
+        } else if (op & 16u) {
+            uint32_t len = here.val;
+            op &= 15u;
+            if (op) {
+                while (bits < op && in < in_end) { hold += (uint64_t)(*in++) << bits; bits += 8u; }
+                len += (uint32_t)hold & ((1u << op) - 1u);
+                hold >>= op;
+                bits -= op;
+            }
+            while (bits < 15u && in < in_end) { hold += (uint64_t)(*in++) << bits; bits += 8u; }
+            here = dcode[hold & dmask];
+        tail_dodist:
+            hold >>= here.bits;
+            bits -= here.bits;
+            op = here.op;
+            if (op & 16u) {
+                uint32_t dist = here.val;
+                op &= 15u;
+                if (op) {
+                    while (bits < op && in < in_end) { hold += (uint64_t)(*in++) << bits; bits += 8u; }
+                    dist += (uint32_t)hold & ((1u << op) - 1u);
+                    hold >>= op;
+                    bits -= op;
+                }
+                uint32_t max_dist = (uint32_t)(out - beg);
+                if (dist > max_dist) {
+                    uint32_t back = dist - max_dist;
+                    if (back > whave && *(uint32_t *)(state + 0x1be8) != 0u) {
+                        *(uint64_t *)(strm + 0x30) = 0x70009cb8deull;
+                        *(uint32_t *)(state + 0x08) = 0x3f51u;
+                    } else {
+                        const uint8_t *from = window;
+                        if (wnext == 0u) {
+                            from += wsize - back;
+                            if (back < len) { memcpy(out, from, back); out += back; len -= back; from = out - dist; }
+                        } else if (wnext < back) {
+                            from += wsize + wnext - back;
+                            uint32_t n = back - wnext;
+                            if (n < len) {
+                                memcpy(out, from, n); out += n; len -= n; from = window;
+                                if (wnext < len) { memcpy(out, from, wnext); out += wnext; len -= wnext; from = out - dist; }
+                            }
+                        } else {
+                            from += wnext - back;
+                            if (back < len) { memcpy(out, from, back); out += back; len -= back; from = out - dist; }
+                        }
+                        while (len--) *out++ = *from++;
+                    }
+                } else {
+                    const uint8_t *from = out - dist;
+                    while (len--) *out++ = *from++;
+                }
+            } else if ((op & 64u) == 0u) {
+                here = dcode[here.val + ((uint32_t)hold & ((1u << op) - 1u))];
+                goto tail_dodist;
+            } else {
+                *(uint64_t *)(strm + 0x30) = 0x70009cb8c8ull;
+                *(uint32_t *)(state + 0x08) = 0x3f51u;
+            }
+        } else if ((op & 64u) == 0u) {
+            here = lcode[here.val + ((uint32_t)hold & ((1u << op) - 1u))];
+            goto tail_dolen;
+        } else if (op & 32u) {
+            *(uint32_t *)(state + 0x08) = 0x3f3fu;
+        } else {
+            *(uint64_t *)(strm + 0x30) = 0x70009cb8acull;
+            *(uint32_t *)(state + 0x08) = 0x3f51u;
+        }
+        goto done_fast;
+    }
+
+    do {
+        if (bits < 32u) {
+            uint32_t w;
+            memcpy(&w, in, 4);
+            hold += (uint64_t)w << bits;
+            in += 4;
+            bits += 32u;
+        }
+        XcdeZCode here = lcode[hold & lmask];
+    dolen:
+        hold >>= here.bits;
+        bits -= here.bits;
+        uint32_t op = here.op;
+        if (op == 0u) {
+            *out++ = (uint8_t)here.val;
+        } else if (op & 16u) {
+            uint32_t len = here.val;
+            op &= 15u;
+            if (op) {
+                len += (uint32_t)hold & ((1u << op) - 1u);
+                hold >>= op;
+                bits -= op;
+            }
+            if (bits < 30u) {
+                uint32_t w;
+                memcpy(&w, in, 4);
+                hold += (uint64_t)w << bits;
+                in += 4;
+                bits += 32u;
+            }
+            here = dcode[hold & dmask];
+        dodist:
+            hold >>= here.bits;
+            bits -= here.bits;
+            op = here.op;
+            if (op & 16u) {
+                uint32_t dist = here.val;
+                op &= 15u;
+                if (op) {
+                    dist += (uint32_t)hold & ((1u << op) - 1u);
+                    hold >>= op;
+                    bits -= op;
+                }
+                uint32_t max_dist = (uint32_t)(out - beg);
+                if (__builtin_expect(dist > max_dist, 0)) {
+                    uint32_t back = dist - max_dist;
+                    if (back > whave && *(uint32_t *)(state + 0x1be8) != 0u) {
+                        *(uint64_t *)(strm + 0x30) = 0x70009cb8deull;
+                        *(uint32_t *)(state + 0x08) = 0x3f51u;
+                        break;
+                    }
+                    const uint8_t *from = window;
+                    if (wnext == 0u) {
+                        from += wsize - back;
+                        if (back < len) {
+                            memcpy(out, from, back);
+                            out += back;
+                            len -= back;
+                            from = out - dist;
+                        }
+                    } else if (wnext < back) {
+                        from += wsize + wnext - back;
+                        uint32_t n = back - wnext;
+                        if (n < len) {
+                            memcpy(out, from, n);
+                            out += n;
+                            len -= n;
+                            from = window;
+                            if (wnext < len) {
+                                memcpy(out, from, wnext);
+                                out += wnext;
+                                len -= wnext;
+                                from = out - dist;
+                            }
+                        }
+                    } else {
+                        from += wnext - back;
+                        if (back < len) {
+                            memcpy(out, from, back);
+                            out += back;
+                            len -= back;
+                            from = out - dist;
+                        }
+                    }
+                    if (from != out - dist || dist >= len) {
+                        memcpy(out, from, len);
+                        out += len;
+                    } else if (dist == 1u) {
+                        memset(out, from[0], len);
+                        out += len;
+                    } else {
+                        while (len--) *out++ = *from++;
+                    }
+                } else {
+                    const uint8_t *from = out - dist;
+                    if (dist >= len) {
+                        memcpy(out, from, len);
+                        out += len;
+                    } else if (dist == 1u) {
+                        memset(out, from[0], len);
+                        out += len;
+                    } else if (dist >= 8u) {
+                        while (len >= 8u) {
+                            memcpy(out, from, 8);
+                            out += 8; from += 8; len -= 8u;
+                        }
+                        while (len--) *out++ = *from++;
+                    } else {
+                        while (len--) *out++ = *from++;
+                    }
+                }
+            } else if ((op & 64u) == 0u) {
+                here = dcode[here.val + ((uint32_t)hold & ((1u << op) - 1u))];
+                goto dodist;
+            } else {
+                *(uint64_t *)(strm + 0x30) = 0x70009cb8c8ull;
+                *(uint32_t *)(state + 0x08) = 0x3f51u;
+                break;
+            }
+        } else if ((op & 64u) == 0u) {
+            here = lcode[here.val + ((uint32_t)hold & ((1u << op) - 1u))];
+            goto dolen;
+        } else if (op & 32u) {
+            *(uint32_t *)(state + 0x08) = 0x3f3fu;
+            break;
+        } else {
+            *(uint64_t *)(strm + 0x30) = 0x70009cb8acull;
+            *(uint32_t *)(state + 0x08) = 0x3f51u;
+            break;
+        }
+    } while (in < last && out < end);
+
+done_fast:;
+    uint32_t back_bytes = bits >> 3;
+    in -= back_bytes;
+    bits -= back_bytes << 3;
+    hold &= (1ull << bits) - 1ull;
+    *(const uint8_t **)(strm + 0x00) = in;
+    *(uint8_t **)(strm + 0x18) = out;
+    *(uint32_t *)(strm + 0x08) = (uint32_t)(in_end - in);
+    *(uint32_t *)(strm + 0x20) = (uint32_t)(out < end ? 257 + (end - out) : 257 - (out - end));
+    *(uint64_t *)(state + 0x50) = hold;
+    *(uint32_t *)(state + 0x58) = bits;
+}
+
+// [XCDE] Native C replacement for zlib adler32 (f_700079ae50, SSE2-accelerated on x86-64).
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#include <tmmintrin.h>
+#endif
+
+void xcde_adler32(Cpu *c) {
+    uint64_t adler = c->x[0];
+    const uint8_t *buf = (const uint8_t *)(uintptr_t)c->x[1];
+    uint64_t len = c->x[2];
+    uint64_t s1 = adler & 0xffffull;
+    uint64_t s2 = (adler >> 16) & 0xffffull;
+    if (len == 1ull) {
+        s1 += buf[0];
+        if (s1 >= 65521ull) s1 -= 65521ull;
+        s2 += s1;
+        if (s2 >= 65521ull) s2 -= 65521ull;
+        c->x[0] = s1 | (s2 << 16);
+        return;
+    }
+    if (buf == NULL) {
+        c->x[0] = 1ull;
+        return;
+    }
+#if defined(__SSSE3__) && (defined(__x86_64__) || defined(_M_X64))
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i weights = _mm_setr_epi8(16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1);
+    const __m128i ones16 = _mm_set1_epi16(1);
+    while (len >= 16ull) {
+        uint32_t n = (uint32_t)(len > 5552ull ? 5552ull : len);
+        uint32_t blocks = n >> 4;
+        uint32_t chunk = blocks << 4;
+        __m128i vs1 = zero;
+        __m128i vs2_prev = zero;
+        __m128i vs2_w = zero;
+        for (uint32_t b = 0; b < blocks; b++) {
+            __m128i v = _mm_loadu_si128((const __m128i *)(buf + (size_t)b * 16u));
+            vs2_prev = _mm_add_epi32(vs2_prev, vs1);
+            vs1 = _mm_add_epi32(vs1, _mm_sad_epu8(v, zero));
+            __m128i prod = _mm_maddubs_epi16(v, weights);
+            vs2_w = _mm_add_epi32(vs2_w, _mm_madd_epi16(prod, ones16));
+        }
+        uint32_t a1[4], a2p[4], a2w[4];
+        _mm_storeu_si128((__m128i *)a1, vs1);
+        _mm_storeu_si128((__m128i *)a2p, vs2_prev);
+        _mm_storeu_si128((__m128i *)a2w, vs2_w);
+        uint64_t sum1 = (uint64_t)a1[0] + (uint64_t)a1[2];
+        uint64_t sum2p = (uint64_t)a2p[0] + (uint64_t)a2p[2];
+        uint64_t sum2w = (uint64_t)a2w[0] + (uint64_t)a2w[1] + (uint64_t)a2w[2] + (uint64_t)a2w[3];
+        s2 += 16ull * ((uint64_t)blocks * s1 + sum2p) + sum2w;
+        s1 += sum1;
+        s1 %= 65521ull;
+        s2 %= 65521ull;
+        buf += chunk;
+        len -= chunk;
+    }
+#else
+    while (len >= 5552ull) {
+        for (uint32_t i = 0; i < 5552u; i++) {
+            s1 += buf[i];
+            s2 += s1;
+        }
+        s1 %= 65521ull;
+        s2 %= 65521ull;
+        buf += 5552;
+        len -= 5552ull;
+    }
+#endif
+    if (len > 0ull) {
+        for (uint64_t i = 0; i < len; i++) {
+            s1 += buf[i];
+            s2 += s1;
+        }
+        s1 %= 65521ull;
+        s2 %= 65521ull;
+    }
+    c->x[0] = s1 | (s2 << 16);
+}
+
+// [XCDE] Native C replacement for zlib inflate_table (f_700079a7b0, ~0.53% total CPU).
+// Exact zlib 1.2.8 algorithm & static base/extra tables from generated/main/main_178.c.
+void xcde_inflate_table(Cpu *c) {
+    uint32_t type = (uint32_t)c->x[0];
+    const uint16_t *lens = (const uint16_t *)(uintptr_t)c->x[1];
+    uint32_t codes = (uint32_t)c->x[2];
+    uint64_t *table_ptr = (uint64_t *)(uintptr_t)c->x[3];
+    uint32_t *bits_ptr = (uint32_t *)(uintptr_t)c->x[4];
+    uint16_t *work = (uint16_t *)(uintptr_t)c->x[5];
+
+    uint16_t count[16] = {0};
+    uint16_t offs[16];
+    for (uint32_t sym = 0; sym < codes; sym++)
+        count[lens[sym]]++;
+
+    uint32_t root = *bits_ptr;
+    uint32_t max;
+    for (max = 15u; max >= 1u; max--)
+        if (count[max] != 0u) break;
+    if (root > max) root = max;
+    if (max == 0u) {
+        XcdeZCode *next = (XcdeZCode *)(uintptr_t)(*table_ptr);
+        XcdeZCode here = { 64, 1, 0 };
+        next[0] = here;
+        next[1] = here;
+        *table_ptr += 8ull;
+        *bits_ptr = 1u;
+        c->x[0] = 0u;
+        return;
+    }
+    uint32_t min;
+    for (min = 1u; min < max; min++)
+        if (count[min] != 0u) break;
+    if (root < min) root = min;
+
+    int32_t left = 1;
+    for (uint32_t len = 1u; len <= 15u; len++) {
+        left <<= 1;
+        left -= (int32_t)count[len];
+        if (left < 0) { c->x[0] = 0xffffffffu; return; }
+    }
+    if (left > 0 && (type == 0u || max != 1u)) {
+        c->x[0] = 0xffffffffu;
+        return;
+    }
+
+    offs[1] = 0u;
+    for (uint32_t len = 1u; len < 15u; len++)
+        offs[len + 1u] = (uint16_t)(offs[len] + count[len]);
+
+    for (uint32_t sym = 0; sym < codes; sym++)
+        if (lens[sym] != 0u) work[offs[lens[sym]]++] = (uint16_t)sym;
+
+    const uint16_t *base;
+    const uint16_t *extra;
+    int32_t end;
+    if (type == 0u) {
+        base = extra = work;
+        end = 19;
+    } else if (type == 1u) {
+        base = (const uint16_t *)(uintptr_t)0x70009e86c4ull;
+        base -= 257;
+        extra = (const uint16_t *)(uintptr_t)0x70009e8702ull;
+        extra -= 257;
+        end = 256;
+    } else {
+        base = (const uint16_t *)(uintptr_t)0x70009e8740ull;
+        extra = (const uint16_t *)(uintptr_t)0x70009e8780ull;
+        end = -1;
+    }
+
+    uint32_t huff = 0u;
+    uint32_t sym = 0u;
+    uint32_t len = min;
+    XcdeZCode *tbl_start = (XcdeZCode *)(uintptr_t)(*table_ptr);
+    XcdeZCode *next = tbl_start;
+    uint32_t curr = root;
+    uint32_t drop = 0u;
+    uint32_t low = 0xffffffffu;
+    uint32_t used = 1u << root;
+    uint32_t mask = used - 1u;
+    if ((type == 1u && used > 852u) || (type == 2u && used > 592u)) {
+        c->x[0] = 1u;
+        return;
+    }
+
+    for (;;) {
+        XcdeZCode here;
+        here.bits = (uint8_t)(len - drop);
+        if ((int32_t)work[sym] < end) {
+            here.op = 0u;
+            here.val = work[sym];
+        } else if ((int32_t)work[sym] > end) {
+            here.op = (uint8_t)extra[work[sym]];
+            here.val = base[work[sym]];
+        } else {
+            here.op = 32u + 64u;
+            here.val = 0u;
+        }
+        uint32_t incr = 1u << (len - drop);
+        uint32_t fill = 1u << curr;
+        uint32_t min_fill = fill;
+        do {
+            fill -= incr;
+            next[(huff >> drop) + fill] = here;
+        } while (fill != 0u);
+
+        uint32_t incr2 = 1u << (len - 1u);
+        while (huff & incr2) incr2 >>= 1;
+        if (incr2 != 0u) {
+            huff &= incr2 - 1u;
+            huff += incr2;
+        } else {
+            huff = 0u;
+        }
+
+        sym++;
+        if (--count[len] == 0u) {
+            if (len == max) break;
+            len = lens[work[sym]];
+        }
+
+        if (len > root && (huff & mask) != low) {
+            if (drop == 0u) drop = root;
+            next += min_fill;
+            curr = len - drop;
+            left = (int32_t)(1u << curr);
+            while (curr + drop < max) {
+                left -= (int32_t)count[curr + drop];
+                if (left <= 0) break;
+                curr++;
+                left <<= 1;
+            }
+            used += 1u << curr;
+            if ((type == 1u && used > 852u) || (type == 2u && used > 592u)) {
+                c->x[0] = 1u;
+                return;
+            }
+            low = huff & mask;
+            tbl_start[low].op = (uint8_t)curr;
+            tbl_start[low].bits = (uint8_t)root;
+            tbl_start[low].val = (uint16_t)(next - tbl_start);
+        }
+    }
+
+    if (huff != 0u) {
+        XcdeZCode here = { 64, (uint8_t)(len - drop), 0 };
+        next[huff] = here;
+    }
+    *table_ptr += (uint64_t)used * 4ull;
+    *bits_ptr = root;
+    c->x[0] = 0u;
+}
+
+// [XCDE] Native C replacement for f_700074f580 (UI command stream evaluator on guest t83, 0.78% total CPU).
+void xcde_ui_eval_cmds(Cpu *c) {
+    uint64_t self = c->x[0];
+    uint64_t arg1 = c->x[1];
+    uint64_t saved_lr = c->x[30];
+    uint64_t saved_sp = c->sp;
+
+    uint64_t p280 = *(const uint64_t *)(uintptr_t)(self + 0x280ull);
+    uint64_t base = *(const uint64_t *)(uintptr_t)p280;
+    uint32_t off = *(const uint32_t *)(uintptr_t)(arg1 + 0xcull);
+    uint64_t slot_va = saved_sp - 16ull;
+    c->sp = slot_va;
+    *(uint64_t *)(uintptr_t)slot_va = base + off;
+
+    int32_t count = *(const int16_t *)(uintptr_t)(arg1 + 0x10ull);
+    uint32_t acc = 0u;
+    if (count >= 1) {
+        uint64_t tbl = *(const uint64_t *)(uintptr_t)0x7000b94a38ull;
+        uint64_t last_pc = 0;
+        GuestFn last_fn = NULL;
+        for (int32_t i = 0; i < count; i++) {
+            uint64_t cmd_ptr = *(const uint64_t *)(uintptr_t)slot_va;
+            uint16_t op = *(const uint16_t *)(uintptr_t)cmd_ptr;
+            uint64_t ent = tbl + ((uint64_t)op << 4);
+            uint64_t a = *(const uint64_t *)(uintptr_t)ent;
+            int64_t b = *(const int64_t *)(uintptr_t)(ent + 8ull);
+            uint64_t this_ptr = self + (uint64_t)(b >> 1);
+            uint64_t fn_pc = (b & 1ll) ? *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)this_ptr + a) : a;
+            if (fn_pc != last_pc) { last_pc = fn_pc; last_fn = rt_resolve_fn(c, fn_pc); }
+            c->x[0] = this_ptr;
+            c->x[1] = slot_va;
+            c->pc = fn_pc;
+            c->x[30] = 0x700074f5fcull;
+            last_fn(c);
+            acc |= (uint32_t)c->x[0];
+            count = *(const int16_t *)(uintptr_t)(arg1 + 0x10ull);
+        }
+    }
+
+    static GuestFn fn_74ed00 = NULL;
+    if (!fn_74ed00) fn_74ed00 = rt_resolve_fn(c, 0x700074ed00ull);
+    c->x[0] = self;
+    c->x[2] = acc & 1u;
+    c->x[30] = 0x700074f620ull;
+    fn_74ed00(c);
+
+    c->sp = saved_sp;
+    c->x[30] = saved_lr;
+}
+
+// [XCDE] Wave 3: Native C replacements for interconnected UI/transform engine functions.
+static inline void xcde_ui_mat4_mul(float *O, const float *A, const float *B) {
+    for (int col = 0; col < 4; col++) {
+        const float *b = B + col * 4;
+        float *o = O + col * 4;
+        float b0 = b[0], b1 = b[1], b2 = b[2], b3 = b[3];
+        for (int r = 0; r < 4; r++) {
+            float acc = A[r] * b0;
+            acc = fmaf(A[4 + r], b1, acc);
+            acc = fmaf(A[8 + r], b2, acc);
+            acc = fmaf(A[12 + r], b3, acc);
+            o[r] = acc;
+        }
+    }
+}
+
+static inline void xcde_ui_write_rot_affine(uint64_t self, float s_ang, float c_ang,
+                                            float sx, float sy, float px, float py,
+                                            float tx0, float ty0) {
+    *(float *)(uintptr_t)(self + 0x204ull) = sx * c_ang;
+    *(float *)(uintptr_t)(self + 0x20cull) = -(s_ang * sx);
+    *(float *)(uintptr_t)(self + 0x210ull) = sy * s_ang;
+    *(float *)(uintptr_t)(self + 0x208ull) = sy * c_ang;
+    float s5 = fmaf(-px, c_ang, px);
+    s5 = fmaf(-s_ang, py, s5);
+    *(float *)(uintptr_t)(self + 0x1fcull) = s5 + tx0;
+    float s4 = fmaf(px, s_ang, py);
+    float s0 = fmaf(-c_ang, py, s4);
+    *(float *)(uintptr_t)(self + 0x200ull) = ty0 + s0;
+}
+
+// [XCDE] Native C replacement for f_700074e310 (UI 2D quad bounding-box update, pure leaf).
+void xcde_ui_aabb_update(Cpu *c) {
+    float *bounds = (float *)(uintptr_t)c->x[0];
+    const float *m = (const float *)(uintptr_t)c->x[1];
+    const int16_t *rect = (const int16_t *)(uintptr_t)(c->x[2] + 0x10ull);
+
+    int32_t rx = rect[0], ry = rect[1], rw = rect[2], rh = rect[3];
+    float x0 = (rx + rw > 0) ? (float)rx : 0.0f;
+    float x1 = (rx + rw > 0) ? 1.0f : 0.0f;
+    float y0 = (ry + rh > 0) ? (float)ry : 0.0f;
+    float y1 = (ry + rh > 0) ? 1.0f : 0.0f;
+
+    uint64_t mgr = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)0x7000b8a278ull);
+    uint64_t p48 = *(const uint64_t *)(uintptr_t)(mgr + 0x48ull);
+    float sx = *(const float *)(uintptr_t)(p48 + 0x5e4ull) * 0.5f;
+    float sy = *(const float *)(uintptr_t)(p48 + 0x5e8ull) * -0.5f;
+
+    float tx = m[0], ty = m[1], m00 = m[2], m10 = m[3], m11 = m[4], m01 = m[5];
+    float bmax_x = bounds[0], bmin_x = bounds[2];
+    float bmax_y = bounds[1], bmin_y = bounds[3];
+
+    float vx[4] = {
+        (tx + (m01 * y1 + m00 * x1)) * sx,
+        (tx + (m01 * y0 + m00 * x0)) * sx,
+        (tx + (m01 * y1 + m00 * x0)) * sx,
+        (tx + (m01 * y0 + m00 * x1)) * sx,
+    };
+    for (int i = 0; i < 4; i++) {
+        if (bmax_x < vx[i]) bmax_x = vx[i];
+        if (bmin_x > vx[i]) bmin_x = vx[i];
+    }
+    float vy[4] = {
+        (ty + (m10 * y1 + m11 * x1)) * sy,
+        (ty + (m10 * y0 + m11 * x0)) * sy,
+        (ty + (m10 * y1 + m11 * x0)) * sy,
+        (ty + (m10 * y0 + m11 * x1)) * sy,
+    };
+    for (int i = 0; i < 4; i++) {
+        if (bmax_y < vy[i]) bmax_y = vy[i];
+        if (bmin_y > vy[i]) bmin_y = vy[i];
+    }
+    bounds[0] = bmax_x; bounds[2] = bmin_x;
+    bounds[1] = bmax_y; bounds[3] = bmin_y;
+}
+
+// [XCDE] Native C replacement for f_700074d2c0 (UI double-buffered state sync, 0.51% total CPU).
+void xcde_ui_sync_state(Cpu *c) {
+    static GuestFn fn_763750 = NULL, fn_5f3a30 = NULL, fn_764d90 = NULL, fn_764de0 = NULL;
+    uint64_t self = c->x[0];
+    uint64_t saved_lr = c->x[30];
+
+    uint32_t old_ac = *(const uint32_t *)(uintptr_t)(self + 0xacull);
+    uint32_t cur_ac = old_ac & 0xfff6f3ffu;
+    *(uint32_t *)(uintptr_t)(self + 0xacull) = cur_ac;
+
+    uint64_t idx_ptr = *(const uint64_t *)(uintptr_t)0x7000b949e8ull;
+    int32_t buf_i = *(const int32_t *)(uintptr_t)idx_ptr;
+    uint64_t flag_addr = self + ((uint64_t)(int64_t)buf_i << 2) + 0xa0ull;
+    uint32_t flags = *(const uint32_t *)(uintptr_t)flag_addr;
+
+    if ((flags & 0x41eu) != 0u) {
+        uint64_t src_base = self + (uint64_t)((int64_t)buf_i * 0x3cll);
+        if (flags & (1u << 1)) {
+            *(uint32_t *)(uintptr_t)(self + 0x148ull) = *(const uint32_t *)(uintptr_t)(src_base + 0xd0ull);
+            *(uint32_t *)(uintptr_t)(self + 0x14cull) = *(const uint32_t *)(uintptr_t)(src_base + 0xd4ull);
+        }
+        if (flags & (1u << 3))
+            *(uint32_t *)(uintptr_t)(self + 0x150ull) = *(const uint32_t *)(uintptr_t)(src_base + 0xd8ull);
+        if (flags & (1u << 2)) {
+            *(uint32_t *)(uintptr_t)(self + 0x154ull) = *(const uint32_t *)(uintptr_t)(src_base + 0xdcull);
+            *(uint32_t *)(uintptr_t)(self + 0x158ull) = *(const uint32_t *)(uintptr_t)(src_base + 0xe0ull);
+        }
+        if (flags & (1u << 4)) {
+            *(uint32_t *)(uintptr_t)(self + 0x15cull) = *(const uint32_t *)(uintptr_t)(src_base + 0xe4ull);
+            *(uint32_t *)(uintptr_t)(self + 0x160ull) = *(const uint32_t *)(uintptr_t)(src_base + 0xe8ull);
+        }
+        if (flags & (1u << 10)) {
+            uint64_t s5 = self + (uint64_t)((int64_t)(buf_i * 5) << 2);
+            memcpy((void *)(uintptr_t)(self + 0x1d8ull), (const void *)(uintptr_t)(s5 + 0x1b0ull), 20);
+        }
+    }
+    if ((flags & 0x60u) != 0u) {
+        uint64_t src_base = self + (uint64_t)((int64_t)buf_i * 0x3cll);
+        if (flags & (1u << 5)) {
+            memcpy((void *)(uintptr_t)(self + 0x168ull), (const void *)(uintptr_t)(src_base + 0xf0ull), 16);
+            flags = *(const uint32_t *)(uintptr_t)flag_addr;
+        }
+        if (flags & (1u << 6)) {
+            *(uint64_t *)(uintptr_t)(self + 0x178ull) = *(const uint64_t *)(uintptr_t)(src_base + 0x100ull);
+            *(uint32_t *)(uintptr_t)(self + 0x180ull) = *(const uint32_t *)(uintptr_t)(src_base + 0x108ull);
+            flags = *(const uint32_t *)(uintptr_t)flag_addr;
+        }
+    }
+    if ((flags & 0x780180u) != 0u) {
+        if (flags & (1u << 7)) {
+            cur_ac |= 0x20000u;
+            *(uint32_t *)(uintptr_t)(self + 0xacull) = cur_ac;
+        } else if (flags & (1u << 8)) {
+            cur_ac = old_ac & 0xfff4f3ffu;
+            *(uint32_t *)(uintptr_t)(self + 0xacull) = cur_ac;
+        }
+        uint32_t f2 = *(const uint32_t *)(uintptr_t)flag_addr;
+        if (f2 & (1u << 19)) {
+            cur_ac |= 0x100000u;
+            *(uint32_t *)(uintptr_t)(self + 0xacull) = cur_ac;
+        } else if (f2 & (1u << 21)) {
+            cur_ac &= 0xffefffffu;
+            *(uint32_t *)(uintptr_t)(self + 0xacull) = cur_ac;
+        }
+        uint32_t f3 = *(const uint32_t *)(uintptr_t)flag_addr;
+        if (f3 & (1u << 20)) {
+            cur_ac |= 0x200000u;
+            *(uint32_t *)(uintptr_t)(self + 0xacull) = cur_ac;
+        } else if (f3 & (1u << 22)) {
+            cur_ac &= 0xffdfffffu;
+            *(uint32_t *)(uintptr_t)(self + 0xacull) = cur_ac;
+        }
+    }
+    if ((cur_ac & 0x1020000u) != 0x20000u) {
+        cur_ac |= 0x10000u;
+        *(uint32_t *)(uintptr_t)(self + 0xacull) = cur_ac;
+    }
+
+    uint32_t f4 = *(const uint32_t *)(uintptr_t)flag_addr;
+    if ((f4 & (1u << 9)) != 0u) {
+        uint64_t p238 = *(const uint64_t *)(uintptr_t)(self + 0x238ull);
+        if (p238 != 0ull) {
+            if (!fn_763750) fn_763750 = rt_resolve_fn(c, 0x7000763750ull);
+            if (!fn_5f3a30) fn_5f3a30 = rt_resolve_fn(c, 0x70005f3a30ull);
+            c->x[0] = p238; c->x[30] = 0x700074d494ull; fn_763750(c);
+            c->x[0] = p238; c->x[30] = 0x700074d49cull; fn_5f3a30(c);
+            *(uint64_t *)(uintptr_t)(self + 0x238ull) = 0ull;
+            buf_i = *(const int32_t *)(uintptr_t)idx_ptr;
+            flag_addr = self + ((uint64_t)(int64_t)buf_i << 2) + 0xa0ull;
+            f4 = *(const uint32_t *)(uintptr_t)flag_addr;
+        }
+    }
+    if ((f4 & (1u << 26)) != 0u) {
+        uint64_t slot = self + ((uint64_t)(int64_t)buf_i << 3) + 0x270ull;
+        *(uint64_t *)(uintptr_t)(self + 0x260ull) = *(const uint64_t *)(uintptr_t)slot;
+        *(uint64_t *)(uintptr_t)slot = 0ull;
+    }
+    uint64_t p228 = *(const uint64_t *)(uintptr_t)(self + ((uint64_t)(int64_t)buf_i << 3) + 0x228ull);
+    if (p228 != 0ull) {
+        uint64_t p238 = *(const uint64_t *)(uintptr_t)(self + 0x238ull);
+        if (p238 != 0ull) {
+            if (!fn_763750) fn_763750 = rt_resolve_fn(c, 0x7000763750ull);
+            if (!fn_5f3a30) fn_5f3a30 = rt_resolve_fn(c, 0x70005f3a30ull);
+            c->x[0] = p238; c->x[30] = 0x700074d4e0ull; fn_763750(c);
+            c->x[0] = p238; c->x[30] = 0x700074d4e8ull; fn_5f3a30(c);
+            *(uint64_t *)(uintptr_t)(self + 0x238ull) = 0ull;
+            buf_i = *(const int32_t *)(uintptr_t)idx_ptr;
+            flag_addr = self + ((uint64_t)(int64_t)buf_i << 2) + 0xa0ull;
+        }
+        uint64_t slot = self + ((uint64_t)(int64_t)buf_i << 3) + 0x228ull;
+        *(uint64_t *)(uintptr_t)(self + 0x238ull) = *(const uint64_t *)(uintptr_t)slot;
+        *(uint64_t *)(uintptr_t)slot = 0ull;
+        f4 = *(const uint32_t *)(uintptr_t)flag_addr;
+    }
+    if ((f4 & (1u << 24)) != 0u) {
+        uint64_t p250 = *(const uint64_t *)(uintptr_t)(self + 0x250ull);
+        if (p250 != 0ull) {
+            if (!fn_764d90) fn_764d90 = rt_resolve_fn(c, 0x7000764d90ull);
+            if (!fn_5f3a30) fn_5f3a30 = rt_resolve_fn(c, 0x70005f3a30ull);
+            c->x[0] = p250; c->x[30] = 0x700074d520ull; fn_764d90(c);
+            c->x[0] = p250; c->x[30] = 0x700074d528ull; fn_5f3a30(c);
+            *(uint64_t *)(uintptr_t)(self + 0x250ull) = 0ull;
+            buf_i = *(const int32_t *)(uintptr_t)idx_ptr;
+        }
+    }
+    uint64_t p240 = *(const uint64_t *)(uintptr_t)(self + ((uint64_t)(int64_t)buf_i << 3) + 0x240ull);
+    if (p240 != 0ull) {
+        uint64_t p250 = *(const uint64_t *)(uintptr_t)(self + 0x250ull);
+        if (p250 != 0ull) {
+            if (!fn_764d90) fn_764d90 = rt_resolve_fn(c, 0x7000764d90ull);
+            if (!fn_5f3a30) fn_5f3a30 = rt_resolve_fn(c, 0x70005f3a30ull);
+            c->x[0] = p250; c->x[30] = 0x700074d550ull; fn_764d90(c);
+            c->x[0] = p250; c->x[30] = 0x700074d558ull; fn_5f3a30(c);
+            *(uint64_t *)(uintptr_t)(self + 0x250ull) = 0ull;
+            buf_i = *(const int32_t *)(uintptr_t)idx_ptr;
+        }
+        uint64_t slot = self + ((uint64_t)(int64_t)buf_i << 3) + 0x240ull;
+        uint64_t new_p250 = *(const uint64_t *)(uintptr_t)slot;
+        *(uint64_t *)(uintptr_t)(self + 0x250ull) = new_p250;
+        *(uint64_t *)(uintptr_t)slot = 0ull;
+        if (!fn_764de0) fn_764de0 = rt_resolve_fn(c, 0x7000764de0ull);
+        c->x[0] = new_p250; c->x[30] = 0x700074d578ull; fn_764de0(c);
+        buf_i = *(const int32_t *)(uintptr_t)idx_ptr;
+    }
+
+    flag_addr = self + ((uint64_t)(int64_t)buf_i << 2) + 0xa0ull;
+    if ((*(const uint32_t *)(uintptr_t)flag_addr & (1u << 18)) != 0u) {
+        uint8_t ca = *(const uint8_t *)(uintptr_t)(self + 0xcaull);
+        *(uint8_t *)(uintptr_t)(self + 0xcaull) = (ca != 0u) ? 0u : 1u;
+    }
+    *(uint32_t *)(uintptr_t)flag_addr = 0u;
+    c->x[30] = saved_lr;
+}
+
+static inline float xcde_ui_get_dt_val(uint64_t self);
+
+// [XCDE] Native C replacement for f_700074eb10 (UI animation controller sync, 0.47% total CPU).
+void xcde_ui_sync_anim(Cpu *c) {
+    uint64_t self = c->x[0];
+    uint64_t anim = *(const uint64_t *)(uintptr_t)(self + 0x280ull);
+    if (anim == 0ull) return;
+
+    uint64_t saved_lr = c->x[30];
+    uint64_t idx_ptr = *(const uint64_t *)(uintptr_t)0x7000b949e8ull;
+    int32_t buf_i = *(const int32_t *)(uintptr_t)idx_ptr;
+    uint64_t flag_addr = self + ((uint64_t)(int64_t)buf_i << 2) + 0xa0ull;
+    uint32_t flags = *(const uint32_t *)(uintptr_t)flag_addr;
+
+    if ((flags & 0x2030000u) != 0u) {
+        if ((flags & (1u << 16)) != 0u) {
+            uint16_t anim_idx = *(const uint16_t *)(uintptr_t)(self + ((uint64_t)(int64_t)buf_i << 1) + 0x1ecull);
+            *(uint16_t *)(uintptr_t)(anim + 0x22ull) = 0xffffu;
+            int32_t n_anims = *(const int32_t *)(uintptr_t)(anim + 0x10ull);
+            *(uint16_t *)(uintptr_t)(anim + 0x20ull) = anim_idx;
+            if (n_anims <= (int32_t)anim_idx) {
+                *(uint32_t *)(uintptr_t)(self + 0xacull) &= 0xffffffbfu;
+                return;
+            }
+            *(uint32_t *)(uintptr_t)(anim + 0x14ull) = 0u;
+            *(uint32_t *)(uintptr_t)(anim + 0x24ull) |= 1u;
+            uint64_t arr = *(const uint64_t *)(uintptr_t)(anim + 0x8ull);
+            uint32_t af = *(const uint32_t *)(uintptr_t)(arr + (uint64_t)anim_idx * 0x2cull);
+            if ((af & 0x7eu) != 0u) {
+                if (af & (1u << 3)) *(uint32_t *)(uintptr_t)(self + 0xacull) &= 0xfeffffffu;
+                else if (af & (1u << 4)) *(uint32_t *)(uintptr_t)(self + 0xacull) |= 0x1000000u;
+                if (af & (1u << 1)) *(uint32_t *)(uintptr_t)(self + 0xacull) |= 0x80u;
+                else if (af & (1u << 2)) *(uint32_t *)(uintptr_t)(self + 0xacull) &= 0xffffff7fu;
+                if (af & (1u << 5)) *(uint32_t *)(uintptr_t)(self + 0xacull) |= 0x200u;
+                else if (af & (1u << 6)) *(uint32_t *)(uintptr_t)(self + 0xacull) &= 0xfffffdffu;
+            }
+            *(uint32_t *)(uintptr_t)(anim + 0x14ull) = *(const uint32_t *)(uintptr_t)(self + ((uint64_t)(int64_t)buf_i << 2) + 0x1f4ull);
+            *(uint32_t *)(uintptr_t)(self + 0xacull) |= 0x40u;
+            flags = *(const uint32_t *)(uintptr_t)flag_addr;
+        } else if ((flags & (1u << 17)) != 0u) {
+            *(uint16_t *)(uintptr_t)(anim + 0x22ull) = 0xffffu;
+            *(uint32_t *)(uintptr_t)(self + 0xacull) &= 0xffffffbfu;
+            return;
+        }
+        if ((flags & (1u << 25)) != 0u) {
+            uint16_t next_idx = *(const uint16_t *)(uintptr_t)(self + ((uint64_t)(int64_t)buf_i << 1) + 0x1f0ull);
+            int32_t n_anims = *(const int32_t *)(uintptr_t)(anim + 0x10ull);
+            if (n_anims > (int32_t)next_idx)
+                *(uint16_t *)(uintptr_t)(anim + 0x22ull) = next_idx;
+        }
+    }
+
+    if ((*(const uint8_t *)(uintptr_t)(self + 0xacull) & 0x40u) == 0u) return;
+
+    uint64_t vtbl = *(const uint64_t *)(uintptr_t)self;
+    uint64_t fn68 = *(const uint64_t *)(uintptr_t)(vtbl + 0x68ull);
+    GuestFn g68 = NULL;
+    float dt;
+    if (fn68 == 0x700074f640ull) {
+        dt = xcde_ui_get_dt_val(self);
+    } else {
+        g68 = rt_resolve_fn(c, fn68);
+        c->x[0] = self; c->pc = fn68; c->x[30] = 0x700074ec6cull;
+        g68(c);
+        dt = VSF32(0);
+    }
+    float eps = *(const float *)(uintptr_t)0x70009d3aa8ull;
+    float inv_dt = (dt <= eps) ? 0.0f : (1.0f / dt);
+
+    anim = *(const uint64_t *)(uintptr_t)(self + 0x280ull);
+    *(float *)(uintptr_t)(anim + 24ull) = dt;
+    *(float *)(uintptr_t)(anim + 28ull) = inv_dt;
+    uint64_t arr = *(const uint64_t *)(uintptr_t)(anim + 0x8ull);
+    uint16_t cur_idx = *(const uint16_t *)(uintptr_t)(anim + 0x20ull);
+    uint64_t cur_entry = arr + (uint64_t)cur_idx * 0x2cull;
+
+    vtbl = *(const uint64_t *)(uintptr_t)self;
+    uint64_t fn60 = *(const uint64_t *)(uintptr_t)(vtbl + 0x60ull);
+    c->x[0] = self; c->x[1] = cur_entry; c->pc = fn60; c->x[30] = 0x700074ecb4ull;
+    rt_resolve_fn(c, fn60)(c);
+
+    vtbl = *(const uint64_t *)(uintptr_t)self;
+    uint64_t fn68b = *(const uint64_t *)(uintptr_t)(vtbl + 0x68ull);
+    float dt2;
+    if (fn68b == 0x700074f640ull) {
+        dt2 = xcde_ui_get_dt_val(self);
+    } else {
+        c->x[0] = self; c->pc = fn68b; c->x[30] = 0x700074ecc4ull;
+        ((fn68b == fn68 && g68) ? g68 : rt_resolve_fn(c, fn68b))(c);
+        dt2 = VSF32(0);
+    }
+
+    anim = *(const uint64_t *)(uintptr_t)(self + 0x280ull);
+    float t = *(const float *)(uintptr_t)(anim + 0x14ull) + dt2;
+    float tmax = *(const float *)(uintptr_t)(cur_entry + 0x18ull);
+    *(float *)(uintptr_t)(anim + 0x14ull) = (t > tmax) ? tmax : t;
+    *(uint32_t *)(uintptr_t)(anim + 0x24ull) &= 0xfffffffeu;
+    c->x[30] = saved_lr;
+}
+
+// [XCDE] Wave 4: Native C replacement for f_700074f640 (UI delta-time getter, pure leaf, 0.19% total CPU).
+static inline float xcde_ui_get_dt_val(uint64_t self) {
+    if ((*(const uint8_t *)(uintptr_t)(self + 0xadull) & 2u) != 0u) return 0.0f;
+    uint64_t p2e0 = *(const uint64_t *)(uintptr_t)(self + 0x2e0ull);
+    if ((*(const uint8_t *)(uintptr_t)p2e0 & 2u) != 0u) return 0.0f;
+    uint64_t gm = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)0x7000b8a278ull);
+    float d0 = *(const float *)(uintptr_t)(gm + 0x70ull);
+    float d1 = *(const float *)(uintptr_t)(gm + 0x80ull);
+    float d2 = *(const float *)(uintptr_t)(self + 0x218ull);
+    return (d1 * d0) * d2;
+}
+
+void xcde_ui_get_dt(Cpu *c) {
+    float r = xcde_ui_get_dt_val(c->x[0]);
+    uint32_t bits; memcpy(&bits, &r, 4);
+    c->v[0] = bits;
+}
+
+// Doubly-linked list helpers for UI queues (head at +0, tail at +8, count at +16; node prev at +0, next at +8).
+static inline void xcde_ui_list_unlink(uint64_t list, uint64_t node) {
+    uint64_t prev = *(const uint64_t *)(uintptr_t)node;
+    uint64_t next = *(const uint64_t *)(uintptr_t)(node + 8ull);
+    if (prev != 0ull) {
+        if (next != 0ull) {
+            *(uint64_t *)(uintptr_t)(prev + 8ull) = next;
+            *(uint64_t *)(uintptr_t)next = prev;
+        } else {
+            *(uint64_t *)(uintptr_t)(list + 8ull) = prev;
+            *(uint64_t *)(uintptr_t)(prev + 8ull) = 0ull;
+        }
+    } else if (next != 0ull) {
+        *(uint64_t *)(uintptr_t)list = next;
+        *(uint64_t *)(uintptr_t)next = 0ull;
+    } else {
+        *(uint64_t *)(uintptr_t)list = 0ull;
+        *(uint64_t *)(uintptr_t)(list + 8ull) = 0ull;
+    }
+    *(uint64_t *)(uintptr_t)node = 0ull;
+    *(uint64_t *)(uintptr_t)(node + 8ull) = 0ull;
+    *(uint32_t *)(uintptr_t)(list + 16ull) -= 1u;
+}
+
+static inline void xcde_ui_list_push_back(uint64_t list, uint64_t node) {
+    uint64_t tail = *(const uint64_t *)(uintptr_t)(list + 8ull);
+    if (tail == 0ull)
+        *(uint64_t *)(uintptr_t)list = node;
+    else
+        *(uint64_t *)(uintptr_t)(tail + 8ull) = node;
+    *(uint64_t *)(uintptr_t)(list + 8ull) = node;
+    *(uint64_t *)(uintptr_t)node = tail;
+    *(uint64_t *)(uintptr_t)(node + 8ull) = 0ull;
+    *(uint32_t *)(uintptr_t)(list + 16ull) += 1u;
+}
+
+// [XCDE] Wave 4: Native C replacement for f_70007558f0 (UI deferred action queue flush, 0.28% total CPU).
+void xcde_ui_flush_queue(Cpu *c) {
+    static GuestFn fn_7645d0 = NULL, fn_764c20 = NULL, fn_5f3a30 = NULL;
+    static GuestFn fn_764c50 = NULL, fn_764d60 = NULL;
+    uint64_t q = c->x[0];
+    uint64_t out_flag = c->x[1];
+    uint64_t arr2 = c->x[2];
+    uint64_t arg3 = c->x[3];
+    uint64_t saved_lr = c->x[30];
+
+    uint64_t idx_ptr = *(const uint64_t *)(uintptr_t)0x7000b949e8ull;
+    *(uint8_t *)(uintptr_t)out_flag = 0u;
+    uint32_t buf_i = *(const uint32_t *)(uintptr_t)idx_ptr;
+    uint64_t pending_list = q + (uint64_t)buf_i * 0x18ull + 0x18ull;
+    uint64_t node = *(const uint64_t *)(uintptr_t)q;
+    uint32_t changed = 0u;
+
+    if (node != 0ull) {
+        if (arr2 != 0ull) {
+            uint32_t bi = buf_i;
+            while (node != 0ull) {
+                uint16_t mask = *(const uint16_t *)(uintptr_t)(node + 0x22ull);
+                uint64_t next = *(const uint64_t *)(uintptr_t)(node + 8ull);
+                if ((mask & (1u << (bi & 31u))) != 0u) {
+                    if (!fn_7645d0) fn_7645d0 = rt_resolve_fn(c, 0x70007645d0ull);
+                    if (!fn_764c20) fn_764c20 = rt_resolve_fn(c, 0x7000764c20ull);
+                    if (!fn_5f3a30) fn_5f3a30 = rt_resolve_fn(c, 0x70005f3a30ull);
+                    c->x[0] = arg3; c->x[1] = *(const uint16_t *)(uintptr_t)(node + 0x20ull);
+                    c->x[30] = 0x7000755984ull; fn_7645d0(c);
+                    uint16_t slot = *(const uint16_t *)(uintptr_t)(node + 0x20ull);
+                    *(uint64_t *)(uintptr_t)(arr2 + ((uint64_t)slot << 3)) = c->x[0];
+                    xcde_ui_list_unlink(q, node);
+                    c->x[0] = node; c->x[30] = 0x70007559e0ull; fn_764c20(c);
+                    c->x[0] = node; c->x[30] = 0x70007559e8ull; fn_5f3a30(c);
+                    changed = 1u;
+                }
+                node = next;
+                if (node != 0ull) bi = *(const uint32_t *)(uintptr_t)idx_ptr;
+            }
+        } else {
+            uint32_t bi = buf_i;
+            while (node != 0ull) {
+                uint16_t mask = *(const uint16_t *)(uintptr_t)(node + 0x22ull);
+                uint64_t next = *(const uint64_t *)(uintptr_t)(node + 8ull);
+                if ((mask & (1u << (bi & 31u))) != 0u) {
+                    if (!fn_764c20) fn_764c20 = rt_resolve_fn(c, 0x7000764c20ull);
+                    if (!fn_5f3a30) fn_5f3a30 = rt_resolve_fn(c, 0x70005f3a30ull);
+                    xcde_ui_list_unlink(q, node);
+                    c->x[0] = node; c->x[30] = 0x7000755a7cull; fn_764c20(c);
+                    c->x[0] = node; c->x[30] = 0x7000755a84ull; fn_5f3a30(c);
+                }
+                node = next;
+                if (node != 0ull) bi = *(const uint32_t *)(uintptr_t)idx_ptr;
+            }
+        }
+    }
+
+    uint64_t pnode = *(const uint64_t *)(uintptr_t)pending_list;
+    if (pnode != 0ull) {
+        if (!fn_764c50) fn_764c50 = rt_resolve_fn(c, 0x7000764c50ull);
+        if (arr2 != 0ull) {
+            if (!fn_764d60) fn_764d60 = rt_resolve_fn(c, 0x7000764d60ull);
+            while (pnode != 0ull) {
+                uint64_t next = *(const uint64_t *)(uintptr_t)(pnode + 8ull);
+                xcde_ui_list_unlink(pending_list, pnode);
+                c->x[0] = pnode; c->x[30] = 0x7000755b04ull; fn_764c50(c);
+                c->x[0] = pnode; c->x[1] = 0ull; c->x[30] = 0x7000755b10ull; fn_764d60(c);
+                uint16_t slot = *(const uint16_t *)(uintptr_t)(pnode + 0x20ull);
+                *(uint64_t *)(uintptr_t)(arr2 + ((uint64_t)slot << 3)) = c->x[0];
+                xcde_ui_list_push_back(q, pnode);
+                pnode = next;
+            }
+            changed = 1u;
+        } else {
+            while (pnode != 0ull) {
+                uint64_t next = *(const uint64_t *)(uintptr_t)(pnode + 8ull);
+                xcde_ui_list_unlink(pending_list, pnode);
+                c->x[0] = pnode; c->x[30] = 0x7000755ba8ull; fn_764c50(c);
+                xcde_ui_list_push_back(q, pnode);
+                pnode = next;
+            }
+        }
+        *(uint64_t *)(uintptr_t)pending_list = 0ull;
+        *(uint64_t *)(uintptr_t)(pending_list + 8ull) = 0ull;
+        *(uint32_t *)(uintptr_t)(pending_list + 16ull) = 0u;
+    }
+
+    uint64_t head = *(const uint64_t *)(uintptr_t)q;
+    if (head != 0ull && ((*(const uint8_t *)(uintptr_t)(head + 0x23ull) >> 2) & 1u) != 0u)
+        *(uint8_t *)(uintptr_t)out_flag = 1u;
+
+    c->x[0] = changed;
+    c->x[30] = saved_lr;
+}
+
+// [XCDE] Wave 4: Native C replacement for f_700075f780 (UI dynamic child list prune/promote, 0.65% total CPU).
+void xcde_ui_prune_children(Cpu *c) {
+    static GuestFn fn_5f3a30 = NULL;
+    uint64_t self = c->x[0];
+    uint64_t lists = *(const uint64_t *)(uintptr_t)(self + 0x368ull);
+    if (lists == 0ull) return;
+
+    uint64_t saved_lr = c->x[30];
+    int32_t n_lists = *(const int32_t *)(uintptr_t)(self + 0x3c4ull);
+    uint64_t idx_ptr = *(const uint64_t *)(uintptr_t)0x7000b949e8ull;
+    uint64_t last_pc = 0;
+    GuestFn last_fn = NULL;
+
+    if (n_lists >= 1) {
+        uint64_t gm_ptr = *(const uint64_t *)(uintptr_t)0x7000b8a278ull;
+        for (int64_t i = 0; i < (int64_t)n_lists; i++) {
+            uint64_t cur_lists = *(const uint64_t *)(uintptr_t)(self + 0x368ull);
+            uint64_t list = cur_lists + (uint64_t)i * 0x18ull;
+            uint64_t node = *(const uint64_t *)(uintptr_t)list;
+            while (node != 0ull) {
+                uint64_t next = *(const uint64_t *)(uintptr_t)(node + 8ull);
+                uint64_t obj = *(const uint64_t *)(uintptr_t)(node + 16ull);
+                int32_t bi = *(const int32_t *)(uintptr_t)idx_ptr;
+                if ((*(const uint32_t *)(uintptr_t)(obj + ((uint64_t)(int64_t)bi << 2) + 0xa0ull) & 1u) != 0u) {
+                    uint64_t mgr50 = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)gm_ptr + 0x50ull);
+                    uint64_t tail = *(const uint64_t *)(uintptr_t)(mgr50 + 0x68ull);
+                    if (tail == 0ull) *(uint64_t *)(uintptr_t)(mgr50 + 0x60ull) = obj;
+                    else *(uint64_t *)(uintptr_t)(tail + 0x10ull) = obj;
+                    *(uint64_t *)(uintptr_t)(mgr50 + 0x68ull) = obj;
+                    *(uint64_t *)(uintptr_t)(obj + 8ull) = tail;
+                    *(uint64_t *)(uintptr_t)(obj + 16ull) = 0ull;
+                    *(uint32_t *)(uintptr_t)(mgr50 + 0x70ull) += 1u;
+
+                    uint64_t o2 = *(const uint64_t *)(uintptr_t)(node + 16ull);
+                    uint64_t vfn = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)o2 + 0x20ull);
+                    if (vfn != last_pc) { last_pc = vfn; last_fn = rt_resolve_fn(c, vfn); }
+                    c->x[0] = o2; c->pc = vfn; c->x[30] = 0x700075f844ull; last_fn(c);
+                    *(uint64_t *)(uintptr_t)(node + 16ull) = 0ull;
+
+                    uint64_t l2 = *(const uint64_t *)(uintptr_t)(self + 0x368ull) + (uint64_t)i * 0x18ull;
+                    xcde_ui_list_unlink(l2, node);
+
+                    uint64_t o3 = *(const uint64_t *)(uintptr_t)(node + 16ull);
+                    if (o3 != 0ull) {
+                        uint64_t dtor = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)o3 + 8ull);
+                        if (dtor != last_pc) { last_pc = dtor; last_fn = rt_resolve_fn(c, dtor); }
+                        c->x[0] = o3; c->pc = dtor; c->x[30] = 0x700075f8b8ull; last_fn(c);
+                        *(uint64_t *)(uintptr_t)(node + 16ull) = 0ull;
+                    }
+                    if (!fn_5f3a30) fn_5f3a30 = rt_resolve_fn(c, 0x70005f3a30ull);
+                    c->x[0] = node; c->x[30] = 0x700075f8c4ull; fn_5f3a30(c);
+                }
+                node = next;
+            }
+            n_lists = *(const int32_t *)(uintptr_t)(self + 0x3c4ull);
+        }
+    }
+
+    int32_t bi = *(const int32_t *)(uintptr_t)idx_ptr;
+    uint32_t f35c = *(const uint32_t *)(uintptr_t)(self + ((uint64_t)(int64_t)bi << 2) + 0x35cull);
+    if ((f35c & 2u) != 0u && n_lists >= 1) {
+        for (int64_t i = 0; i < (int64_t)n_lists; i++) {
+            bi = *(const int32_t *)(uintptr_t)idx_ptr;
+            uint64_t src_lists = *(const uint64_t *)(uintptr_t)(self + ((uint64_t)(int64_t)bi << 3) + 0x370ull);
+            uint64_t src_list = src_lists + (uint64_t)i * 0x18ull;
+            uint64_t node = *(const uint64_t *)(uintptr_t)src_list;
+            if (node != 0ull) {
+                while (node != 0ull) {
+                    uint64_t next = *(const uint64_t *)(uintptr_t)(node + 8ull);
+                    xcde_ui_list_unlink(src_list, node);
+                    uint64_t obj = *(const uint64_t *)(uintptr_t)(node + 16ull);
+                    uint64_t vfn = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)obj + 0x18ull);
+                    if (vfn != last_pc) { last_pc = vfn; last_fn = rt_resolve_fn(c, vfn); }
+                    c->x[0] = obj; c->pc = vfn; c->x[30] = 0x700075f990ull; last_fn(c);
+                    uint64_t dst_list = *(const uint64_t *)(uintptr_t)(self + 0x368ull) + (uint64_t)i * 0x18ull;
+                    xcde_ui_list_push_back(dst_list, node);
+                    node = next;
+                }
+                n_lists = *(const int32_t *)(uintptr_t)(self + 0x3c4ull);
+            }
+        }
+    }
+    c->x[30] = saved_lr;
+}
+
+// [XCDE] Wave 4: Native C replacement for f_70007573c0 (UI image/part pre-update, 0.40% total CPU).
+void xcde_ui_image_pre_update(Cpu *c) {
+    static GuestFn fn_7637a0 = NULL, fn_763750 = NULL, fn_5f3a30 = NULL;
+    uint64_t self = c->x[0];
+    uint64_t saved_lr = c->x[30];
+    uint64_t saved_sp = c->sp;
+    uint64_t frame_sp = saved_sp - 16ull;
+    c->sp = frame_sp;
+
+    c->x[0] = self + 0x2f0ull;
+    c->x[1] = frame_sp + 0xcull;
+    c->x[2] = *(const uint64_t *)(uintptr_t)(self + 0x2b0ull);
+    c->x[3] = *(const uint64_t *)(uintptr_t)(self + 0x2a8ull);
+    c->x[30] = 0x70007573e8ull;
+    xcde_ui_flush_queue(c);
+
+    uint8_t qflag = *(const uint8_t *)(uintptr_t)(frame_sp + 0xcull);
+    uint32_t ac = *(const uint32_t *)(uintptr_t)(self + 0xacull);
+    ac = (qflag != 0u) ? (ac | 0x400000u) : (ac & 0xffbfffffu);
+    *(uint32_t *)(uintptr_t)(self + 0xacull) = ac;
+
+    uint64_t idx_ptr = *(const uint64_t *)(uintptr_t)0x7000b949e8ull;
+    int32_t buf_i = *(const int32_t *)(uintptr_t)idx_ptr;
+    uint64_t flag_addr = self + ((uint64_t)(int64_t)buf_i << 2) + 0xa0ull;
+    uint32_t flags = *(const uint32_t *)(uintptr_t)flag_addr;
+    if ((flags & 0xf000u) != 0u) {
+        if (flags & (1u << 12)) ac |= 0x200u;
+        else if (flags & (1u << 13)) ac &= 0xfffffdffu;
+        *(uint32_t *)(uintptr_t)(self + 0xacull) = ac;
+        uint32_t f2 = *(const uint32_t *)(uintptr_t)flag_addr;
+        if (f2 & (1u << 14)) { ac |= 0x80u; *(uint32_t *)(uintptr_t)(self + 0xacull) = ac; }
+        else if (f2 & (1u << 15)) { ac &= 0xffffff7fu; *(uint32_t *)(uintptr_t)(self + 0xacull) = ac; }
+    }
+
+    *(uint32_t *)(uintptr_t)(self + 0x218ull) = *(const uint32_t *)(uintptr_t)(self + 0x214ull);
+    c->x[0] = self; c->x[30] = 0x7000757464ull;
+    xcde_ui_sync_anim(c);
+    c->x[0] = self; c->x[30] = 0x700075746cull;
+    xcde_ui_sync_state(c);
+
+    uint64_t p238 = *(const uint64_t *)(uintptr_t)(self + 0x238ull);
+    if (p238 != 0ull) {
+        uint64_t gm = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)0x7000b8a278ull);
+        float d0 = *(const float *)(uintptr_t)(self + 0x218ull);
+        float d1 = *(const float *)(uintptr_t)(gm + 0x70ull);
+        float d2 = *(const float *)(uintptr_t)(gm + 0x80ull);
+        float dt = ((*(const uint32_t *)(uintptr_t)(self + 0xacull) & 0x200u) == 0u) ? ((d1 * d0) * d2) : 0.0f;
+        uint32_t dt_bits; memcpy(&dt_bits, &dt, 4);
+        c->v[0] = dt_bits;
+        if (!fn_7637a0) fn_7637a0 = rt_resolve_fn(c, 0x70007637a0ull);
+        c->x[0] = p238; c->x[1] = self + 0x148ull; c->x[30] = 0x70007574acull;
+        fn_7637a0(c);
+        if ((c->x[0] & 1ull) != 0ull) {
+            uint64_t cur238 = *(const uint64_t *)(uintptr_t)(self + 0x238ull);
+            if (cur238 != 0ull) {
+                if (!fn_763750) fn_763750 = rt_resolve_fn(c, 0x7000763750ull);
+                if (!fn_5f3a30) fn_5f3a30 = rt_resolve_fn(c, 0x70005f3a30ull);
+                c->x[0] = cur238; c->x[30] = 0x70007574c0ull; fn_763750(c);
+                c->x[0] = cur238; c->x[30] = 0x70007574c8ull; fn_5f3a30(c);
+                *(uint64_t *)(uintptr_t)(self + 0x238ull) = 0ull;
+            }
+        }
+    }
+
+    if (!(*(const float *)(uintptr_t)(self + 0x174ull) > 0.0f) &&
+        *(const uint32_t *)(uintptr_t)(self + 0x18ull) != 7u) {
+        *(uint32_t *)(uintptr_t)(self + 0xacull) |= 0x80000u;
+    }
+
+    buf_i = *(const int32_t *)(uintptr_t)idx_ptr;
+    uint64_t f368_addr = self + ((uint64_t)(int64_t)buf_i << 2) + 0x368ull;
+    uint32_t f368 = *(const uint32_t *)(uintptr_t)f368_addr;
+    if (f368 != 0u) {
+        if ((f368 & 1u) != 0u)
+            *(uint16_t *)(uintptr_t)(self + 0x2d4ull) = *(const uint16_t *)(uintptr_t)(self + ((uint64_t)(int64_t)buf_i << 1) + 0x370ull);
+        *(uint32_t *)(uintptr_t)f368_addr = 0u;
+    }
+
+    c->sp = saved_sp;
+    c->x[30] = saved_lr;
+}
+
+// [XCDE] Wave 4: Native C replacement for f_70007576c0 (UI 2D affine builder, 0.15% total CPU).
+void xcde_ui_build_affine(Cpu *c) {
+    static GuestFn fn_74bf80 = NULL, fn_74bf90 = NULL;
+    uint64_t out = c->x[0];
+    uint64_t trs = c->x[1];
+    uint64_t rect = c->x[2];
+    uint64_t saved_lr = c->x[30];
+    uint64_t saved_sp = c->sp;
+    uint64_t frame_sp = saved_sp - 0x40ull;
+    c->sp = frame_sp;
+
+    float angle = *(const float *)(uintptr_t)(trs + 8ull);
+    float s_ang = sinf(angle), c_ang = cosf(angle);
+
+    uint64_t gm_ptr = *(const uint64_t *)(uintptr_t)0x7000b8a278ull;
+    uint64_t gm = *(const uint64_t *)(uintptr_t)gm_ptr;
+    uint32_t mode = *(const uint32_t *)(uintptr_t)(gm + 0x9cull);
+    uint64_t fn_af8 = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)0x7000b94af8ull + ((uint64_t)mode << 3));
+    c->x[0] = frame_sp + 0x38ull; c->x[1] = trs; c->x[2] = rect;
+    c->pc = fn_af8; c->x[30] = 0x7000757734ull;
+    rt_resolve_fn(c, fn_af8)(c);
+
+    gm = *(const uint64_t *)(uintptr_t)gm_ptr;
+    mode = *(const uint32_t *)(uintptr_t)(gm + 0x9cull);
+    uint64_t fn_a28 = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)0x7000b94a28ull + ((uint64_t)mode << 3));
+    c->x[0] = frame_sp + 0x28ull; c->x[1] = trs;
+    c->pc = fn_a28; c->x[30] = 0x7000757754ull;
+    rt_resolve_fn(c, fn_a28)(c);
+
+    if (!fn_74bf80) fn_74bf80 = rt_resolve_fn(c, 0x700074bf80ull);
+    if (!fn_74bf90) fn_74bf90 = rt_resolve_fn(c, 0x700074bf90ull);
+    c->x[0] = *(const uint64_t *)(uintptr_t)gm_ptr; c->x[30] = 0x7000757764ull;
+    fn_74bf80(c);
+    float sx_f = VSF32(0);
+    c->x[0] = *(const uint64_t *)(uintptr_t)gm_ptr; c->x[30] = 0x700075779cull;
+    fn_74bf90(c);
+    float sy_f = VSF32(0);
+
+    float w_sum = (float)((int32_t)*(const int16_t *)(uintptr_t)(rect + 0x10ull) + (int32_t)*(const int16_t *)(uintptr_t)(rect + 0x14ull));
+    float h_sum = (float)((int32_t)*(const int16_t *)(uintptr_t)(rect + 0x12ull) + (int32_t)*(const int16_t *)(uintptr_t)(rect + 0x16ull));
+    float f38_x = *(const float *)(uintptr_t)(frame_sp + 0x38ull);
+    float f38_y = *(const float *)(uintptr_t)(frame_sp + 0x3cull);
+    float dx = fmaf(sx_f, w_sum, -f38_x);
+    float dy = fmaf(sy_f, h_sum, -f38_y);
+    float p28_x = fmaf(dx, *(const float *)(uintptr_t)(trs + 20ull), *(const float *)(uintptr_t)(frame_sp + 0x28ull));
+    float p28_y = fmaf(dy, *(const float *)(uintptr_t)(trs + 24ull), *(const float *)(uintptr_t)(frame_sp + 0x2cull));
+    *(float *)(uintptr_t)(frame_sp + 0x28ull) = p28_x;
+    *(float *)(uintptr_t)(frame_sp + 0x2cull) = p28_y;
+
+    gm = *(const uint64_t *)(uintptr_t)gm_ptr;
+    mode = *(const uint32_t *)(uintptr_t)(gm + 0x9cull);
+    uint64_t fn_a20 = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)0x7000b94a20ull + ((uint64_t)mode << 3));
+    c->x[0] = frame_sp + 0x20ull; c->x[1] = trs; c->x[2] = rect;
+    c->pc = fn_a20; c->x[30] = 0x70007577e4ull;
+    rt_resolve_fn(c, fn_a20)(c);
+
+    uint64_t piv_fn = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)0x7000b94a18ull + ((uint64_t)*(const uint8_t *)(uintptr_t)(rect + 0x18ull) << 3));
+    c->x[0] = frame_sp + 0x28ull; c->x[1] = frame_sp + 0x18ull; c->x[2] = frame_sp + 0x20ull; c->x[3] = trs;
+    c->pc = piv_fn; c->x[30] = 0x7000757808ull;
+    rt_resolve_fn(c, piv_fn)(c);
+
+    float sx = *(const float *)(uintptr_t)(frame_sp + 0x38ull);
+    float sy = *(const float *)(uintptr_t)(frame_sp + 0x3cull);
+    float px = *(const float *)(uintptr_t)(frame_sp + 0x18ull);
+    float py = *(const float *)(uintptr_t)(frame_sp + 0x1cull);
+    float tx0 = *(const float *)(uintptr_t)(frame_sp + 0x28ull);
+    float ty0 = *(const float *)(uintptr_t)(frame_sp + 0x2cull);
+
+    *(float *)(uintptr_t)(out + 0x08ull) = sx * c_ang;
+    *(float *)(uintptr_t)(out + 0x10ull) = -(s_ang * sx);
+    *(float *)(uintptr_t)(out + 0x14ull) = sy * s_ang;
+    *(float *)(uintptr_t)(out + 0x0cull) = sy * c_ang;
+    float s5 = fmaf(-px, c_ang, px);
+    s5 = fmaf(-s_ang, py, s5);
+    *(float *)(uintptr_t)(out + 0x00ull) = s5 + tx0;
+    float s4 = fmaf(px, s_ang, py);
+    float s0 = fmaf(-c_ang, py, s4);
+    *(float *)(uintptr_t)(out + 0x04ull) = ty0 + s0;
+
+    c->sp = saved_sp;
+    c->x[30] = saved_lr;
+}
+
+// [XCDE] Wave 4: Native C replacement for f_700075f390 (UI panel draw/submit, 0.44% total CPU).
+void xcde_ui_draw_panel(Cpu *c) {
+    static GuestFn fn_75e7f0 = NULL, fn_759690 = NULL, fn_75e9c0 = NULL;
+    uint64_t self = c->x[0];
+    if ((*(const uint8_t *)(uintptr_t)(self + 0xaeull) & 1u) != 0u) return;
+
+    uint64_t ctx = c->x[1];
+    uint64_t arg2 = c->x[2];
+    uint64_t saved_lr = c->x[30];
+    uint64_t saved_sp = c->sp;
+    uint64_t frame_sp = saved_sp - 0x140ull;
+    c->sp = frame_sp;
+
+    const float *pm = (const float *)(uintptr_t)(*(const uint64_t *)(uintptr_t)(ctx + 0x40ull));
+    const float *lm = (const float *)(uintptr_t)(self + 0x1fcull);
+    float *om = (float *)(uintptr_t)(frame_sp + 0x108ull);
+    om[2] = fmaf(pm[5], lm[4], pm[2] * lm[2]);
+    om[5] = fmaf(pm[5], lm[3], pm[2] * lm[5]);
+    om[0] = fmaf(pm[5], lm[1], pm[2] * lm[0]) + pm[0];
+    om[4] = fmaf(pm[3], lm[4], pm[4] * lm[2]);
+    om[3] = fmaf(pm[3], lm[3], pm[4] * lm[5]);
+    om[1] = fmaf(pm[3], lm[1], pm[4] * lm[0]) + pm[1];
+
+    const float *pc = (const float *)(uintptr_t)(*(const uint64_t *)(uintptr_t)(ctx + 0x48ull));
+    const float *lc = (const float *)(uintptr_t)(self + 0x168ull);
+    float *oc = (float *)(uintptr_t)(frame_sp + 0xe0ull);
+    oc[0] = pc[0] * lc[0]; oc[1] = pc[1] * lc[1]; oc[2] = pc[2] * lc[2]; oc[3] = pc[3] * lc[3];
+    oc[4] = pc[4] + lc[4]; oc[5] = pc[5] + lc[5]; oc[6] = pc[6] + lc[6];
+    *(uint64_t *)(uintptr_t)(frame_sp + 0xc0ull) = frame_sp + 0x108ull;
+    *(uint64_t *)(uintptr_t)(frame_sp + 0xc8ull) = frame_sp + 0xe0ull;
+
+    if (!fn_75e7f0) fn_75e7f0 = rt_resolve_fn(c, 0x700075e7f0ull);
+    c->x[0] = self; c->x[1] = frame_sp + 0xa8ull; c->x[2] = arg2;
+    c->x[30] = 0x700075f4b4ull;
+    fn_75e7f0(c);
+
+    uint64_t p260 = *(const uint64_t *)(uintptr_t)(self + 0x260ull);
+    uint64_t p78 = *(const uint64_t *)(uintptr_t)(ctx + 0x78ull);
+    uint64_t eff = (p260 != 0ull) ? p260 : p78;
+    *(uint64_t *)(uintptr_t)(self + 0x268ull) = eff;
+
+    if (*(const uint64_t *)(uintptr_t)(self + 0x398ull) != 0ull ||
+        *(const uint64_t *)(uintptr_t)(self + 0x368ull) != 0ull) {
+        uint64_t child_ctx = frame_sp + 0x20ull;
+        *(uint64_t *)(uintptr_t)(child_ctx + 0x50ull) = 0ull;
+        *(uint8_t *)(uintptr_t)(child_ctx + 0x58ull) = 1u;
+        *(uint64_t *)(uintptr_t)(child_ctx + 0x78ull) = p260;
+
+        float sm[6];
+        if ((*(const uint8_t *)(uintptr_t)(self + 0xadull) & 8u) == 0u) {
+            if (!fn_759690) fn_759690 = rt_resolve_fn(c, 0x7000759690ull);
+            c->x[0] = frame_sp + 8ull; c->x[1] = self + 0x148ull; c->x[2] = self + 0x194ull;
+            c->x[30] = 0x700075f508ull; fn_759690(c);
+            memcpy(sm, (const void *)(uintptr_t)(frame_sp + 8ull), 24);
+        } else {
+            float angle = *(const float *)(uintptr_t)(self + 0x150ull);
+            float s_ang = sinf(angle), c_ang = cosf(angle);
+            uint64_t gm_ptr = *(const uint64_t *)(uintptr_t)0x7000b8a278ull;
+            uint32_t mode = *(const uint32_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)gm_ptr + 0x9cull);
+            uint64_t fn_af0 = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)0x7000b94af0ull + ((uint64_t)mode << 3));
+            c->x[0] = frame_sp + 0x108ull; c->x[1] = self + 0x148ull; c->x[2] = self + 0x194ull;
+            c->pc = fn_af0; c->x[30] = 0x700075f560ull; rt_resolve_fn(c, fn_af0)(c);
+
+            mode = *(const uint32_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)gm_ptr + 0x9cull);
+            uint64_t fn_ae8 = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)0x7000b94ae8ull + ((uint64_t)mode << 3));
+            c->x[0] = frame_sp + 0x128ull; c->x[1] = self + 0x148ull;
+            c->pc = fn_ae8; c->x[30] = 0x700075f580ull; rt_resolve_fn(c, fn_ae8)(c);
+
+            float scale = *(const float *)(uintptr_t)(*(const uint64_t *)(uintptr_t)gm_ptr + 0x94ull);
+            int32_t sx_i = (int32_t)*(const int16_t *)(uintptr_t)(self + 0x1a4ull) + (int32_t)*(const int16_t *)(uintptr_t)(self + 0x1a8ull);
+            int32_t sy_i = (int32_t)*(const int16_t *)(uintptr_t)(self + 0x1a6ull) + (int32_t)*(const int16_t *)(uintptr_t)(self + 0x1aaull);
+            float dx = fmaf((float)sx_i, scale, -*(const float *)(uintptr_t)(frame_sp + 0x108ull));
+            float dy = fmaf((float)sy_i, scale, -*(const float *)(uintptr_t)(frame_sp + 0x10cull));
+            *(float *)(uintptr_t)(frame_sp + 0x128ull) = fmaf(dx, *(const float *)(uintptr_t)(self + 0x15cull), *(const float *)(uintptr_t)(frame_sp + 0x128ull));
+            *(float *)(uintptr_t)(frame_sp + 0x12cull) = fmaf(dy, *(const float *)(uintptr_t)(self + 0x160ull), *(const float *)(uintptr_t)(frame_sp + 0x12cull));
+
+            uint64_t piv_fn = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)0x7000b94a18ull + ((uint64_t)*(const uint8_t *)(uintptr_t)(self + 0x1acull) << 3));
+            c->x[0] = frame_sp + 0x128ull; c->x[1] = frame_sp + 0x120ull; c->x[2] = frame_sp + 0x108ull; c->x[3] = self + 0x148ull;
+            c->pc = piv_fn; c->x[30] = 0x700075f5f4ull; rt_resolve_fn(c, piv_fn)(c);
+
+            float px = *(const float *)(uintptr_t)(frame_sp + 0x120ull);
+            float py = *(const float *)(uintptr_t)(frame_sp + 0x124ull);
+            float tx0 = *(const float *)(uintptr_t)(frame_sp + 0x128ull);
+            float ty0 = *(const float *)(uintptr_t)(frame_sp + 0x12cull);
+            float scx = *(const float *)(uintptr_t)(self + 0x154ull);
+            float scy = *(const float *)(uintptr_t)(self + 0x158ull);
+            float s7 = fmaf(-s_ang, py, fmaf(-px, c_ang, px));
+            float s16 = fmaf(-c_ang, py, fmaf(px, s_ang, py));
+            sm[0] = s7 + tx0;
+            sm[1] = ty0 + s16;
+            sm[2] = scx * c_ang;
+            sm[3] = scy * c_ang;
+            sm[4] = -(s_ang * scx);
+            sm[5] = scy * s_ang;
+        }
+
+        const float *pm2 = (const float *)(uintptr_t)(*(const uint64_t *)(uintptr_t)(ctx + 0x40ull));
+        om[2] = fmaf(pm2[5], sm[4], pm2[2] * sm[2]);
+        om[5] = fmaf(pm2[5], sm[3], pm2[2] * sm[5]);
+        om[0] = fmaf(pm2[5], sm[1], pm2[2] * sm[0]) + pm2[0];
+        om[4] = fmaf(pm2[3], sm[4], pm2[4] * sm[2]);
+        om[3] = fmaf(pm2[3], sm[3], pm2[4] * sm[5]);
+        om[1] = fmaf(pm2[3], sm[1], pm2[4] * sm[0]) + pm2[1];
+
+        if (!fn_75e9c0) fn_75e9c0 = rt_resolve_fn(c, 0x700075e9c0ull);
+        c->x[0] = self; c->x[1] = child_ctx; c->x[2] = frame_sp + 0xa8ull; c->x[3] = arg2;
+        c->x[30] = 0x700075f6c8ull;
+        fn_75e9c0(c);
+    }
+
+    c->sp = saved_sp;
+    c->x[30] = saved_lr;
+}
+
+// [XCDE] Wave 4: Native C replacement for f_700075fc90 (UI panel child render loop, 0.25% total CPU).
+void xcde_ui_render_children(Cpu *c) {
+    static GuestFn fn_75f9f0 = NULL;
+    uint64_t self = c->x[0];
+    uint64_t arr = *(const uint64_t *)(uintptr_t)(self + 0x380ull);
+    uint32_t entry = *(const uint32_t *)(uintptr_t)arr;
+    if (entry == 0x7fffffffu) return;
+
+    uint64_t saved_lr = c->x[30];
+    uint64_t p48 = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)0x7000b8a278ull) + 0x48ull);
+    uint64_t draw_tbl = *(const uint64_t *)(uintptr_t)0x7000b94b00ull;
+    uint64_t blend_map = *(const uint64_t *)(uintptr_t)0x7000b94b08ull;
+    uint64_t blend_fns = *(const uint64_t *)(uintptr_t)0x7000b94ad8ull;
+    uint64_t last_pc = 0;
+    GuestFn last_fn = NULL;
+
+    for (uint64_t idx = 0; entry != 0x7fffffffu; ) {
+        uint64_t items = *(const uint64_t *)(uintptr_t)(self + 0x3b0ull);
+        uint64_t item = items + (uint64_t)(entry & 0x0fffffffu) * 12ull;
+        uint8_t kind = *(const uint8_t *)(uintptr_t)item;
+        if (kind == 0u) {
+            uint16_t slot = *(const uint16_t *)(uintptr_t)(item + 8ull);
+            uint64_t obj = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)(self + 0x398ull) + ((uint64_t)slot << 3));
+            if (obj != 0ull && (*(const uint32_t *)(uintptr_t)(obj + 0xacull) & 0x90000u) == 0u) {
+                uint64_t vfn = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)obj + 0x58ull);
+                if (vfn != last_pc) { last_pc = vfn; last_fn = rt_resolve_fn(c, vfn); }
+                c->x[0] = obj; c->pc = vfn; c->x[30] = 0x700075fd40ull; last_fn(c);
+                *(uint8_t *)(uintptr_t)(self + 0x3c8ull) = 0u;
+            }
+        } else if (kind == 1u) {
+            uint16_t li = *(const uint16_t *)(uintptr_t)(item + 6ull);
+            uint64_t cur = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)(self + 0x368ull) + (uint64_t)li * 24ull);
+            while (cur != 0ull) {
+                uint64_t obj = *(const uint64_t *)(uintptr_t)(cur + 16ull);
+                if ((*(const uint32_t *)(uintptr_t)(obj + 0xacull) & 0x90000u) == 0u) {
+                    uint64_t vfn = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)obj + 0x58ull);
+                    if (vfn != last_pc) { last_pc = vfn; last_fn = rt_resolve_fn(c, vfn); }
+                    c->x[0] = obj; c->pc = vfn; c->x[30] = 0x700075fddcull; last_fn(c);
+                    *(uint8_t *)(uintptr_t)(self + 0x3c8ull) = 0u;
+                }
+                cur = *(const uint64_t *)(uintptr_t)(cur + 8ull);
+            }
+        } else if (kind == 2u) {
+            uint16_t slot = *(const uint16_t *)(uintptr_t)(item + 8ull);
+            if ((*(const uint32_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)(self + 0x3a0ull) + ((uint64_t)slot << 2)) & 1u) != 0u) {
+                if (!fn_75f9f0) fn_75f9f0 = rt_resolve_fn(c, 0x700075f9f0ull);
+                c->x[0] = self; c->x[30] = 0x700075fd64ull; fn_75f9f0(c);
+                if (*(const uint8_t *)(uintptr_t)(self + 0x3caull) == 0u) {
+                    uint64_t p2c8 = *(const uint64_t *)(uintptr_t)(self + 0x2c8ull);
+                    uint64_t nb = *(const uint64_t *)(uintptr_t)(p2c8 + 0x30ull);
+                    uint32_t bkey;
+                    if (nb == 0ull) {
+                        bkey = *(const uint8_t *)(uintptr_t)(self + 0xcdull);
+                    } else {
+                        uint16_t ni = *(const uint16_t *)(uintptr_t)(item + 4ull);
+                        uint64_t nd = nb + (uint64_t)ni * 0x6cull;
+                        if ((*(const uint8_t *)(uintptr_t)(nd + 0x6aull) & 2u) != 0u)
+                            bkey = *(const uint32_t *)(uintptr_t)(0x70009cfbc8ull + ((uint64_t)*(const uint8_t *)(uintptr_t)(nd + 0x6bull) << 2));
+                        else
+                            bkey = *(const uint8_t *)(uintptr_t)(self + 0xcdull);
+                    }
+                    uint32_t bmode = *(const uint32_t *)(uintptr_t)(blend_map + ((uint64_t)bkey << 2));
+                    if (*(const uint32_t *)(uintptr_t)(p48 + 0x5acull) != bmode) {
+                        uint64_t bfn = *(const uint64_t *)(uintptr_t)(blend_fns + ((uint64_t)bmode << 3));
+                        if (bfn != last_pc) { last_pc = bfn; last_fn = rt_resolve_fn(c, bfn); }
+                        c->pc = bfn; c->x[30] = 0x700075fe50ull; last_fn(c);
+                        *(uint32_t *)(uintptr_t)(p48 + 0x5acull) = bmode;
+                    }
+                    p2c8 = *(const uint64_t *)(uintptr_t)(self + 0x2c8ull);
+                    uint64_t p18 = *(const uint64_t *)(uintptr_t)(p2c8 + 0x18ull);
+                    uint16_t mi = *(const uint16_t *)(uintptr_t)(item + 6ull);
+                    uint64_t mrec = p18 + (uint64_t)mi * 0x1cull;
+                    uint16_t n_prims = *(const uint16_t *)(uintptr_t)(mrec + 0x1aull);
+                    if (n_prims != 0u) {
+                        uint64_t vbuf = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)(p2c8 + 0x28ull)) + (uint64_t)slot * 0x38ull;
+                        uint16_t first_p = *(const uint16_t *)(uintptr_t)(mrec + 0x18ull);
+                        uint64_t pcur = *(const uint64_t *)(uintptr_t)(p2c8 + 0x10ull) + ((uint64_t)first_p << 4);
+                        for (uint32_t k = 0; k < n_prims; k++, pcur += 16ull) {
+                            uint8_t dt = *(const uint8_t *)(uintptr_t)(pcur + 0xdull);
+                            uint64_t ent = draw_tbl + ((uint64_t)dt << 4);
+                            uint64_t a = *(const uint64_t *)(uintptr_t)ent;
+                            int64_t b = *(const int64_t *)(uintptr_t)(ent + 8ull);
+                            uint64_t tp = self + (uint64_t)(b >> 1);
+                            uint64_t dfn = (b & 1ll) ? *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)tp + a) : a;
+                            if (dfn != last_pc) { last_pc = dfn; last_fn = rt_resolve_fn(c, dfn); }
+                            c->x[0] = tp; c->x[1] = vbuf; c->x[2] = pcur;
+                            c->pc = dfn; c->x[30] = 0x700075fec4ull; last_fn(c);
+                        }
+                    }
+                }
+            }
+        }
+        idx++;
+        arr = *(const uint64_t *)(uintptr_t)(self + 0x380ull);
+        entry = *(const uint32_t *)(uintptr_t)(arr + (idx << 2));
+    }
+    c->x[30] = saved_lr;
+}
+
+// [XCDE] Wave 4: Native C replacement for f_7000030500 (scene render-pass task list dispatch, 0.45% total CPU).
+void xcde_scene_dispatch_list(Cpu *c) {
+    static GuestFn fn_5ab020 = NULL, fn_02f4b0 = NULL, fn_02ecc0 = NULL;
+    static GuestFn fn_02edb0 = NULL, fn_02f5c0 = NULL;
+    uint64_t self = c->x[0];
+    if (*(const uint64_t *)(uintptr_t)(self + 0x50ull) == 0ull) return;
+
+    uint32_t arg1 = (uint32_t)c->x[1];
+    uint64_t arg2 = c->x[2];
+    uint32_t arg3 = (uint32_t)c->x[3];
+    uint64_t saved_lr = c->x[30];
+    uint64_t saved_sp = c->sp;
+    uint64_t frame_sp = saved_sp - 0x130ull;
+    c->sp = frame_sp;
+
+    *(uint32_t *)(uintptr_t)(self + 0x98ull) = arg1;
+    if (!fn_02f4b0) fn_02f4b0 = rt_resolve_fn(c, 0x700002f4b0ull);
+
+    if (*(const uint8_t *)(uintptr_t)(self + 0xa0ull) != 0u) {
+        if (!fn_02ecc0) fn_02ecc0 = rt_resolve_fn(c, 0x700002ecc0ull);
+        if (!fn_02edb0) fn_02edb0 = rt_resolve_fn(c, 0x700002edb0ull);
+        uint64_t ctx25 = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)(self + 8ull)) + 0x230ull);
+        uint64_t vtbl23 = *(const uint64_t *)(uintptr_t)0x7000b80630ull + 0x10ull;
+        uint64_t vtbl26 = *(const uint64_t *)(uintptr_t)0x7000b80608ull + 0x10ull;
+        uint64_t last_pc = 0;
+        GuestFn last_fn = NULL;
+        for (uint64_t i = 0; i < *(const uint64_t *)(uintptr_t)(self + 0x50ull); i++) {
+            uint64_t arr = *(const uint64_t *)(uintptr_t)(self + 0x48ull);
+            if (arr == 0ull) {
+                if (!fn_5ab020) fn_5ab020 = rt_resolve_fn(c, 0x70005ab020ull);
+                c->x[0] = 0x70009a90c2ull; c->x[1] = 0x70009a9045ull; c->x[2] = 0x5aull;
+                c->x[30] = 0x7000030590ull; fn_5ab020(c);
+                arr = *(const uint64_t *)(uintptr_t)(self + 0x48ull);
+            }
+            uint64_t item = *(const uint64_t *)(uintptr_t)(arr + (i << 3));
+            c->x[0] = item; c->x[1] = arg3; c->x[30] = 0x70000305a4ull;
+            fn_02f4b0(c);
+            if ((c->x[0] & 1ull) != 0ull) {
+                c->x[0] = frame_sp; c->x[1] = arg2; c->x[2] = item; c->x[3] = arg1; c->x[4] = arg3;
+                c->x[30] = 0x70000305c0ull; fn_02ecc0(c);
+                *(uint64_t *)(uintptr_t)frame_sp = vtbl23;
+                *(uint32_t *)(uintptr_t)(self + 0x9cull) = (uint32_t)i;
+                c->x[0] = frame_sp; c->x[30] = 0x70000305d0ull; fn_02edb0(c);
+                if ((uint32_t)c->x[0] != 0u) {
+                    uint64_t fn10 = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)ctx25 + 0x10ull);
+                    if (fn10 != last_pc) { last_pc = fn10; last_fn = rt_resolve_fn(c, fn10); }
+                    c->x[0] = ctx25; c->x[1] = frame_sp; c->pc = fn10; c->x[30] = 0x70000305e8ull; last_fn(c);
+                    uint64_t fn18 = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)ctx25 + 0x18ull);
+                    if (fn18 != last_pc) { last_pc = fn18; last_fn = rt_resolve_fn(c, fn18); }
+                    c->x[0] = ctx25; c->pc = fn18; c->x[30] = 0x70000305f8ull; last_fn(c);
+                }
+                *(uint32_t *)(uintptr_t)(self + 0x9cull) = 0xffffffffu;
+                *(uint64_t *)(uintptr_t)frame_sp = vtbl26;
+                if (*(const uint64_t *)(uintptr_t)(frame_sp + 0x110ull) != 0ull)
+                    *(uint64_t *)(uintptr_t)(frame_sp + 0x110ull) = 0ull;
+            }
+        }
+    } else {
+        if (!fn_02f5c0) fn_02f5c0 = rt_resolve_fn(c, 0x700002f5c0ull);
+        for (uint64_t i = 0; i < *(const uint64_t *)(uintptr_t)(self + 0x50ull); i++) {
+            uint64_t arr = *(const uint64_t *)(uintptr_t)(self + 0x48ull);
+            if (arr == 0ull) {
+                if (!fn_5ab020) fn_5ab020 = rt_resolve_fn(c, 0x70005ab020ull);
+                c->x[0] = 0x70009a90c2ull; c->x[1] = 0x70009a9045ull; c->x[2] = 0x5aull;
+                c->x[30] = 0x7000030654ull; fn_5ab020(c);
+                arr = *(const uint64_t *)(uintptr_t)(self + 0x48ull);
+            }
+            uint64_t item = *(const uint64_t *)(uintptr_t)(arr + (i << 3));
+            c->x[0] = item; c->x[1] = arg3; c->x[30] = 0x7000030668ull;
+            fn_02f4b0(c);
+            if ((c->x[0] & 1ull) != 0ull) {
+                *(uint32_t *)(uintptr_t)(self + 0x9cull) = (uint32_t)i;
+                c->x[0] = item; c->x[1] = arg2; c->x[2] = arg1; c->x[3] = arg3;
+                c->x[30] = 0x7000030684ull; fn_02f5c0(c);
+                *(uint32_t *)(uintptr_t)(self + 0x9cull) = 0xffffffffu;
+            }
+        }
+    }
+
+    *(uint32_t *)(uintptr_t)(self + 0x98ull) = 0xffffffffu;
+    c->sp = saved_sp;
+    c->x[30] = saved_lr;
+}
+
+// [XCDE] Native C replacement for f_700075e480 (UI panel pre-update, 1.27% total CPU — #1 remaining game hotspot).
+void xcde_ui_pre_update(Cpu *c) {
+    static GuestFn fn_7637a0 = NULL, fn_763750 = NULL;
+    static GuestFn fn_5f3a30 = NULL, fn_761dd0 = NULL;
+    uint64_t self = c->x[0];
+    uint64_t saved_lr = c->x[30];
+    uint64_t saved_sp = c->sp;
+    uint64_t frame_sp = saved_sp - 16ull;
+    c->sp = frame_sp;
+
+    c->x[0] = self + 0x2f0ull;
+    c->x[1] = frame_sp + 0xcull;
+    c->x[2] = *(const uint64_t *)(uintptr_t)(self + 0x2b0ull);
+    c->x[3] = *(const uint64_t *)(uintptr_t)(self + 0x2a8ull);
+    c->x[30] = 0x700075e4a8ull;
+    xcde_ui_flush_queue(c);
+
+    uint64_t idx_ptr = *(const uint64_t *)(uintptr_t)0x7000b949e8ull;
+    int32_t buf_i = *(const int32_t *)(uintptr_t)idx_ptr;
+    uint64_t flag_addr = self + ((uint64_t)(int64_t)buf_i << 2) + 0xa0ull;
+    uint32_t flags = *(const uint32_t *)(uintptr_t)flag_addr;
+    if ((flags & 0xf000u) != 0u) {
+        if (flags & (1u << 12)) *(uint32_t *)(uintptr_t)(self + 0xacull) |= 0x200u;
+        else if (flags & (1u << 13)) *(uint32_t *)(uintptr_t)(self + 0xacull) &= 0xfffffdffu;
+        uint32_t f2 = *(const uint32_t *)(uintptr_t)flag_addr;
+        if (f2 & (1u << 14)) *(uint32_t *)(uintptr_t)(self + 0xacull) |= 0x80u;
+        else if (f2 & (1u << 15)) *(uint32_t *)(uintptr_t)(self + 0xacull) &= 0xffffff7fu;
+    }
+
+    *(uint32_t *)(uintptr_t)(self + 0x218ull) = *(const uint32_t *)(uintptr_t)(self + 0x214ull);
+    c->x[0] = self; c->x[30] = 0x700075e518ull;
+    xcde_ui_sync_anim(c);
+    c->x[0] = self; c->x[30] = 0x700075e520ull;
+    xcde_ui_sync_state(c);
+
+    uint64_t p238 = *(const uint64_t *)(uintptr_t)(self + 0x238ull);
+    if (p238 != 0ull) {
+        uint64_t gm = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)0x7000b8a278ull);
+        float d0 = *(const float *)(uintptr_t)(self + 0x218ull);
+        float d1 = *(const float *)(uintptr_t)(gm + 0x70ull);
+        float d2 = *(const float *)(uintptr_t)(gm + 0x80ull);
+        float dt = ((*(const uint32_t *)(uintptr_t)(self + 0xacull) & 0x200u) == 0u) ? ((d1 * d0) * d2) : 0.0f;
+        uint32_t dt_bits; memcpy(&dt_bits, &dt, 4);
+        c->v[0] = dt_bits;
+        if (!fn_7637a0) fn_7637a0 = rt_resolve_fn(c, 0x70007637a0ull);
+        c->x[0] = p238; c->x[1] = self + 0x148ull; c->x[30] = 0x700075e560ull;
+        fn_7637a0(c);
+        if ((c->x[0] & 1ull) != 0ull) {
+            uint64_t cur238 = *(const uint64_t *)(uintptr_t)(self + 0x238ull);
+            if (cur238 != 0ull) {
+                if (!fn_763750) fn_763750 = rt_resolve_fn(c, 0x7000763750ull);
+                if (!fn_5f3a30) fn_5f3a30 = rt_resolve_fn(c, 0x70005f3a30ull);
+                c->x[0] = cur238; c->x[30] = 0x700075e574ull; fn_763750(c);
+                c->x[0] = cur238; c->x[30] = 0x700075e57cull; fn_5f3a30(c);
+                *(uint64_t *)(uintptr_t)(self + 0x238ull) = 0ull;
+            }
+        }
+    }
+
+    if (!(*(const float *)(uintptr_t)(self + 0x174ull) > 0.0f) &&
+        *(const uint32_t *)(uintptr_t)(self + 0x18ull) != 7u) {
+        *(uint32_t *)(uintptr_t)(self + 0xacull) |= 0x80000u;
+    }
+
+    c->x[0] = self; c->x[30] = 0x700075e5acull;
+    xcde_ui_prune_children(c);
+
+    buf_i = *(const int32_t *)(uintptr_t)idx_ptr;
+    uint32_t sort_flag = *(const uint32_t *)(uintptr_t)(self + ((uint64_t)(int64_t)buf_i << 2) + 0x35cull);
+    if ((sort_flag & 1u) != 0u) {
+        uint64_t p3a8 = *(const uint64_t *)(uintptr_t)(self + 0x3a8ull);
+        uint32_t *order = (uint32_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)(self + 0x380ull));
+        int32_t n = *(const int32_t *)(uintptr_t)p3a8;
+        if (n >= 1) {
+            uint8_t *prio = (uint8_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)(self + ((uint64_t)(int64_t)buf_i << 3) + 0x388ull));
+            for (uint32_t i = 0; i < (uint32_t)n; i++) {
+                uint8_t p = prio[i];
+                if ((p & 0x10u) != 0u) {
+                    for (uint32_t k = 0; k < (uint32_t)n; k++) {
+                        uint32_t v = order[k] & 0x0fffffffu;
+                        if (v == i) {
+                            order[k] = v | (((uint32_t)p & 0x0fu) << 28);
+                            break;
+                        }
+                    }
+                }
+                prio[i] = 4u;
+            }
+        }
+        if (!fn_761dd0) fn_761dd0 = rt_resolve_fn(c, 0x7000761dd0ull);
+        c->x[0] = (uint64_t)(uintptr_t)order;
+        c->x[1] = (uint64_t)(uintptr_t)(order + n);
+        c->x[2] = frame_sp + 8ull;
+        c->x[30] = 0x700075e640ull;
+        fn_761dd0(c);
+        buf_i = *(const int32_t *)(uintptr_t)idx_ptr;
+    }
+    *(uint32_t *)(uintptr_t)(self + ((uint64_t)(int64_t)buf_i << 2) + 0x35cull) = 0u;
+    c->sp = saved_sp;
+    c->x[30] = saved_lr;
+}
+
+// [XCDE] Native C replacement for f_700075e660 (UI panel visible child dispatch loop).
+void xcde_ui_update_children(Cpu *c) {
+    uint64_t self = c->x[0];
+    uint64_t ctx = c->x[1];
+    uint64_t arg2 = c->x[2];
+    uint64_t arr = *(const uint64_t *)(uintptr_t)(self + 0x380ull);
+    uint32_t entry = *(const uint32_t *)(uintptr_t)arr;
+    if (entry == 0x7fffffffu) return;
+
+    uint64_t saved_lr = c->x[30];
+    uint64_t last_pc = 0;
+    GuestFn last_fn = NULL;
+    for (uint64_t idx = 0; entry != 0x7fffffffu; ) {
+        uint32_t id = entry & 0x0fffffffu;
+        uint64_t items = *(const uint64_t *)(uintptr_t)(self + 0x3b0ull);
+        uint64_t item = items + (uint64_t)id * 12ull;
+        uint8_t kind = *(const uint8_t *)(uintptr_t)item;
+        if (kind == 0u) {
+            uint64_t arr398 = *(const uint64_t *)(uintptr_t)(self + 0x398ull);
+            uint16_t slot = *(const uint16_t *)(uintptr_t)(item + 8ull);
+            uint64_t obj = *(const uint64_t *)(uintptr_t)(arr398 + ((uint64_t)slot << 3));
+            if (obj != 0ull) {
+                uint8_t b0 = *(const uint8_t *)(uintptr_t)(obj + 0xb0ull);
+                uint64_t node_base = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)(self + 0x2c8ull) + 0x30ull);
+                uint16_t node_idx = *(const uint16_t *)(uintptr_t)(item + 4ull);
+                *(uint64_t *)(uintptr_t)(ctx + 0x50ull) = node_base + (uint64_t)node_idx * 0x6cull;
+                uint64_t vfn = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)obj + 0x30ull);
+                if (vfn != last_pc) { last_pc = vfn; last_fn = rt_resolve_fn(c, vfn); }
+                if ((b0 & 1u) == 0u) {
+                    uint8_t saved_vis = *(const uint8_t *)(uintptr_t)(ctx + 0x58ull);
+                    *(uint8_t *)(uintptr_t)(ctx + 0x58ull) = 0u;
+                    c->x[0] = obj; c->x[1] = ctx; c->x[2] = arg2;
+                    c->pc = vfn; c->x[30] = 0x700075e720ull;
+                    last_fn(c);
+                    *(uint8_t *)(uintptr_t)(ctx + 0x58ull) = saved_vis;
+                } else {
+                    c->x[0] = obj; c->x[1] = ctx; c->x[2] = arg2;
+                    c->pc = vfn; c->x[30] = 0x700075e7bcull;
+                    last_fn(c);
+                }
+            }
+        } else if (kind == 1u) {
+            uint16_t list_idx = *(const uint16_t *)(uintptr_t)(item + 6ull);
+            uint16_t node_idx = *(const uint16_t *)(uintptr_t)(item + 4ull);
+            uint64_t cur = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)(self + 0x368ull) + (uint64_t)list_idx * 24ull);
+            uint8_t saved_vis = *(const uint8_t *)(uintptr_t)(ctx + 0x58ull);
+            uint64_t node_base = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)(self + 0x2c8ull) + 0x30ull);
+            if ((*(const uint8_t *)(uintptr_t)(node_base + (uint64_t)node_idx * 0x6cull + 0x6aull) & 1u) != 0u)
+                *(uint8_t *)(uintptr_t)(ctx + 0x58ull) = 0u;
+            while (cur != 0ull) {
+                *(uint64_t *)(uintptr_t)(ctx + 0x50ull) = 0ull;
+                uint64_t obj = *(const uint64_t *)(uintptr_t)(cur + 0x10ull);
+                uint64_t vfn = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)obj + 0x30ull);
+                if (vfn != last_pc) { last_pc = vfn; last_fn = rt_resolve_fn(c, vfn); }
+                c->x[0] = obj; c->x[1] = ctx; c->x[2] = arg2;
+                c->pc = vfn; c->x[30] = 0x700075e77cull;
+                last_fn(c);
+                cur = *(const uint64_t *)(uintptr_t)(cur + 8ull);
+            }
+            *(uint8_t *)(uintptr_t)(ctx + 0x58ull) = saved_vis;
+        }
+        idx++;
+        arr = *(const uint64_t *)(uintptr_t)(self + 0x380ull);
+        entry = *(const uint32_t *)(uintptr_t)(arr + (idx << 2));
+    }
+    c->x[30] = saved_lr;
+}
+
+// [XCDE] Native C replacement for f_7000757b60 (UI image/part update, 0.62% total CPU).
+void xcde_ui_update_image(Cpu *c) {
+    static GuestFn fn_754290 = NULL, fn_7543a0 = NULL;
+    static GuestFn fn_7548f0 = NULL, fn_74d5b0 = NULL;
+    static GuestFn fn_757530 = NULL, fn_757880 = NULL;
+    uint64_t self = c->x[0];
+    uint64_t ctx = c->x[1];
+    uint64_t saved_lr = c->x[30];
+    uint64_t saved_sp = c->sp;
+    uint64_t frame_sp = saved_sp - 0x60ull;
+    c->sp = frame_sp;
+
+    c->x[0] = self; c->x[1] = ctx; c->x[30] = 0x7000757b88ull;
+    xcde_ui_image_pre_update(c);
+
+    uint64_t res = *(const uint64_t *)(uintptr_t)(self + 0xc0ull);
+    if (res == 0ull || *(const uint8_t *)(uintptr_t)(ctx + 0x58ull) == 0u ||
+        (*(const uint8_t *)(uintptr_t)(self + 0xaeull) & 1u) != 0u) {
+        *(uint32_t *)(uintptr_t)(self + 0xacull) |= 0x10000u;
+        c->sp = saved_sp; c->x[30] = saved_lr;
+        return;
+    }
+
+    uint64_t par_node = *(const uint64_t *)(uintptr_t)(ctx + 0x50ull);
+    if (*(const uint8_t *)(uintptr_t)(self + 0x374ull) != 0u) {
+        if (!fn_754290) fn_754290 = rt_resolve_fn(c, 0x7000754290ull);
+        if (!fn_7543a0) fn_7543a0 = rt_resolve_fn(c, 0x70007543a0ull);
+        c->x[0] = self; c->x[30] = 0x7000757bb4ull;
+        fn_754290(c);
+        uint32_t v0_bits = VS32(0);
+        uint64_t r = *(const uint64_t *)(uintptr_t)(self + 0xc0ull);
+        uint64_t p9 = r + *(const uint32_t *)(uintptr_t)(r + 0x1cull);
+        uint64_t db = r + *(const uint32_t *)(uintptr_t)(r + 0x18ull);
+        *(uint32_t *)(uintptr_t)(frame_sp + 0x00ull) = *(const uint32_t *)(uintptr_t)(p9 + 4ull);
+        *(uint64_t *)(uintptr_t)(frame_sp + 0x08ull) = p9 + *(const uint32_t *)(uintptr_t)p9;
+        *(uint64_t *)(uintptr_t)(frame_sp + 0x10ull) = db;
+        *(uint64_t *)(uintptr_t)(frame_sp + 0x18ull) = db + *(const uint32_t *)(uintptr_t)(db + 4ull);
+        *(uint32_t *)(uintptr_t)(frame_sp + 0x20ull) = v0_bits;
+        c->x[0] = self; c->x[1] = frame_sp; c->x[2] = par_node; c->x[30] = 0x7000757c00ull;
+        fn_7543a0(c);
+    } else {
+        uint64_t a1 = res + *(const uint32_t *)(uintptr_t)(res + 0x40ull);
+        uint64_t a2 = a1 + *(const uint32_t *)(uintptr_t)a1;
+        if (!fn_7548f0) fn_7548f0 = rt_resolve_fn(c, 0x70007548f0ull);
+        c->x[0] = self; c->x[1] = a1; c->x[2] = a2; c->x[30] = 0x7000757cb4ull;
+        fn_7548f0(c);
+        uint64_t r = *(const uint64_t *)(uintptr_t)(self + 0xc0ull);
+        uint64_t p9 = r + *(const uint32_t *)(uintptr_t)(r + 0x1cull);
+        uint64_t db = r + *(const uint32_t *)(uintptr_t)(r + 0x18ull);
+        *(uint32_t *)(uintptr_t)(frame_sp + 0x00ull) = *(const uint32_t *)(uintptr_t)(p9 + 4ull);
+        *(uint64_t *)(uintptr_t)(frame_sp + 0x08ull) = p9 + *(const uint32_t *)(uintptr_t)p9;
+        *(uint64_t *)(uintptr_t)(frame_sp + 0x10ull) = db;
+        *(uint64_t *)(uintptr_t)(frame_sp + 0x18ull) = db + *(const uint32_t *)(uintptr_t)(db + 4ull);
+        *(uint32_t *)(uintptr_t)(frame_sp + 0x20ull) = 0u;
+        c->x[0] = self; c->x[1] = frame_sp; c->x[2] = par_node; c->x[30] = 0x7000757d00ull;
+        xcde_ui_layout_eval(c);
+    }
+
+    uint32_t flag5c = *(const uint32_t *)(uintptr_t)(ctx + 0x5cull);
+    uint8_t mat_idx = *(const uint8_t *)(uintptr_t)(self + 0xcaull);
+    uint64_t local_mat_va = self + ((uint64_t)mat_idx << 6) + 0x20ull;
+    if (!fn_74d5b0) fn_74d5b0 = rt_resolve_fn(c, 0x700074d5b0ull);
+    if (flag5c != 0u) {
+        xcde_ui_mat4_mul((float *)(uintptr_t)frame_sp, (const float *)(uintptr_t)ctx, (const float *)(uintptr_t)local_mat_va);
+        c->x[0] = self; c->x[1] = self + 0x258ull; c->x[2] = flag5c; c->x[3] = frame_sp;
+        c->x[30] = 0x7000757d24ull;
+        fn_74d5b0(c);
+    } else {
+        c->x[0] = self; c->x[1] = self + 0x258ull;
+        c->x[2] = *(const uint8_t *)(uintptr_t)(self + 0xcbull);
+        c->x[3] = local_mat_va;
+        c->x[30] = 0x7000757d24ull;
+        fn_74d5b0(c);
+    }
+
+    uint32_t vcc = *(const uint8_t *)(uintptr_t)(self + 0xccull);
+    if (vcc == 5u) vcc = *(const uint32_t *)(uintptr_t)(ctx + 0x60ull);
+    *(uint8_t *)(uintptr_t)(self + 0xcdull) = (uint8_t)vcc;
+
+    uint32_t ac = *(const uint32_t *)(uintptr_t)(self + 0xacull);
+    uint32_t t2dc = *(const uint32_t *)(uintptr_t)(self + 0x2dcull);
+    if (t2dc == 5u) {
+        if ((ac & (1u << 11)) != 0u) {
+            if (!fn_757530) fn_757530 = rt_resolve_fn(c, 0x7000757530ull);
+            c->x[0] = self + 0x1fcull; c->x[1] = self + 0x148ull; c->x[2] = self + 0x194ull;
+            c->x[30] = 0x7000757d68ull; fn_757530(c);
+        } else {
+            c->x[0] = self + 0x1fcull; c->x[1] = self + 0x148ull; c->x[2] = self + 0x194ull;
+            c->x[30] = 0x7000757e64ull; xcde_ui_build_affine(c);
+        }
+    } else if ((ac & (1u << 11)) == 0u) {
+        if (!fn_757880) fn_757880 = rt_resolve_fn(c, 0x7000757880ull);
+        c->x[0] = self + 0x1fcull; c->x[1] = self + 0x148ull; c->x[2] = self + 0x194ull;
+        c->x[30] = 0x7000757e78ull; fn_757880(c);
+    } else {
+        float angle = *(const float *)(uintptr_t)(self + 0x150ull);
+        float s_ang = sinf(angle), c_ang = cosf(angle);
+        uint64_t gm = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)0x7000b8a278ull);
+        float scale = *(const float *)(uintptr_t)(gm + 0x94ull);
+        int32_t sx_i = (int32_t)*(const int16_t *)(uintptr_t)(self + 0x1a4ull) + (int32_t)*(const int16_t *)(uintptr_t)(self + 0x1a8ull);
+        int32_t sy_i = (int32_t)*(const int16_t *)(uintptr_t)(self + 0x1a6ull) + (int32_t)*(const int16_t *)(uintptr_t)(self + 0x1aaull);
+        float sz_x = (float)sx_i * scale * *(const float *)(uintptr_t)(self + 0x154ull);
+        float sz_y = (float)sy_i * scale * *(const float *)(uintptr_t)(self + 0x158ull);
+        float pos_x = *(const float *)(uintptr_t)(self + 0x148ull) * scale;
+        float pos_y = *(const float *)(uintptr_t)(self + 0x14cull) * scale;
+        uint64_t sz_va = frame_sp + 0x00ull;
+        uint64_t piv_va = frame_sp + 0x48ull;
+        uint64_t pos_va = frame_sp + 0x50ull;
+        *(float *)(uintptr_t)sz_va = sz_x;
+        *(float *)(uintptr_t)(sz_va + 4ull) = sz_y;
+        *(float *)(uintptr_t)pos_va = pos_x;
+        *(float *)(uintptr_t)(pos_va + 4ull) = pos_y;
+        uint64_t piv_tbl = *(const uint64_t *)(uintptr_t)0x7000b94a18ull;
+        uint64_t piv_fn = *(const uint64_t *)(uintptr_t)(piv_tbl + ((uint64_t)*(const uint8_t *)(uintptr_t)(self + 0x1acull) << 3));
+        c->x[0] = pos_va; c->x[1] = piv_va; c->x[2] = sz_va; c->x[3] = self + 0x148ull;
+        c->pc = piv_fn; c->x[30] = 0x7000757e08ull;
+        rt_resolve_fn(c, piv_fn)(c);
+        xcde_ui_write_rot_affine(self, s_ang, c_ang,
+                                 *(const float *)(uintptr_t)sz_va, *(const float *)(uintptr_t)(sz_va + 4ull),
+                                 *(const float *)(uintptr_t)piv_va, *(const float *)(uintptr_t)(piv_va + 4ull),
+                                 *(const float *)(uintptr_t)pos_va, *(const float *)(uintptr_t)(pos_va + 4ull));
+    }
+
+    c->x[0] = ctx + 0x64ull; c->x[1] = self + 0x1fcull; c->x[2] = self + 0x194ull;
+    xcde_ui_aabb_update(c);
+
+    c->sp = saved_sp;
+    c->x[30] = saved_lr;
+}
+
+// [XCDE] Native C replacement for f_700074dfe0 (UI base node update, 0.47% total CPU).
+void xcde_ui_update_node(Cpu *c) {
+    static GuestFn fn_7637a0 = NULL, fn_763750 = NULL, fn_5f3a30 = NULL;
+    static GuestFn fn_74d5b0 = NULL, fn_74de40 = NULL;
+    uint64_t self = c->x[0];
+    uint64_t ctx = c->x[1];
+    uint64_t saved_lr = c->x[30];
+    uint64_t saved_sp = c->sp;
+    uint64_t frame_sp = saved_sp - 0x60ull;
+    c->sp = frame_sp;
+
+    uint64_t vfn48 = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)self + 0x48ull);
+    c->x[0] = self; c->x[1] = ctx; c->pc = vfn48; c->x[30] = 0x700074e010ull;
+    rt_resolve_fn(c, vfn48)(c);
+
+    uint64_t idx_ptr = *(const uint64_t *)(uintptr_t)0x7000b949e8ull;
+    int32_t buf_i = *(const int32_t *)(uintptr_t)idx_ptr;
+    uint64_t flag_addr = self + ((uint64_t)(int64_t)buf_i << 2) + 0xa0ull;
+    uint32_t flags = *(const uint32_t *)(uintptr_t)flag_addr;
+    if ((flags & 0xf000u) != 0u) {
+        if (flags & (1u << 12)) *(uint32_t *)(uintptr_t)(self + 0xacull) |= 0x200u;
+        else if (flags & (1u << 13)) *(uint32_t *)(uintptr_t)(self + 0xacull) &= 0xfffffdffu;
+        uint32_t f2 = *(const uint32_t *)(uintptr_t)flag_addr;
+        if (f2 & (1u << 14)) *(uint32_t *)(uintptr_t)(self + 0xacull) |= 0x80u;
+        else if (f2 & (1u << 15)) *(uint32_t *)(uintptr_t)(self + 0xacull) &= 0xffffff7fu;
+    }
+
+    *(uint32_t *)(uintptr_t)(self + 0x218ull) = *(const uint32_t *)(uintptr_t)(self + 0x214ull);
+    c->x[0] = self; c->x[30] = 0x700074e080ull;
+    xcde_ui_sync_state(c);
+
+    uint64_t p238 = *(const uint64_t *)(uintptr_t)(self + 0x238ull);
+    if (p238 != 0ull) {
+        uint64_t gm = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)0x7000b8a278ull);
+        float d0 = *(const float *)(uintptr_t)(self + 0x218ull);
+        float d1 = *(const float *)(uintptr_t)(gm + 0x70ull);
+        float d2 = *(const float *)(uintptr_t)(gm + 0x80ull);
+        float dt = ((*(const uint32_t *)(uintptr_t)(self + 0xacull) & 0x200u) == 0u) ? ((d1 * d0) * d2) : 0.0f;
+        uint32_t dt_bits; memcpy(&dt_bits, &dt, 4);
+        c->v[0] = dt_bits;
+        if (!fn_7637a0) fn_7637a0 = rt_resolve_fn(c, 0x70007637a0ull);
+        c->x[0] = p238; c->x[1] = self + 0x148ull; c->x[30] = 0x700074e0c0ull;
+        fn_7637a0(c);
+        if ((c->x[0] & 1ull) != 0ull) {
+            uint64_t cur238 = *(const uint64_t *)(uintptr_t)(self + 0x238ull);
+            if (cur238 != 0ull) {
+                if (!fn_763750) fn_763750 = rt_resolve_fn(c, 0x7000763750ull);
+                if (!fn_5f3a30) fn_5f3a30 = rt_resolve_fn(c, 0x70005f3a30ull);
+                c->x[0] = cur238; c->x[30] = 0x700074e0d4ull; fn_763750(c);
+                c->x[0] = cur238; c->x[30] = 0x700074e0dcull; fn_5f3a30(c);
+                *(uint64_t *)(uintptr_t)(self + 0x238ull) = 0ull;
+            }
+        }
+    }
+
+    if (!(*(const float *)(uintptr_t)(self + 0x174ull) > 0.0f) &&
+        *(const uint32_t *)(uintptr_t)(self + 0x18ull) != 7u) {
+        *(uint32_t *)(uintptr_t)(self + 0xacull) |= 0x80000u;
+    }
+
+    uint32_t ac = *(const uint32_t *)(uintptr_t)(self + 0xacull);
+    if (*(const uint8_t *)(uintptr_t)(ctx + 0x58ull) == 0u || (ac & 0x10000u) != 0u) {
+        *(uint32_t *)(uintptr_t)(self + 0xacull) = ac | 0x10000u;
+        c->sp = saved_sp; c->x[30] = saved_lr;
+        return;
+    }
+
+    uint32_t flag5c = *(const uint32_t *)(uintptr_t)(ctx + 0x5cull);
+    uint8_t mat_idx = *(const uint8_t *)(uintptr_t)(self + 0xcaull);
+    uint64_t local_mat_va = self + ((uint64_t)mat_idx << 6) + 0x20ull;
+    if (!fn_74d5b0) fn_74d5b0 = rt_resolve_fn(c, 0x700074d5b0ull);
+    if (flag5c != 0u) {
+        xcde_ui_mat4_mul((float *)(uintptr_t)frame_sp, (const float *)(uintptr_t)ctx, (const float *)(uintptr_t)local_mat_va);
+        c->x[0] = self; c->x[1] = self + 0x258ull; c->x[2] = flag5c; c->x[3] = frame_sp;
+        c->x[30] = 0x700074e1b0ull;
+        fn_74d5b0(c);
+    } else {
+        c->x[0] = self; c->x[1] = self + 0x258ull;
+        c->x[2] = *(const uint8_t *)(uintptr_t)(self + 0xcbull);
+        c->x[3] = local_mat_va;
+        c->x[30] = 0x700074e1b0ull;
+        fn_74d5b0(c);
+    }
+
+    uint32_t vcc = *(const uint8_t *)(uintptr_t)(self + 0xccull);
+    if (vcc == 5u) vcc = *(const uint32_t *)(uintptr_t)(ctx + 0x60ull);
+    *(uint8_t *)(uintptr_t)(self + 0xcdull) = (uint8_t)vcc;
+
+    if ((*(const uint8_t *)(uintptr_t)(self + 0xadull) & 8u) == 0u) {
+        if (!fn_74de40) fn_74de40 = rt_resolve_fn(c, 0x700074de40ull);
+        c->x[0] = self + 0x1fcull; c->x[1] = self + 0x148ull; c->x[2] = self + 0x194ull;
+        c->x[30] = 0x700074e1e8ull;
+        fn_74de40(c);
+    } else {
+        float angle = *(const float *)(uintptr_t)(self + 0x150ull);
+        float s_ang = sinf(angle), c_ang = cosf(angle);
+        uint64_t gm = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)0x7000b8a278ull);
+        float scale = *(const float *)(uintptr_t)(gm + 0x94ull);
+        int32_t sx_i = (int32_t)*(const int16_t *)(uintptr_t)(self + 0x1a4ull) + (int32_t)*(const int16_t *)(uintptr_t)(self + 0x1a8ull);
+        int32_t sy_i = (int32_t)*(const int16_t *)(uintptr_t)(self + 0x1a6ull) + (int32_t)*(const int16_t *)(uintptr_t)(self + 0x1aaull);
+        float sz_x = (float)sx_i * scale * *(const float *)(uintptr_t)(self + 0x154ull);
+        float sz_y = (float)sy_i * scale * *(const float *)(uintptr_t)(self + 0x158ull);
+        float pos_x = *(const float *)(uintptr_t)(self + 0x148ull) * scale;
+        float pos_y = *(const float *)(uintptr_t)(self + 0x14cull) * scale;
+        uint64_t sz_va = frame_sp + 0x00ull;
+        uint64_t piv_va = frame_sp + 0x48ull;
+        uint64_t pos_va = frame_sp + 0x50ull;
+        *(float *)(uintptr_t)sz_va = sz_x;
+        *(float *)(uintptr_t)(sz_va + 4ull) = sz_y;
+        *(float *)(uintptr_t)(sz_va + 8ull) = sz_x;
+        *(float *)(uintptr_t)(sz_va + 12ull) = sz_y;
+        *(float *)(uintptr_t)pos_va = pos_x;
+        *(float *)(uintptr_t)(pos_va + 4ull) = pos_y;
+        uint64_t piv_tbl = *(const uint64_t *)(uintptr_t)0x7000b94a18ull;
+        uint64_t piv_fn = *(const uint64_t *)(uintptr_t)(piv_tbl + ((uint64_t)*(const uint8_t *)(uintptr_t)(self + 0x1acull) << 3));
+        c->x[0] = pos_va; c->x[1] = piv_va; c->x[2] = sz_va; c->x[3] = self + 0x148ull;
+        c->pc = piv_fn; c->x[30] = 0x700074e284ull;
+        rt_resolve_fn(c, piv_fn)(c);
+        xcde_ui_write_rot_affine(self, s_ang, c_ang,
+                                 *(const float *)(uintptr_t)sz_va, *(const float *)(uintptr_t)(sz_va + 4ull),
+                                 *(const float *)(uintptr_t)piv_va, *(const float *)(uintptr_t)(piv_va + 4ull),
+                                 *(const float *)(uintptr_t)pos_va, *(const float *)(uintptr_t)(pos_va + 4ull));
+    }
+
+    c->x[0] = ctx + 0x64ull; c->x[1] = self + 0x1fcull; c->x[2] = self + 0x194ull;
+    xcde_ui_aabb_update(c);
+
+    c->sp = saved_sp;
+    c->x[30] = saved_lr;
+}
+
+// [XCDE] Native C replacement for f_7000758470 (UI resource buffer swap/cleanup, 0.32% total CPU).
+void xcde_ui_cleanup_swap(Cpu *c) {
+    static GuestFn fn_616bb0 = NULL, fn_60ff90 = NULL, fn_5f63c0 = NULL;
+    uint64_t self = c->x[0];
+    uint64_t saved_lr = c->x[30];
+
+    uint64_t p298 = *(const uint64_t *)(uintptr_t)(self + 0x298ull);
+    if (p298 != 0ull) {
+        if (!fn_616bb0) fn_616bb0 = rt_resolve_fn(c, 0x7000616bb0ull);
+        if (!fn_60ff90) fn_60ff90 = rt_resolve_fn(c, 0x700060ff90ull);
+        if (!fn_5f63c0) fn_5f63c0 = rt_resolve_fn(c, 0x70005f63c0ull);
+        c->x[0] = *(const uint64_t *)(uintptr_t)(p298 + 0x60ull);
+        c->x[30] = 0x7000758490ull; fn_616bb0(c);
+        p298 = *(const uint64_t *)(uintptr_t)(self + 0x298ull);
+        c->x[0] = *(const uint64_t *)(uintptr_t)(p298 + 0x68ull);
+        c->x[30] = 0x700075849cull; fn_60ff90(c);
+        p298 = *(const uint64_t *)(uintptr_t)(self + 0x298ull);
+        if (p298 != 0ull) {
+            c->x[0] = p298; c->x[1] = 0ull; c->x[30] = 0x70007584acull;
+            fn_5f63c0(c);
+            *(uint64_t *)(uintptr_t)(self + 0x298ull) = 0ull;
+        }
+    }
+
+    uint64_t idx_ptr = *(const uint64_t *)(uintptr_t)0x7000b949e8ull;
+    int32_t buf_i = *(const int32_t *)(uintptr_t)idx_ptr;
+    uint64_t slot8 = self + ((uint64_t)(int64_t)buf_i << 3);
+    if (*(const uint64_t *)(uintptr_t)(slot8 + 0x288ull) != 0ull) {
+        *(uint64_t *)(uintptr_t)(self + 0x298ull) = *(const uint64_t *)(uintptr_t)(self + 0x280ull);
+        *(uint64_t *)(uintptr_t)(self + 0x280ull) = *(const uint64_t *)(uintptr_t)(slot8 + 0x288ull);
+        *(uint64_t *)(uintptr_t)(slot8 + 0x288ull) = 0ull;
+    }
+    uint64_t slot2 = self + ((uint64_t)(int64_t)buf_i << 1) + 0x2f4ull;
+    if ((*(const uint16_t *)(uintptr_t)slot2 & 1u) != 0u) {
+        *(uint64_t *)(uintptr_t)(self + 0x2f8ull) = *(const uint64_t *)(uintptr_t)(slot8 + 0x300ull);
+    }
+    *(uint16_t *)(uintptr_t)slot2 = 0u;
+    c->x[30] = saved_lr;
+}
+
+// [XCDE] Native C replacement for f_700075f000 (UI panel update on guest t83, 2.48% total CPU — #1 main-thread game hotspot).
+void xcde_ui_update_panel(Cpu *c) {
+    static GuestFn fn_7548f0 = NULL, fn_74d5b0 = NULL;
+    static GuestFn fn_757530 = NULL;
+
+    uint64_t self = c->x[0];
+    uint64_t ctx = c->x[1];
+    uint64_t arg2 = c->x[2];
+    uint64_t saved_lr = c->x[30];
+    uint64_t saved_sp = c->sp;
+    uint64_t frame_sp = saved_sp - 0xc0ull;
+    c->sp = frame_sp;
+
+    c->x[0] = self; c->x[1] = ctx; c->x[2] = arg2;
+    c->x[30] = 0x700075f034ull;
+    xcde_ui_pre_update(c);
+
+    uint64_t res = *(const uint64_t *)(uintptr_t)(self + 0xc0ull);
+    uint8_t ctx_vis = *(const uint8_t *)(uintptr_t)(ctx + 0x58ull);
+    uint8_t self_ae = *(const uint8_t *)(uintptr_t)(self + 0xaeull);
+    if (res == 0ull || ctx_vis == 0u || (self_ae & 1u) != 0u) {
+        *(uint32_t *)(uintptr_t)(self + 0xacull) |= 0x10000u;
+        if (*(const uint64_t *)(uintptr_t)(self + 0x398ull) == 0ull &&
+            *(const uint64_t *)(uintptr_t)(self + 0x368ull) == 0ull) {
+            c->sp = saved_sp;
+            c->x[30] = saved_lr;
+            return;
+        }
+        uint64_t child_ctx = frame_sp + 0x40ull;
+        uint8_t *cc = (uint8_t *)(uintptr_t)child_ctx;
+        memcpy(cc, (const void *)(uintptr_t)ctx, 64);
+        *(uint64_t *)(cc + 0x50) = 0ull;
+        cc[0x58] = 0u;
+        *(uint32_t *)(cc + 0x5c) = *(const uint32_t *)(uintptr_t)(ctx + 0x5cull);
+        *(uint32_t *)(cc + 0x60) = *(const uint8_t *)(uintptr_t)(self + 0xccull);
+        memcpy(cc + 0x64, (const void *)(uintptr_t)0x70009d3770ull, 16);
+        *(uint64_t *)(cc + 0x78) = 0ull;
+
+        uint64_t arr = *(const uint64_t *)(uintptr_t)(self + 0x380ull);
+        uint32_t entry = *(const uint32_t *)(uintptr_t)arr;
+        uint64_t last_pc = 0;
+        GuestFn last_fn = NULL;
+        for (uint64_t idx = 0; entry != 0x7fffffffu; ) {
+            uint32_t id = entry & 0x0fffffffu;
+            uint64_t items = *(const uint64_t *)(uintptr_t)(self + 0x3b0ull);
+            uint64_t item = items + (uint64_t)id * 12ull;
+            uint8_t kind = *(const uint8_t *)(uintptr_t)item;
+            if (kind == 0u) {
+                uint64_t arr398 = *(const uint64_t *)(uintptr_t)(self + 0x398ull);
+                uint16_t slot = *(const uint16_t *)(uintptr_t)(item + 8ull);
+                uint64_t obj = *(const uint64_t *)(uintptr_t)(arr398 + ((uint64_t)slot << 3));
+                if (obj != 0ull) {
+                    uint64_t node_base = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)(self + 0x2c8ull) + 0x30ull);
+                    uint16_t node_idx = *(const uint16_t *)(uintptr_t)(item + 4ull);
+                    *(uint64_t *)(cc + 0x50) = node_base + (uint64_t)node_idx * 0x6cull;
+                    uint64_t vfn = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)obj + 0x30ull);
+                    if (vfn != last_pc) { last_pc = vfn; last_fn = rt_resolve_fn(c, vfn); }
+                    c->x[0] = obj; c->x[1] = child_ctx; c->x[2] = arg2;
+                    c->pc = vfn; c->x[30] = 0x700075f244ull;
+                    last_fn(c);
+                }
+            } else if (kind == 1u) {
+                uint16_t list_idx = *(const uint16_t *)(uintptr_t)(item + 6ull);
+                uint64_t cur = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)(self + 0x368ull) + (uint64_t)list_idx * 24ull);
+                while (cur != 0ull) {
+                    *(uint64_t *)(cc + 0x50) = 0ull;
+                    uint64_t obj = *(const uint64_t *)(uintptr_t)(cur + 0x10ull);
+                    uint64_t vfn = *(const uint64_t *)(uintptr_t)(*(const uint64_t *)(uintptr_t)obj + 0x30ull);
+                    if (vfn != last_pc) { last_pc = vfn; last_fn = rt_resolve_fn(c, vfn); }
+                    c->x[0] = obj; c->x[1] = child_ctx; c->x[2] = arg2;
+                    c->pc = vfn; c->x[30] = 0x700075f27cull;
+                    last_fn(c);
+                    cur = *(const uint64_t *)(uintptr_t)(cur + 8ull);
+                }
+            }
+            idx++;
+            arr = *(const uint64_t *)(uintptr_t)(self + 0x380ull);
+            entry = *(const uint32_t *)(uintptr_t)(arr + (idx << 2));
+        }
+        c->sp = saved_sp;
+        c->x[30] = saved_lr;
+        return;
+    }
+
+    uint64_t base25 = res + *(const uint32_t *)(uintptr_t)(res + 0x3cull);
+    uint64_t rec_base = base25 + *(const uint32_t *)(uintptr_t)base25;
+    int32_t rec_idx = *(const int32_t *)(uintptr_t)(self + 0x358ull);
+    uint64_t rec = rec_base + (uint64_t)((int64_t)rec_idx * 0x1cll);
+    uint64_t par_node = *(const uint64_t *)(uintptr_t)(ctx + 0x50ull);
+
+    uint64_t a1 = base25 + *(const uint32_t *)(uintptr_t)(rec + 0x14ull);
+    uint64_t a2 = a1 + *(const uint32_t *)(uintptr_t)a1;
+    if (!fn_7548f0) fn_7548f0 = rt_resolve_fn(c, 0x70007548f0ull);
+    c->x[0] = self; c->x[1] = a1; c->x[2] = a2;
+    c->x[30] = 0x700075f084ull;
+    fn_7548f0(c);
+
+    uint32_t off4 = *(const uint32_t *)(uintptr_t)(rec + 4ull);
+    if (off4 != 0u) {
+        uint64_t p8 = base25 + off4;
+        uint64_t list_obj = frame_sp + 0x40ull;
+        *(uint32_t *)(uintptr_t)(list_obj + 0x00ull) = *(const uint32_t *)(uintptr_t)(p8 + 4ull);
+        *(uint64_t *)(uintptr_t)(list_obj + 0x08ull) = p8 + *(const uint32_t *)(uintptr_t)p8;
+        uint64_t db = *(const uint64_t *)(uintptr_t)(self + 0xc0ull) + *(const uint32_t *)(uintptr_t)(res + 0x18ull);
+        *(uint64_t *)(uintptr_t)(list_obj + 0x10ull) = db;
+        *(uint64_t *)(uintptr_t)(list_obj + 0x18ull) = db + *(const uint32_t *)(uintptr_t)(db + 4ull);
+        *(uint32_t *)(uintptr_t)(list_obj + 0x20ull) = 0u;
+        c->x[0] = self; c->x[1] = list_obj; c->x[2] = par_node;
+        c->x[30] = 0x700075f0d4ull;
+        xcde_ui_layout_eval(c);
+    }
+
+    uint8_t mat_idx = *(const uint8_t *)(uintptr_t)(self + 0xcaull);
+    uint32_t flag5c = *(const uint32_t *)(uintptr_t)(ctx + 0x5cull);
+    uint64_t local_mat_va = self + ((uint64_t)mat_idx << 6) + 0x20ull;
+    uint64_t out_mat_va = frame_sp;
+    if (!fn_74d5b0) fn_74d5b0 = rt_resolve_fn(c, 0x700074d5b0ull);
+    if (flag5c != 0u) {
+        const float *A = (const float *)(uintptr_t)ctx;
+        const float *B = (const float *)(uintptr_t)local_mat_va;
+        float *O = (float *)(uintptr_t)out_mat_va;
+        for (int col = 0; col < 4; col++) {
+            const float *b = B + col * 4;
+            float *o = O + col * 4;
+            float b0 = b[0], b1 = b[1], b2 = b[2], b3 = b[3];
+            for (int r = 0; r < 4; r++) {
+                float acc = A[r] * b0;
+                acc = fmaf(A[4 + r], b1, acc);
+                acc = fmaf(A[8 + r], b2, acc);
+                acc = fmaf(A[12 + r], b3, acc);
+                o[r] = acc;
+            }
+        }
+        c->x[0] = self; c->x[1] = self + 0x258ull; c->x[2] = flag5c; c->x[3] = out_mat_va;
+        c->x[30] = 0x700075f154ull;
+        fn_74d5b0(c);
+    } else {
+        memcpy((void *)(uintptr_t)out_mat_va, (const void *)(uintptr_t)local_mat_va, 64);
+        c->x[0] = self; c->x[1] = self + 0x258ull;
+        c->x[2] = *(const uint8_t *)(uintptr_t)(self + 0xcbull);
+        c->x[3] = local_mat_va;
+        c->x[30] = 0x700075f2bcull;
+        fn_74d5b0(c);
+    }
+
+    if (*(const uint64_t *)(uintptr_t)(self + 0x398ull) != 0ull ||
+        *(const uint64_t *)(uintptr_t)(self + 0x368ull) != 0ull) {
+        uint64_t child_ctx = frame_sp + 0x40ull;
+        uint8_t *cc = (uint8_t *)(uintptr_t)child_ctx;
+        memcpy(cc, (const void *)(uintptr_t)out_mat_va, 64);
+        *(uint64_t *)(cc + 0x50) = 0ull;
+        cc[0x58] = 1u;
+        *(uint32_t *)(cc + 0x5c) = *(const uint32_t *)(uintptr_t)(ctx + 0x5cull);
+        *(uint32_t *)(cc + 0x60) = *(const uint8_t *)(uintptr_t)(self + 0xccull);
+        memcpy(cc + 0x64, (const void *)(uintptr_t)0x70009d3770ull, 16);
+        *(uint64_t *)(cc + 0x78) = *(const uint64_t *)(uintptr_t)(self + 0x260ull);
+        c->x[0] = self; c->x[1] = child_ctx; c->x[2] = arg2;
+        c->x[30] = 0x700075f314ull;
+        xcde_ui_update_children(c);
+    }
+
+    uint32_t vcc = *(const uint8_t *)(uintptr_t)(self + 0xccull);
+    if (vcc == 5u) vcc = *(const uint32_t *)(uintptr_t)(ctx + 0x60ull);
+    *(uint8_t *)(uintptr_t)(self + 0xcdull) = (uint8_t)vcc;
+
+    if ((*(const uint8_t *)(uintptr_t)(self + 0xadull) & 8u) == 0u) {
+        c->x[0] = self + 0x1fcull; c->x[1] = self + 0x148ull; c->x[2] = self + 0x194ull;
+        c->x[30] = 0x700075f348ull;
+        xcde_ui_build_affine(c);
+    } else {
+        if (!fn_757530) fn_757530 = rt_resolve_fn(c, 0x7000757530ull);
+        c->x[0] = self + 0x1fcull; c->x[1] = self + 0x148ull; c->x[2] = self + 0x194ull;
+        c->x[30] = 0x700075f358ull;
+        fn_757530(c);
+    }
+    c->x[0] = ctx + 0x64ull; c->x[1] = self + 0x1fcull; c->x[2] = self + 0x194ull;
+    xcde_ui_aabb_update(c);
+
+    c->sp = saved_sp;
+    c->x[30] = saved_lr;
 }
 
 __attribute__((constructor)) static void col_bvh_init(void) {

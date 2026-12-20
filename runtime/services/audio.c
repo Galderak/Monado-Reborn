@@ -676,12 +676,17 @@ static void render_frame(Renderer *r, float *stereo) {
     }
 }
 
-// Output gain: menu volume times LARECOMP_AUDIO_GAIN (applied live); 0 while unfocused if mute_unfocused is set.
+// Output gain: menu volume times LARECOMP_AUDIO_GAIN (applied live); 0 while unfocused if mute_unfocused
+// is set, or while the game is suspended by the GH-406 Paused background mode. Note the render loops keep
+// consuming/signaling while suspended (muted): freezing consumption instead was tried and reverted -- the
+// guest audio threads are not frozen by the main thread's suspension, they timeout-cycle when deprived of
+// release signals and drop their buffers/streams (audout close/open every ~1 s during a freeze pause).
 static void apply_gain(SDL_AudioStream *st) {
     extern bool xcde_window_focused(void);
     static double env = -1;
     if (env < 0) env = getenv("LARECOMP_AUDIO_GAIN") ? atof(getenv("LARECOMP_AUDIO_GAIN")) : 1.0;
-    float g = (g_settings.mute_unfocused && !xcde_window_focused()) ? 0.0f : (float)(env * g_settings.volume);
+    bool focused = xcde_window_focused();
+    float g = ((g_settings.mute_unfocused && !focused) || xcde_bg_pause_active(g_settings.bg_fps, focused)) ? 0.0f : (float)(env * g_settings.volume);
     if (st && SDL_GetAudioStreamGain(st) != g) SDL_SetAudioStreamGain(st, g);
 }
 
@@ -765,7 +770,7 @@ static void *renderer_tick(void *arg) {
         } else {
             clock_gettime(CLOCK_MONOTONIC, &now);
             uint64_t t = now.tv_sec * 1000000000ull + now.tv_nsec;
-            if (!next) next = t;
+            if (!next || next + 100000000ull < t) next = t;  // (re)start after an idle gap (a suspension): no catch-up burst
             if (next > t) { struct timespec ts = {0, (long)(next - t)}; nanosleep(&ts, NULL); }
             next += (uint64_t)N * 1000000000ull / r->sample_rate;
         }

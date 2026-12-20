@@ -111,11 +111,33 @@ static void test_png_roundtrip(void) {
     free(png);
 }
 
+static void test_vram_and_mip_helpers(void) {
+    assert(tex_override_calc_mip_levels(1, 1) == 1);
+    assert(tex_override_calc_mip_levels(512, 512) == 10);
+    assert(tex_override_calc_mip_levels(4096, 4096) == 13);
+    assert(tex_override_calc_mip_levels(4096, 2048) == 13);
+
+    // 4x4 RGBA8 with 3 mips: 4*4*4 (64) + 2*2*4 (16) + 1*1*4 (4) = 84 bytes.
+    assert(tex_override_estimate_rgba_vram(4, 4, 3) == 84);
+    // 4K RGBA8 with 13 mips is ~85.3 MiB.
+    uint64_t vram4k = tex_override_estimate_rgba_vram(4096, 4096, 13);
+    assert(vram4k > (85ull << 20) && vram4k < (86ull << 20));
+
+    // Discrete GPU: 25% of 8 GiB -> 2 GiB; 24 GiB -> capped at 4 GiB; 512 MiB -> floored at 256 MiB.
+    assert(tex_override_default_vram_budget(8ull << 30, false) == (2ull << 30));
+    assert(tex_override_default_vram_budget(24ull << 30, false) == (4ull << 30));
+    assert(tex_override_default_vram_budget(512ull << 20, false) == (256ull << 20));
+    // Integrated GPU: 15% of 16 GiB -> capped at 1 GiB; 512 MiB -> floored at 128 MiB.
+    assert(tex_override_default_vram_budget(16ull << 30, true) == (1ull << 30));
+    assert(tex_override_default_vram_budget(512ull << 20, true) == (128ull << 20));
+}
+
 int main(void) {
     test_fnv_and_filenames();
     test_dds_dx10_bc7_mipchain();
     test_dds_dx9_dxt1_and_rgba8();
     test_png_roundtrip();
+    test_vram_and_mip_helpers();
     puts("test_tex_override: OK");
     return 0;
 }

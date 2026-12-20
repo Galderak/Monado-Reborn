@@ -386,10 +386,9 @@ class SourceContracts(unittest.TestCase):
         self.assertIn('pc == PC_STATUS_UNREADABLE', home)
         self.assertIn('pc == PC_STATUS_DISABLED', home)
         self.assertIn('ImGui::TextWrapped("%s", pc_idle_text(pc));', home)
-        self.assertIn('La persistencia de SPIR-V está desactivada', launcher)
-        self.assertIn('SPIR-V persistence is disabled', launcher)
+        self.assertIn('T("SPIR-V persistence is disabled', launcher)
         self.assertIn('case PC_STATUS_DISABLED: return T(', launcher)  # (the footer's idle text too)
-        self.assertIn('No se pudo verificar la caché de shaders', home)
+        self.assertIn('T("Could not verify the shader cache', launcher)
         self.assertIn('Could not verify the shader cache', launcher)
         self.assertNotIn('SDL_GetTicks()-checked>500', home)  # (the backoff belongs in pc_status, not a second poller)
         self.assertIn('int frame_pc_status = pc_status();', launcher)
@@ -397,8 +396,8 @@ class SourceContracts(unittest.TestCase):
 
     def test_play_retries_status_but_only_precompiles_a_verified_stale_cache(self):
         launcher = (ROOT / 'tools/launcher/launcher.cpp').read_text(encoding='utf-8')
-        play = launcher[launcher.index('if (ImGui::Button(T("JUGAR")'):
-                     launcher.index('ImGui::PopStyleColor(3);', launcher.index('if (ImGui::Button(T("JUGAR")'))]
+        play = launcher[launcher.index('if (ImGui::Button(T("PLAY")'):
+                     launcher.index('ImGui::PopStyleColor(3);', launcher.index('if (ImGui::Button(T("PLAY")'))]
         self.assertIn('pc_status(true) == PC_STATUS_STALE', play)
         self.assertEqual(launcher.count('pc_status(true) == PC_STATUS_STALE'), 2)  # (PLAY and post-game-build PLAY)
         self.assertNotIn('!pc_done()', play)
@@ -440,8 +439,8 @@ class SourceContracts(unittest.TestCase):
         # scan/build/seed/pipelines, weighted by the previous run's measured pass times; the launcher shows the pass,
         # its count and the time left, and the builder reads the same fraction.
         launcher = (ROOT / 'tools/launcher/launcher.cpp').read_text(encoding='utf-8')
-        self.assertIn('Fase %d de 4', launcher)
-        self.assertIn('quedan ~%d min', launcher)
+        self.assertIn('Pass %d of 4', launcher)
+        self.assertIn('~%d min left', launcher)
         precompile = (ROOT / 'runtime/nvn/vulkan/precompile.c').read_text(encoding='utf-8')
         for phase in ('"scan"', '"build"', '"seed"', '"pipelines"'):
             self.assertIn(phase, precompile)

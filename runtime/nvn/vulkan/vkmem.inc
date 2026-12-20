@@ -117,7 +117,9 @@ static void ring_trim(int keep) {  // idle transient chunks beyond `keep`
 }
 
 static void mem_trim(int level) {
+    extern void vk_tex_override_trim(int mem_level);
     vc_trim(xcde_mem_scaled(vk_mem_plan()->vcache_bytes, level));
+    vk_tex_override_trim(level);
     if (level >= XCDE_MEM_SOFT) { xsh_pool_trim(); ring_trim(2); }
     if (level >= XCDE_MEM_HARD) snap_trim();
     vc_free_dead(false);

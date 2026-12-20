@@ -538,3 +538,35 @@ static inline uint8_t *tex_override_encode_png(const uint8_t *rgba, uint32_t w, 
     *out_len = off;
     return out;
 }
+
+static inline uint32_t tex_override_calc_mip_levels(uint32_t w, uint32_t h) {
+    uint32_t m = w > h ? w : h;
+    uint32_t lv = 1;
+    while (m > 1) { m >>= 1; lv++; }
+    return lv;
+}
+
+// Estimated GPU memory footprint for an uncompressed RGBA8 2D texture with `mips` levels.
+static inline uint64_t tex_override_estimate_rgba_vram(uint32_t w, uint32_t h, uint32_t mips) {
+    uint64_t total = 0;
+    uint32_t mw = w, mh = h;
+    for (uint32_t lv = 0; lv < mips; lv++) {
+        total += (uint64_t)mw * (uint64_t)mh * 4ull;
+        mw = mw > 1 ? mw >> 1 : 1;
+        mh = mh > 1 ? mh >> 1 : 1;
+    }
+    return total;
+}
+
+// Default VRAM budget for resident HD/4K texture overrides based on device-local heap budget.
+// Discrete GPUs: 25% of heap budget clamped to [256 MiB, 4096 MiB].
+// Integrated GPUs: 15% of heap budget clamped to [128 MiB, 1024 MiB].
+static inline uint64_t tex_override_default_vram_budget(uint64_t heap_budget_bytes, bool integrated) {
+    if (!heap_budget_bytes) return integrated ? (256ull << 20) : (1024ull << 20);
+    uint64_t share = integrated ? (heap_budget_bytes * 15ull / 100ull) : (heap_budget_bytes / 4ull);
+    uint64_t lo = integrated ? (128ull << 20) : (256ull << 20);
+    uint64_t hi = integrated ? (1024ull << 20) : (4096ull << 20);
+    if (share < lo) return lo;
+    if (share > hi) return hi;
+    return share;
+}

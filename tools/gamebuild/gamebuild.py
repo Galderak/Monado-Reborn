@@ -548,6 +548,9 @@ def generate_modules(dump, resources, out, jobs, log):
                 '--simd', 'c',
                 '--patches', str(resources / 'games/patches.py'),
                 '--hle', str(resources / 'games/hle_symbols.txt')]
+        for peer in modules:
+            if peer['name'] != module['name']:
+                argv += ['--peer', f'{exefs / peer["name"]}:{peer["base"]}']
         log.write(f'\n=== generate {module["name"]} ===\n')
         log.flush()
         saved_argv, saved_stderr = sys.argv, sys.stderr

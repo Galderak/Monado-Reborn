@@ -19,7 +19,7 @@ from unicorn import arm64_const as A
 
 from analyze import eh_frame_functions
 from lifter import Insn, Lifter, Unsupported, bits, emit_asm_batch, hx, sext
-from nso import Nso, R_AARCH64_RELATIVE
+from nso import Nso, R_AARCH64_GLOB_DAT, R_AARCH64_JUMP_SLOT, R_AARCH64_RELATIVE
 from patchfmt import CallPatch, JumpTable, LocalOpPatch, PatchMismatch, SyncedOpPatch
 import flags  # noqa: E402  (function-local NZCV, from TotK Recomp)
 import regs  # noqa: E402  (function-local general registers, from TotK Recomp)
@@ -33,6 +33,47 @@ CALLEE_TRUST = os.environ.get('XCDE_CALLEE_TRUST', '1') != '0'
 # the game (rt_trust_fault) rather than letting callers run on with stale X19-X29 / SP.
 TRUST_BREAKERS = ('longjmp', '_longjmp', '__cxa_throw', '__cxa_rethrow', '_Unwind_RaiseException', '_Unwind_Resume',
                   '_Unwind_Resume_or_Rethrow', '_Unwind_ForcedUnwind')
+
+# [XCDE] Direct PLT resolution: bypasses LD64(GOT) + rt_dispatch(c) for hot pure-lifted SDK OS/sync/clock symbols
+# (never HLE-intercepted in runtime/) and replaces hot pure libc/no-op/math PLT stubs with native C.
+# XCDE_DIRECT_PLT=0 disables both for A/B testing or debugging.
+DIRECT_PLT = os.environ.get('XCDE_DIRECT_PLT', '1') != '0'
+DIRECT_PLT_EXPORTS = frozenset({
+    '_ZN2nn2os28IsMutexLockedByCurrentThreadEPKNS0_9MutexTypeE',
+    '_ZN2nn2os13GetSystemTickEv',
+    '_ZN2nn2os17ConvertToTimeSpanENS0_4TickE',
+    '_ZNK2nn2os6detail11TickManager17ConvertToTimeSpanENS0_4TickE',
+    '_ZNSt3__16chrono12steady_clock3nowEv',
+    '_ZN2nn2os11SignalEventEPNS0_9EventTypeE',
+    '_ZN2nn2os11YieldThreadEv',
+    '_ZN2nn2os6detail26ThreadManagerImplByHorizon11YieldThreadEv',
+    '_ZN2nn2os16GetCurrentThreadEv',
+})
+# Uncontended atomic fast-paths in runtime/cpu.h: sym -> (helper_name, slow_fallback_sym)
+FAST_MUTEX_STUBS = {
+    '_ZN2nn2os9LockMutexEPNS0_9MutexTypeE': ('rt_fast_lock_mutex', '_ZN2nn2os9LockMutexEPNS0_9MutexTypeE'),
+    '_ZN2nn2os11UnlockMutexEPNS0_9MutexTypeE': ('rt_fast_unlock_mutex', '_ZN2nn2os6detail36InternalCriticalSectionImplByHorizon5LeaveEv'),
+    '_ZN2nn2os6detail36InternalCriticalSectionImplByHorizon5EnterEv': ('rt_fast_cs_enter', '_ZN2nn2os6detail36InternalCriticalSectionImplByHorizon5EnterEv'),
+    '_ZN2nn2os6detail36InternalCriticalSectionImplByHorizon5LeaveEv': ('rt_fast_cs_leave', '_ZN2nn2os6detail36InternalCriticalSectionImplByHorizon5LeaveEv'),
+}
+# Pure native libc/no-op/math PLT stubs: sym -> (inline_stmt, fast_fp_only, is_noop)
+# The guest 'memcpy' is the SDK's forward-order copy, and mm_mtl containers rely on it for overlapping
+# shifts (vector erase: dest = src - element_size). Host memcpy may copy in any order: MinGW's corrupts
+# a 32-byte copy shifted by 16 (the last element is duplicated instead of the middle one), which made
+# SpawnManager's erase destroy the same entry twice (crash `no function at 71` on field entry).
+# memmove has the overlap-safe semantics the guest code was compiled against, so guest memcpy maps to it.
+NATIVE_PLT_STUBS = {
+    'strcmp': ('c->x[0] = (uint64_t)(uint32_t)strcmp((const char *)(uintptr_t)c->x[0], (const char *)(uintptr_t)c->x[1]);', False, False),
+    'strcpy': ('strcpy((char *)(uintptr_t)c->x[0], (const char *)(uintptr_t)c->x[1]);', False, False),
+    'memcpy': ('memmove((void *)(uintptr_t)c->x[0], (const void *)(uintptr_t)c->x[1], (size_t)c->x[2]);', False, False),
+    'memmove': ('memmove((void *)(uintptr_t)c->x[0], (const void *)(uintptr_t)c->x[1], (size_t)c->x[2]);', False, False),
+    'memset': ('memset((void *)(uintptr_t)c->x[0], (int)(uint8_t)c->x[1], (size_t)c->x[2]);', False, False),
+    'strlen': ('c->x[0] = (uint64_t)strlen((const char *)(uintptr_t)c->x[0]);', False, False),
+    '_ZN2nn2os14FlushDataCacheEPKvm': ('(void)0;', False, True),
+    'sinf': ('{ float _r = sinf(*(saf32 *)&c->v[0]); c->v[0] = 0; *(saf32 *)&c->v[0] = _r; }', True, False),
+    'cosf': ('{ float _r = cosf(*(saf32 *)&c->v[0]); c->v[0] = 0; *(saf32 *)&c->v[0] = _r; }', True, False),
+    'acosf': ('{ float _r = acosf(*(saf32 *)&c->v[0]); c->v[0] = 0; *(saf32 *)&c->v[0] = _r; }', True, False),
+}
 
 SCRATCH_MEM = 0x7300000000
 
@@ -51,6 +92,10 @@ def sanitize(sym):
 
 
 class Module:
+    plt_direct = {}
+    plt_native = {}
+    plt_mutex = {}
+
     def __init__(self, name, path, base, simd='asm'):
         self.name = name
         self.nso = Nso(path)
@@ -63,6 +108,45 @@ class Module:
         self.cache = {}
         self.stats = Counter()
         self.mu = None
+        self.plt_direct = {}   # plt_entry -> (target_addr, sym_name)
+        self.plt_native = {}   # plt_entry -> (sym_name, fallback_target_addr_or_None)
+        self.plt_mutex = {}    # plt_entry -> (helper_name, slow_target_addr)
+
+    def resolve_plts(self, entries, peer_exports, hle_names):
+        """Identify AArch64 PLT stubs (adrp x16; ldr x17,[x16,#off]; add x16,x16,#off; br x17) whose GOT
+        relocation targets a whitelisted pure-lifted export, fast mutex helper, or native libc/math/no-op stub."""
+        if not DIRECT_PLT:
+            return
+        got_syms = {}
+        for off, typ, sym_idx, _ in self.nso.relocs:
+            if typ in (R_AARCH64_JUMP_SLOT, R_AARCH64_GLOB_DAT) and sym_idx < len(self.nso.syms):
+                got_syms[self.base + off] = self.nso.syms[sym_idx][0]
+        for entry, (end, _, _) in entries.items():
+            if end - entry != 16:
+                continue
+            w0, w1, w2, w3 = (self.word(entry + 4 * k) for k in range(4))
+            if ((w0 & 0x9F00001F) != 0x90000010 or (w1 & 0xFFC003FF) != 0xF9400211
+                    or (w2 & 0xFFC003FF) != 0x91000210 or w3 != 0xD61F0220):
+                continue
+            imm = (((w0 >> 5) & 0x7FFFF) << 2) | ((w0 >> 29) & 3)
+            if imm & (1 << 20):
+                imm -= 1 << 21
+            page = (entry & ~0xFFF) + (imm << 12)
+            off = ((w1 >> 10) & 0xFFF) << 3
+            sym = got_syms.get(page + off)
+            if not sym or sym in hle_names:
+                continue
+            if sym in NATIVE_PLT_STUBS:
+                self.plt_native[entry] = (sym, peer_exports.get(sym))
+                self.stats['plt_native'] += 1
+            elif sym in FAST_MUTEX_STUBS:
+                helper, slow_sym = FAST_MUTEX_STUBS[sym]
+                if slow_sym in peer_exports:
+                    self.plt_mutex[entry] = (helper, peer_exports[slow_sym])
+                    self.stats['plt_mutex'] += 1
+            elif sym in DIRECT_PLT_EXPORTS and sym in peer_exports:
+                self.plt_direct[entry] = (peer_exports[sym], sym)
+                self.stats['plt_direct'] += 1
 
     def in_text(self, a):
         return self.lo <= a < self.hi and a % 4 == 0
@@ -439,7 +523,9 @@ class Module:
         for k, i in enumerate(own):
             if i is not None:
                 texts[i] += out[k] + '\n'
-        clean = {i for i, ins in enumerate(insns) if ins.kind in ('bl', 'blr') or regs.RELOAD in texts[i]}
+        clean = {i for i, ins in enumerate(insns)
+                 if regs.RELOAD in texts[i]
+                 or (ins.kind in ('bl', 'blr') and regs.SPILL in texts[i] and '#ifdef MONADO_FAST_FP' not in texts[i])}
         rp = regs.plan(texts, self.flow(insns, entry, end, tables), clean, REG_LOCALS,
                        regs.CALLEE_SAVED if CALLEE_TRUST else frozenset())
         res = [rp.resolve(i, line, rewrite=i not in call_patches) if i is not None else line
@@ -457,6 +543,35 @@ class Module:
         out = [f'void {fname(entry)}(Cpu *restrict c) {{']
         if entry in hle:
             out.append(f'    {sanitize(hle[entry])}(c);')
+            out.append('}')
+            return out
+        if entry in self.plt_native:
+            sym, fallback = self.plt_native[entry]
+            stmt, fast_fp_only, _ = NATIVE_PLT_STUBS[sym]
+            if fast_fp_only:
+                out.append('#ifdef MONADO_FAST_FP')
+                out.append(f'    {stmt} return;')
+                out.append('#else')
+                if fallback is not None:
+                    self._refs = {fallback}
+                    out.append(f'    __attribute__((musttail)) return {fname(fallback)}(c);')
+                else:
+                    out.append(f'    {stmt} return;')
+                out.append('#endif')
+            else:
+                out.append(f'    {stmt} return;')
+            out.append('}')
+            return out
+        if entry in self.plt_mutex:
+            helper, slow = self.plt_mutex[entry]
+            self._refs = {slow}
+            out.append(f'    {helper}(c, {fname(slow)});')
+            out.append('}')
+            return out
+        if entry in self.plt_direct:
+            tgt, _ = self.plt_direct[entry]
+            self._refs = {tgt}
+            out.append(f'    __attribute__((musttail)) return {fname(tgt)}(c);')
             out.append('}')
             return out
         out.append(f'    FN_ENTER({hx(entry)});')
@@ -479,6 +594,10 @@ class Module:
         def jump(t, i=None):
             if entry <= t < end:
                 return f'goto L_{t:x};'
+            if t in self.plt_direct:
+                t = self.plt_direct[t][0]
+                refs.add(t)
+                return f'{publish(i)}{SP}__attribute__((musttail)) return {fname(t)}(c);'
             if not self.in_text(t):
                 return f'{publish(i)}{SP}c->pc = {hx(t)}; __attribute__((musttail)) return rt_dispatch(c);'
             refs.add(t)
@@ -567,6 +686,8 @@ class Module:
             if a in PATCHES and not isinstance(PATCHES[a], JumpTable):
                 flush()
                 code = PATCHES[a].apply(self, a)
+                for _m in re.finditer(r'\bf_([0-9a-f]+)\(', code):
+                    refs.add(int(_m.group(1), 16))
                 if i in synced_ops:
                     patch = synced_ops[i]
                     helper = f'{SP}{code}{RL}'
@@ -604,7 +725,30 @@ class Module:
                 out.append(f'    if ({rewritten.get(i, ins.cond)}) {{ {jump(ins.target, i)} }}')
             elif k == 'bl':
                 t = ins.target
-                if self.in_text(t):
+                if t in self.plt_native:
+                    sym, fallback = self.plt_native[t]
+                    stmt, fast_fp_only, is_noop = NATIVE_PLT_STUBS[sym]
+                    if is_noop:
+                        out.append(f'    c->x[30] = {hx(a + 4)}; /* {sym} */')
+                    elif fast_fp_only:
+                        out.append('#ifdef MONADO_FAST_FP')
+                        out.append(f'    c->x[30] = {hx(a + 4)}; {stmt}')
+                        out.append('#else')
+                        fb = fallback if fallback is not None else t
+                        refs.add(fb)
+                        out.append(f'    c->x[30] = {hx(a + 4)}; {SP}{fname(fb)}(c);{RC}')
+                        out.append('#endif')
+                    else:
+                        out.append(f'    c->x[30] = {hx(a + 4)}; {stmt}')
+                elif t in self.plt_mutex:
+                    # Keep fast-mutex out-of-line in the PLT stub so callers' CFG / PGO hashes stay intact.
+                    refs.add(t)
+                    out.append(f'    c->x[30] = {hx(a + 4)}; {SP}{fname(t)}(c);{RC}')
+                elif t in self.plt_direct:
+                    t = self.plt_direct[t][0]
+                    refs.add(t)
+                    out.append(f'    c->x[30] = {hx(a + 4)}; {SP}{fname(t)}(c);{RC}')
+                elif self.in_text(t):
                     refs.add(t)
                     out.append(f'    c->x[30] = {hx(a + 4)}; {SP}{fname(t)}(c);{RC}')
                 else:
@@ -697,6 +841,8 @@ def main(argv=None):
     ap.add_argument('--big-fn', type=int, default=100000)  # bytes of C from which a function gets its own file
     ap.add_argument('--limit', type=int, default=0)
     ap.add_argument('--patches')  # [XCDE] games/<id>/patches.py
+    ap.add_argument('--peer', action='append', default=[],
+                    help='peer NSO for direct PLT resolution: <nso_path>:<base_hex>')
     ap.add_argument('--simd', choices=('asm', 'c'),
                     default='asm' if platform.machine().lower() in ('arm64', 'aarch64') else 'c')
     args = ap.parse_args(argv)
@@ -710,10 +856,11 @@ def main(argv=None):
             patch.resolve(m, addr)
     starts = m.boundaries()
     hle = {}
+    hle_names = set()
     if args.hle and os.path.exists(args.hle):
-        want = {l.strip() for l in open(args.hle) if l.strip() and not l.startswith('#')}
+        hle_names = {l.strip() for l in open(args.hle) if l.strip() and not l.startswith('#')}
         for name, info, shndx, value, size in m.nso.syms:
-            if shndx and name in want:
+            if shndx and name in hle_names:
                 hle[args.base + value] = name
     m.trust_breakers = {args.base + value: name for name, info, shndx, value, size in m.nso.syms
                         if shndx and name in TRUST_BREAKERS}
@@ -765,6 +912,18 @@ def main(argv=None):
         end = order[i + 1] if i + 1 < len(order) else m.hi
         labels, ext, tables = scanned[(a, end)]
         entries[a] = (end, labels, tables)
+    peer_exports = {}
+    for name, info, shndx, value, size in m.nso.syms:
+        if shndx and (info & 0xF) == 2 and name:
+            peer_exports[name] = args.base + value
+    for spec in args.peer:
+        p_path, p_base = spec.rsplit(':', 1)
+        p_nso = Nso(p_path)
+        pb = int(p_base, 0)
+        for name, info, shndx, value, size in p_nso.syms:
+            if shndx and (info & 0xF) == 2 and name and name not in peer_exports:
+                peer_exports[name] = pb + value
+    m.resolve_plts(entries, peer_exports, hle_names)
     print(f'{args.name}: {len(starts)} boundaries, {len(entries)} functions, {rounds} rounds, {dict(m.stats)}, '
           f'{time.time() - t0:.0f}s', file=sys.stderr)
 

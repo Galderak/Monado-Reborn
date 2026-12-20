@@ -672,13 +672,8 @@ def _prefix(helper, returns=False):
     return emit
 
 
-def _speech_compose(gen, addr):
-    return ('{ extern void xcde_speech_interpolate(Cpu *c); xcde_speech_interpolate(c); } '
-            'if (c->x[19] == 0) { goto L_7000754fec; }')
-
-
-PATCHES[0x7000754ef8] = Patch(0xb40007b3, _speech_compose, 'T-SPEECH-FPS',
-                              'interpolate the NPC speech opening transform before parent composition')
+# T-SPEECH-FPS: xcde_speech_interpolate_node is now invoked directly inside
+# xcde_ui_layout_eval (PATCHES[0x7000754b30]) before parent composition.
 
 
 def _after(helper):
@@ -750,6 +745,12 @@ PATCHES[0x70000c0830] = Patch(0xd10143ff, _prefix('xcde_overflow_stash_add_gem',
                               'sub sp, sp, #0x50 - stash overflow gems in f_70000c0830')
 PATCHES[0x70000c1ef0] = Patch(0xf81c0ff7, _prefix('xcde_overflow_stash_add_cylinder', returns=True), 'GH-379',
                               'str x23, [sp, #-0x40]! - stash overflow crafted cylinders in f_70000c1ef0')
+PATCHES[0x70000c20b0] = Patch(0xf81e0ff3, _prefix('xcde_overflow_stash_add_crafted_gem', returns=True), 'GH-428',
+                              'str x19, [sp, #-0x20]! - stash overflow crafted gems in f_70000c20b0')
+PATCHES[0x7000173c30] = Patch(0xd10143ff, _prefix('xcde_overflow_stash_is_category_full', returns=True), 'GH-428',
+                              'sub sp, sp, #0x50 - allow enemy chest loot UI pickup into overflow stash')
+PATCHES[0x70000be184] = Patch(0xa9447bfd, _prefix('xcde_overflow_stash_on_consume_handle_done'), 'GH-428',
+                              'ldp x29, x30, [sp, #0x40] - refill freed slot before inventory/shop UI rebuilds')
 
 # GH-303: party-pair affinity delta (w3), after the game validates both character IDs and the pair.
 # Replace mov w24, w3; the native add, 0..5000 clamp, save update and skill-link events all remain.
@@ -769,6 +770,229 @@ def _cheats_party_affinity(gen, addr):
 
 PATCHES[0x70000b63cc] = LocalOpPatch(0x2a0303f8, _cheats_party_affinity, 'GH-303',
                                      'scale only positive party affinity gains before the native add')
+
+
+# GH-392 (runtime/hle/cheats_options.c): more opt-in reward cheats. Every hook scales a positive gain (or rewrites a
+# value) where the game computes it and leaves the native caps, saves, events and notices in place. The helpers are
+# value-only, so the patched functions keep their register locals.
+def _checked(context, req):
+    def check(gen):
+        for site, expected in context.items():
+            if gen.word(site) != expected:
+                raise ValueError(f'{site:#x}: {req} native context changed')
+    return check
+
+
+# Affinity coins (main story only). f_70000ba860 (the EXP/AP/SP award) grants one coin per level a character gains
+# above its highest level so far: w8 = new levels, w9 = coins at +0x28, then the native 999 clamp and the notice value
+# (new - old). f_70000b9680 (the script's "add coins to every character") keeps its amount in w19 for the add, the 999
+# clamp and the notice.
+CHEATS_AFFINITY_COIN_CONTEXT = {
+    0x70000baac4: 0x6b090108,  # subs w8, w8, w9: levels above the highest so far
+    0x70000baac8: 0x5400012d,  # b.le: no new levels, no coins
+    0x70000baacc: 0xb9402ac9,  # ldr w9, [x22, #0x28]: current coins
+    0x70000baad4: 0x710f9d1f,  # cmp w8, #999
+    0x70000baae0: 0xb9002ac8,  # str w8, [x22, #0x28]
+    0x70000b96f0: 0xb9402808,  # ldr w8, [x0, #0x28]: current coins (script add)
+    0x70000b96f4: 0x0b130108,  # add w8, w8, w19
+    0x70000b96f8: 0x710f9d1f,  # cmp w8, #999
+}
+_affinity_coin_context = _checked(CHEATS_AFFINITY_COIN_CONTEXT, 'GH-392 affinity coin')
+
+
+def _cheats_affinity_coin_levelup(gen, addr):
+    _affinity_coin_context(gen)
+    return ('{ extern uint32_t xcde_cheats_affinity_coins(uint32_t); '
+            'c->x[8] = (uint32_t)((uint32_t)c->x[9] + xcde_cheats_affinity_coins((uint32_t)c->x[8])); }')
+
+
+def _cheats_affinity_coin_script(gen, addr):
+    _affinity_coin_context(gen)
+    return ('{ extern uint32_t xcde_cheats_affinity_coins(uint32_t); '
+            'c->x[19] = xcde_cheats_affinity_coins((uint32_t)c->x[1]); }')
+
+
+PATCHES[0x70000baad0] = LocalOpPatch(0x0b080128, _cheats_affinity_coin_levelup, 'GH-392',
+                                     'add w8, w9, w8 - scale the level-up affinity coins before the native 999 clamp')
+PATCHES[0x70000b96a4] = LocalOpPatch(0x2a0103f3, _cheats_affinity_coin_script, 'GH-392',
+                                     'mov w19, w1 - scale scripted affinity coin gains (all characters)')
+
+# Future Connected Arts Coins: f_70000bc900(root, amount, notify) only runs with the Future Connected bit set. It adds
+# w19 to save+0x6c4 with the native 99 clamp (losses take the other branch) and posts MsgAddArtsCoin with w19.
+CHEATS_ARTS_COIN_CONTEXT = {
+    0x70000bc930: 0x36180408,  # tbz w8, #3: Future Connected only
+    0x70000bc940: 0x7100067f,  # cmp w19, #1: gains only
+    0x70000bc94c: 0x0b130108,  # add w8, w8, w19
+    0x70000bc950: 0x71018d1f,  # cmp w8, #99
+}
+
+
+def _cheats_arts_coin(gen, addr):
+    _checked(CHEATS_ARTS_COIN_CONTEXT, 'GH-392 arts coin')(gen)
+    return ('{ extern uint32_t xcde_cheats_arts_coins(uint32_t); '
+            'c->x[19] = xcde_cheats_arts_coins((uint32_t)c->x[1]); }')
+
+
+PATCHES[0x70000bc924] = LocalOpPatch(0x2a0103f3, _cheats_arts_coin, 'GH-392',
+                                     'mov w19, w1 - scale Future Connected Arts Coin gains before the native 99 clamp')
+
+# Collection points (the blue orbs, Litemlist/valpoplist objects): f_700011cc20 compares the 3D squared distance to
+# the player with 2.3^2 (rodata 0x70009d3abc) before f_700011cde0 adds the picked item with f_70000afaf0(root, item,
+# count 1, notify...). The native add clamps the stack at 99.
+CHEATS_COLLECT_CONTEXT = {
+    0x700011cdc8: 0x2e20d400,  # faddp: squared distance
+    0x700011cdcc: 0x1e212000,  # fcmp s0, s1
+    0x700011cdd0: 0x1a9f87e0,  # cset w0, ls: in range
+    0x700011cdf8: 0x79410a61,  # ldrh w1, [x19, #0x84]: picked item
+    0x700011ce10: 0x97fe4b38,  # bl f_70000afaf0: native add item by id
+}
+_collect_context = _checked(CHEATS_COLLECT_CONTEXT, 'GH-392 collection point')
+
+
+def _cheats_collect_range(gen, addr):
+    _collect_context(gen)
+    return (_plain(gen, addr) + ' { extern uint32_t xcde_cheats_collect_radius_sq(uint32_t); '
+            'c->v[1] = xcde_cheats_collect_radius_sq((uint32_t)c->v[1]); }')
+
+
+def _cheats_collect_count(gen, addr):
+    _collect_context(gen)
+    return '{ extern uint32_t xcde_cheats_collectibles(void); c->x[2] = xcde_cheats_collectibles(); }'
+
+
+PATCHES[0x700011cdc4] = LocalOpPatch(0xbd4abd01, _cheats_collect_range, 'GH-392',
+                                     'ldr s1, [x8, #0xabc] - optional collection point pickup radius')
+PATCHES[0x700011ce00] = LocalOpPatch(0x320003e2, _cheats_collect_count, 'GH-392',
+                                     'mov w2, #1 - optional items per collection point pickup')
+
+# Enemy chest materials: f_70000c8750 puts up to two rolled materials (type 11) straight into the bag. Both slot
+# paths end in strh w8, [x0] with w8 = old count + 1 (new stack: 1; a stack reaching 99 stores 99 and skips the
+# first one). Scaling the + 1 there keeps the GH-348 quest roll hooks, the RNG and the native 99 clamp.
+CHEATS_MATERIAL_CONTEXT = {
+    0x70000c8828: 0x52800161,  # mov w1, #11: material bag table
+    0x70000c8850: 0x11000508,  # add w8, w8, #1
+    0x70000c8920: 0x52800161,  # mov w1, #11
+    0x70000c8948: 0x11000508,  # add w8, w8, #1
+}
+
+
+def _cheats_material(gen, addr):
+    _checked(CHEATS_MATERIAL_CONTEXT, 'GH-392 enemy material')(gen)
+    return ('{ extern uint32_t xcde_cheats_material_count(uint32_t); '
+            'c->x[8] = xcde_cheats_material_count((uint32_t)c->x[8]); '
+            'ST16(c->x[0], (uint32_t)c->x[8]); }')
+
+
+for _site in (0x70000c88a0, 0x70000c8980):
+    PATCHES[_site] = LocalOpPatch(0x79000008, _cheats_material, 'GH-392',
+                                  'strh w8, [x0] - optional enemy chest material count')
+
+# Enemy chest tier: f_70000c7d00 rolls 0 (no chest), 1 bronze, 2 silver or 3 gold for a defeated enemy. The optional
+# forced tier only replaces a rolled chest; enemies that drop nothing still drop nothing.
+CHEATS_CHEST_TIER_CONTEXT = {
+    0x70003fb16c: 0x34000220,  # cbz w0: no chest
+    0x70003fb178: 0xb90003e0,  # str w0, [sp]: chest rank in the spawn params
+}
+
+
+def _cheats_chest_tier(gen, addr):
+    _checked(CHEATS_CHEST_TIER_CONTEXT, 'GH-392 chest tier')(gen)
+    return ('{ extern uint32_t xcde_cheats_chest_tier(uint32_t); '
+            + _native_call(gen, addr, 0x70000c7d00) +
+            'c->x[0] = xcde_cheats_chest_tier((uint32_t)c->x[0]); }')
+
+
+PATCHES[0x70003fb168] = CallPatch(0x97f332e6, _cheats_chest_tier, 'GH-392',
+                                  'bl f_70000c7d00 - optional forced silver/gold enemy chest')
+
+# GH-223 (runtime/hle/cheats_options.c): the rest of the #392/#223 cheat request that GH-392 did not cover.
+# Valuables are item type 12 (ITM_valuablelist, 240 rows). They are granted through the generic add-item-by-id
+# f_70000afaf0, whose stackable branch (types 10..13: collectibles, materials, valuables, arts books) is reached
+# at 0x70000afc9c with the looked-up type in w25 and the requested count in w23; the guest caps the stack at 99
+# right after. Scaling the count there by type keeps the GH-392 hooks (collection points, enemy-chest materials)
+# single-applied and leaves arts books native.
+CHEATS_VALUABLE_CONTEXT = {
+    0x70000afc48: 0x540002a0,  # b.eq stackable branch (type mask 0x208 miss)
+    0x70000afcb0: 0x97ffa9f4,  # bl f_700009a480: find bag slot by type+id
+    0x70000afcb4: 0xb40004e0,  # cbz x0: no slot
+}
+
+
+def _cheats_valuables(gen, addr):
+    _checked(CHEATS_VALUABLE_CONTEXT, 'GH-223 valuable')(gen)
+    return (_plain(gen, addr) + ' { extern uint32_t xcde_cheats_valuables_count(uint32_t, uint32_t); '
+            'c->x[23] = xcde_cheats_valuables_count((uint32_t)c->x[25], (uint32_t)c->x[23]); }')
+
+
+PATCHES[0x70000afc9c] = LocalOpPatch(0xaa1a03e0, _cheats_valuables, 'GH-223',
+                                     'mov x0, x26 - optional valuables (item type 12) count in the generic add item')
+
+# Time Attack (trial) Noponstones: the result sequence (f_70003df6e0) computes this run's award in w21 from the
+# trial_reward RankNNC columns (through f_70001a05a0, plus a rank-3/4 bonus on a dice roll), then adds it to the
+# stored balance through f_70001a0f00/f_70001a0f30 with the native 999999999 cap. The three paths merge at
+# 0x70003df4f8, right before that add, so scaling w21 there applies the multiplier exactly once (the result
+# screen, the balance and the stage-record compare all see the scaled award).
+CHEATS_NOPONSTONE_CONTEXT = {
+    0x70003df4ec: 0x0b150015,  # add w21, w0, w21: bonus NC included
+    0x70003df4f4: 0x2a1603f7,  # mov w23, w22: no-bonus path flag
+    0x70003df4fc: 0x97f70681,  # bl f_70001a0f00: get noponja_num (stone balance)
+}
+
+
+def _cheats_noponstones(gen, addr):
+    _checked(CHEATS_NOPONSTONE_CONTEXT, 'GH-223 noponstone')(gen)
+    return (_plain(gen, addr) + ' { extern uint32_t xcde_cheats_noponstones(uint32_t); '
+            'c->x[21] = xcde_cheats_noponstones((uint32_t)c->x[21]); }')
+
+
+PATCHES[0x70003df4f8] = LocalOpPatch(0x910003e0, _cheats_noponstones, 'GH-223',
+                                     'mov x0, sp - optional Time Attack Noponstone award before the balance add')
+
+# GH-401 (runtime/hle/cheats_options.c): a mined crystal deposit (GimmickMapMineUpdater entry) is restored by its
+# per-entry update f_7000122a40, which counts the float timer at entry+0x50 down by dt and re-shows the deposit
+# (and refreshes the examine prompt) at zero; on a mine the timer is set to 1.0s. Replacing the subtract with
+# the helper expires any positive remainder at once when the cheat is on, so deposits can be mined again with
+# no cooldown; the mining action itself and the depleted/reset_time path are unchanged.
+CHEATS_MINE_CONTEXT = {
+    0x7000122a44: 0xbd400900,  # ldr s0, [x8, #8]: frame dt
+    0x7000122a48: 0xbd405001,  # ldr s1, [x0, #0x50]: cooldown timer
+    0x7000122a50: 0x1e202008,  # fcmp s0, #0.0
+    0x7000122a54: 0xbd005000,  # str s0, [x0, #0x50]
+}
+
+
+def _cheats_mine_timer(gen, addr):
+    _checked(CHEATS_MINE_CONTEXT, 'GH-401 crystal deposit cooldown')(gen)
+    return ('{ extern uint32_t xcde_cheats_mine_timer(uint32_t, uint32_t); '
+            'c->v[0] = xcde_cheats_mine_timer((uint32_t)c->v[1], (uint32_t)c->v[0]); }')
+
+
+PATCHES[0x7000122a4c] = LocalOpPatch(0x1e203820, _cheats_mine_timer, 'GH-401',
+                                     'fsub s0, s1, s0 - optional crystal deposit cooldown expiry')
+
+# GH-402 (runtime/hle/party.c): the climb speed values the state stores and passes to f_700045e140 only size
+# its velocity-approach headroom and animation vector -- scaling them pushes the character into the vine
+# without speeding the climb. The velocity the dispatcher sweep integrates instead comes from the helper's
+# final velocity magnitude s2 at the convergence 0x700045efc8 (2 * clamped input factor; 2.0 while
+# climbing): the fmul at 0x700045eff0 applies it to the unit direction and the result is stored to the
+# slot-2 component velocity (+0x130). Scaling s2 when the caller is the climb state update (identified in
+# the helper by the saved return address) speeds the climb proportionally, both directions. The horizontal
+# run-speed multiply in f_70004463b0 never applies to climbing.
+CHEATS_CLIMB_VEL_CONTEXT = {
+    0x700045efc4: 0x1e292922,  # fadd s2, s9, s9: velocity magnitude = 2 * factor (fallthrough path)
+    0x700045efcc: 0x4eb21e43,  # mov v3.16b, v18.16b: unit direction
+    0x700045efd0: 0xb9400a89,  # ldr w9, [x20, #8]
+}
+
+
+def _cheats_climb_vel(gen, addr):
+    _checked(CHEATS_CLIMB_VEL_CONTEXT, 'GH-402 climb velocity')(gen)
+    return ('{ extern void xcde_climb_scale_vel(Cpu *c); '
+            'c->x[22] = (uint64_t)((uint32_t)(((sa32 *)&c->v[18])[2])); xcde_climb_scale_vel(c); }')
+
+
+PATCHES[0x700045efc8] = LocalOpPatch(0x0e143e56, _cheats_climb_vel, 'GH-402',
+                                     'mov w22, v18.s[2] - optional climbing velocity magnitude scale')
 
 # LINUX-072 (runtime/hle/cheats_combat.c): scale positive native event-9 HP loss once, after the native source/target
 # lookup. Normal and linked damage dispatch keep their own immunity / presentation.
@@ -989,6 +1213,14 @@ def _system_options_sound(gen, addr):
             'else { ' + native + '} }')
 
 
+def _system_lifecycle_sync(gen, addr, target):
+    # After the native open/close timeline play (resume/suspend of the System sequence), mirror it onto the
+    # cloned Exit row in the same call: the parent System update is suspended while a child (Load, ...) is
+    # on top, so the cloned row would otherwise never hide behind the child's panel.
+    return ('{ ' + _native_call(gen, addr, target) +
+            'extern void xcde_system_exit_lifecycle_sync(Cpu *c); xcde_system_exit_lifecycle_sync(c); }')
+
+
 def _system_dialog(gen, addr):
     return ('{ extern void xcde_system_exit_dialog(Cpu *c); '
             'xcde_system_exit_dialog(c); ' + _native_call(gen, addr, 0x7000331840) + '}')
@@ -1001,6 +1233,8 @@ SYSTEM_EXIT_PATCHES = {
     0x7000294070: (0xd10103ff, _prefix('xcde_system_exit_help', True), 'native help setter; authored Exit help only on the seventh row'),
     0x7000294680: (0xb9402808, _prefix('xcde_system_exit_selected', True), 'native selected row getter; accept verified seventh row'),
     0x70003b59cc: (0x97fb7abd, _system_move, 'native System cursor move; sync physical rows when ListCursor scrolls'),
+    0x70003b5308: (0x97fb7c0a, lambda gen, addr: _system_lifecycle_sync(gen, addr, 0x7000294330), 'native System suspend close; mirror cloned Exit row so it hides with the original rows behind a child panel'),
+    0x70003b5290: (0x97fb7bfc, lambda gen, addr: _system_lifecycle_sync(gen, addr, 0x7000294280), 'native System resume open; mirror cloned Exit row so it re-enters with the original rows'),
     0x70003b5a18: (0x97fb7b1a, _system_action, 'confirmed System selection; route Exit through native Title Screen confirmation'),
     0x70003b5a48: (0x97fb7b0e, _system_action, 'native System action validation; temporary Exit action alias'),
     0x70003b5aac: (0x97fb7af5, _system_action, 'native System dispatch; retain original Title Screen enabled check'),
@@ -1384,8 +1618,10 @@ QUICKSTEP_PATCHES = {
 for _site, (_word, _emit, _note) in QUICKSTEP_PATCHES.items():
     PATCHES[_site] = Patch(_word, _emit, 'LINUX-040', _note)
 
-# GitHub #379: compose overflow-stash auto-refill trigger onto item destruction (0x700009bbd0).
+# GitHub #379 / #428: compose overflow-stash auto-refill triggers onto item destruction
+# (0x700009bbd0) and pointer-based item consume/discard (0x70000bdf40).
 _STASH_DESTROY_BASE = PATCHES[0x700009bbd0].emit
+_STASH_CONSUME_BASE = PATCHES[0x70000bdf40].emit
 
 
 def _stash_destroy(gen, addr):
@@ -1393,8 +1629,15 @@ def _stash_destroy(gen, addr):
             'xcde_overflow_stash_on_destroy(c); } ' + _STASH_DESTROY_BASE(gen, addr))
 
 
+def _stash_consume(gen, addr):
+    return ('{ extern void xcde_overflow_stash_on_consume_ptr(Cpu *c); '
+            'xcde_overflow_stash_on_consume_ptr(c); } ' + _STASH_CONSUME_BASE(gen, addr))
+
+
 PATCHES[0x700009bbd0] = Patch(0xb40001e1, _stash_destroy, 'GH-379',
                               'cbz x1, +0x3c - trigger overflow stash auto-refill on item destroy')
+PATCHES[0x70000bdf40] = Patch(0xd100c3ff, _stash_consume, 'GH-428',
+                              'sub sp, sp, #0x30 - trigger overflow stash auto-refill on item consume/discard')
 
 
 # [XCDE] LINUX-039: native payloads remain unchanged; optional character-slot
@@ -1661,6 +1904,116 @@ PATCHES[0x700077d710] = Patch(
     lambda gen, addr: '{ extern void xcde_anim_eval_quat(Cpu *c); xcde_anim_eval_quat(c); return; }',
     'PERF', 'native cubic quat keyframe eval + normalize (f_700077d710)',
 )
+PATCHES[0x700079b530] = Patch(
+    0xd101c3ff,
+    lambda gen, addr: '{ extern void xcde_inflate_fast(Cpu *c); xcde_inflate_fast(c); return; }',
+    'PERF', 'native zlib inflate_fast (f_700079b530)',
+)
+PATCHES[0x700079ae50] = Patch(
+    0xd3507c08,
+    lambda gen, addr: '{ extern void xcde_adler32(Cpu *c); xcde_adler32(c); return; }',
+    'PERF', 'native zlib adler32 (f_700079ae50)',
+)
+PATCHES[0x700079a7b0] = Patch(
+    0xd10243ff,
+    lambda gen, addr: '{ extern void xcde_inflate_table(Cpu *c); xcde_inflate_table(c); return; }',
+    'PERF', 'native zlib inflate_table (f_700079a7b0)',
+)
+PATCHES[0x7000754b30] = Patch(
+    0xd10203ff,
+    lambda gen, addr: '{ extern void xcde_ui_layout_eval(Cpu *c); xcde_ui_layout_eval(c); return; }',
+    'PERF', 'native UI layout animation evaluator + T-SPEECH-FPS (f_7000754b30)',
+)
+PATCHES[0x700075f000] = Patch(
+    0xd10483ff,
+    lambda gen, addr: '{ extern void xcde_ui_update_panel(Cpu *c); xcde_ui_update_panel(c); return; }',
+    'PERF', 'native UI panel update (f_700075f000)',
+)
+PATCHES[0x700074f580] = Patch(
+    0xf81c0ff7,
+    lambda gen, addr: '{ extern void xcde_ui_eval_cmds(Cpu *c); xcde_ui_eval_cmds(c); return; }',
+    'PERF', 'native UI command stream evaluator (f_700074f580)',
+)
+PATCHES[0x700074e310] = Patch(
+    0x79c02049,
+    lambda gen, addr: '{ extern void xcde_ui_aabb_update(Cpu *c); xcde_ui_aabb_update(c); return; }',
+    'PERF', 'native UI 2D quad AABB update (f_700074e310)',
+)
+PATCHES[0x700074d2c0] = Patch(
+    0xf81d0ff5,
+    lambda gen, addr: '{ extern void xcde_ui_sync_state(Cpu *c); xcde_ui_sync_state(c); return; }',
+    'PERF', 'native UI state sync (f_700074d2c0)',
+)
+PATCHES[0x700074eb10] = Patch(
+    0xa9be4ff4,
+    lambda gen, addr: '{ extern void xcde_ui_sync_anim(Cpu *c); xcde_ui_sync_anim(c); return; }',
+    'PERF', 'native UI anim sync (f_700074eb10)',
+)
+PATCHES[0x700075e480] = Patch(
+    0xf81d0ff5,
+    lambda gen, addr: '{ extern void xcde_ui_pre_update(Cpu *c); xcde_ui_pre_update(c); return; }',
+    'PERF', 'native UI panel pre-update (f_700075e480)',
+)
+PATCHES[0x700075e660] = Patch(
+    0xa9ba6ffc,
+    lambda gen, addr: '{ extern void xcde_ui_update_children(Cpu *c); xcde_ui_update_children(c); return; }',
+    'PERF', 'native UI panel child dispatch (f_700075e660)',
+)
+PATCHES[0x7000757b60] = Patch(
+    0xd10283ff,
+    lambda gen, addr: '{ extern void xcde_ui_update_image(Cpu *c); xcde_ui_update_image(c); return; }',
+    'PERF', 'native UI image/part update (f_7000757b60)',
+)
+PATCHES[0x700074dfe0] = Patch(
+    0xd10283ff,
+    lambda gen, addr: '{ extern void xcde_ui_update_node(Cpu *c); xcde_ui_update_node(c); return; }',
+    'PERF', 'native UI base node update (f_700074dfe0)',
+)
+PATCHES[0x7000758470] = Patch(
+    0xf81e0ff3,
+    lambda gen, addr: '{ extern void xcde_ui_cleanup_swap(Cpu *c); xcde_ui_cleanup_swap(c); return; }',
+    'PERF', 'native UI resource swap/cleanup (f_7000758470)',
+)
+PATCHES[0x700074f640] = Patch(
+    0x3942b408,
+    lambda gen, addr: '{ extern void xcde_ui_get_dt(Cpu *c); xcde_ui_get_dt(c); return; }',
+    'PERF', 'native UI delta-time getter (f_700074f640)',
+)
+PATCHES[0x70007558f0] = Patch(
+    0xd101c3ff,
+    lambda gen, addr: '{ extern void xcde_ui_flush_queue(Cpu *c); xcde_ui_flush_queue(c); return; }',
+    'PERF', 'native UI action queue flush (f_70007558f0)',
+)
+PATCHES[0x700075f780] = Patch(
+    0xf81a0ffb,
+    lambda gen, addr: '{ extern void xcde_ui_prune_children(Cpu *c); xcde_ui_prune_children(c); return; }',
+    'PERF', 'native UI dynamic child prune/promote (f_700075f780)',
+)
+PATCHES[0x70007573c0] = Patch(
+    0xf81d0ff5,
+    lambda gen, addr: '{ extern void xcde_ui_image_pre_update(Cpu *c); xcde_ui_image_pre_update(c); return; }',
+    'PERF', 'native UI image pre-update (f_70007573c0)',
+)
+PATCHES[0x70007576c0] = Patch(
+    0xd10243ff,
+    lambda gen, addr: '{ extern void xcde_ui_build_affine(Cpu *c); xcde_ui_build_affine(c); return; }',
+    'PERF', 'native UI 2D affine builder (f_70007576c0)',
+)
+PATCHES[0x700075f390] = Patch(
+    0x3942b808,
+    lambda gen, addr: '{ extern void xcde_ui_draw_panel(Cpu *c); xcde_ui_draw_panel(c); return; }',
+    'PERF', 'native UI panel draw/submit (f_700075f390)',
+)
+PATCHES[0x700075fc90] = Patch(
+    0xd101c3ff,
+    lambda gen, addr: '{ extern void xcde_ui_render_children(Cpu *c); xcde_ui_render_children(c); return; }',
+    'PERF', 'native UI child render loop (f_700075fc90)',
+)
+PATCHES[0x7000030500] = Patch(
+    0xf9402808,
+    lambda gen, addr: '{ extern void xcde_scene_dispatch_list(Cpu *c); xcde_scene_dispatch_list(c); return; }',
+    'PERF', 'native scene render-pass dispatch list (f_7000030500)',
+)
 
 
 # The fully visible forward cell can replay packed output at the native loop
@@ -1723,3 +2076,88 @@ PATCHES[0x7000536240] = Patch(0xb9052e7f, _hook_then_original('xcde_dpad_field_c
                               'f_7000535f90 cleanup: disarm uncomitted Change Time redirect')
 PATCHES[0x7000334940] = Patch(0xa9bd57f6, _dpad_redirect_main_menu, 'GH-375',
                               'f_7000334940 entry: redirect committed Change Time shortcut directly to f_70003c1610')
+
+
+# GH-391: the GM_MEM_BDAT pool (f_700014dc60) is a fixed 12 MiB carved from the
+# large game pool. Localized BDAT mods for 2.0.0 overflow it and the game asserts
+# `pBdat != 0L` after the first battle. Their exefs IPS patch grows it to 16 MiB;
+# exefs patches can't apply to recompiled code, so do the same here for everyone.
+def _bdat_pool_size(gen, addr):
+    if gen.lift(addr).kind != 'op':
+        raise ValueError('GM_MEM_BDAT size hook requires its plain mov')
+    return 'c->x[1] = 0x1000000u;'
+
+
+PATCHES[0x700014de28] = LocalOpPatch(0x320a07e1, _bdat_pool_size, 'GH-391',
+                                     'GM_MEM_BDAT pool size 12 MiB -> 16 MiB (localization mods)')
+
+# Live text-language swap (runtime/hle/textswap.c): the layout text setter is
+# called with direct BLs by menu/dialogue code, which recompilation turns into
+# direct C calls that hle_override's dispatch interception never sees, so sync-
+# hook its entry instead. The helper records the label and, with the swap latch
+# on, points x2 at the paired string from the second language's BDAT tables.
+PATCHES[0x70001b4570] = SyncedOpPatch(0xf81d0ff5, 'textswap_setter_enter', 'T-TEXTSWAP',
+                                      'f_70001b4570 entry: live text swap capture/substitute')
+PATCHES[0x70001b45e0] = SyncedOpPatch(0xf81d0ff5, 'textswap_setter2_enter', 'T-TEXTSWAP',
+                                      'f_70001b45e0 entry: live text swap capture (overload)')
+# Final sinks: paths that bypass both wrappers (e.g. the system menu's list
+# widgets) still converge here, keyed by the text part object.
+# f_700057baa0 is not hooked: its x1 is a BDAT table pointer on the c160 path
+# (only a char* on the c2a0 path), and bb60 below covers every path.
+PATCHES[0x700057c210] = SyncedOpPatch(0xf81d0ff5, 'textswap_final_plain_enter', 'T-TEXTSWAP',
+                                      'f_700057c210 entry: live text swap final capture/substitute')
+PATCHES[0x700057bb60] = SyncedOpPatch(0xd10243ff, 'textswap_bb60_enter', 'T-TEXTSWAP',
+                                      'f_700057bb60 entry: live text swap final sink (dialogue path)')
+PATCHES[0x700057be50] = SyncedOpPatch(0xa9bc5ff8, 'textswap_final_struct_enter', 'T-TEXTSWAP',
+                                      'f_700057be50 entry: live text swap final capture/substitute')
+PATCHES[0x700057d000] = SyncedOpPatch(0xf81b0ff9, 'textswap_final_struct_enter', 'T-TEXTSWAP',
+                                      'f_700057d000 entry: live text swap final capture/substitute')
+PATCHES[0x700057bf20] = SyncedOpPatch(0xd10203ff, 'textswap_bf20_enter', 'T-TEXTSWAP',
+                                      'f_700057bf20 entry: live text swap final sink (dialogue)')
+PATCHES[0x700057c810] = SyncedOpPatch(0xd10183ff, 'textswap_c810_enter', 'T-TEXTSWAP',
+                                      'f_700057c810 entry: live text swap broadcast-sink capture/substitute')
+PATCHES[0x70003b36a0] = SyncedOpPatch(0xd10243ff, 'textswap_event_setter_enter', 'T-TEXTSWAP',
+                                      'f_70003b36a0 entry: event dialogue setter (layout capture for Button_mc replay positioning)')
+
+# Caption/message show-clear dispatchers (RE: f_70004fa740 tick -> f_7000162170
+# -> f_7000162960 show, f_7000162210 -> f_7000162b80 clear). Entry hooks push
+# the synchronous dispatch frame; ret hooks pop it / publish the clear, so
+# sink captures stamp (owner, generation) and replay never resurrects a
+# cleared caption beat (stuck subtitles in gameplay after a cutscene).
+def _caption_dispatch_exit(handler):
+    def emit(gen, addr):
+        ins = gen.lift(addr)
+        if ins.kind not in ('op', 'ret'):
+            raise ValueError(f'{addr:#x}: caption dispatch exit requires a plain instruction, got {ins.kind}')
+        return '{ extern void %s(Cpu *); %s(c); } ' % (handler, handler) + (ins.code or 'return;')
+    return emit
+
+
+PATCHES[0x7000162960] = SyncedOpPatch(0xa9bd57f6, 'textswap_caption_show_enter', 'T-TEXTSWAP',
+                                      'f_7000162960 entry: message/caption show dispatch (stuck-subtitle gate)')
+PATCHES[0x7000162ab0] = Patch(0xd65f03c0, _caption_dispatch_exit('textswap_caption_show_exit'), 'T-TEXTSWAP',
+                              'f_7000162960 ret: caption show dispatch exit')
+PATCHES[0x7000162b80] = SyncedOpPatch(0xa9bd57f6, 'textswap_caption_clear_enter', 'T-TEXTSWAP',
+                                      'f_7000162b80 entry: message/caption clear dispatch (stuck-subtitle gate)')
+PATCHES[0x7000162cd0] = Patch(0xd65f03c0, _caption_dispatch_exit('textswap_caption_clear_exit'), 'T-TEXTSWAP',
+                              'f_7000162b80 ret: caption clear dispatch exit')
+PATCHES[0x70005108e0] = SyncedOpPatch(0x2a0103e2, 'textswap_resolve_enter', 'T-TEXTSWAP',
+                                      'f_70005108e0 entry: live text swap BDAT resolution substitution')
+PATCHES[0x7000295740] = SyncedOpPatch(0xd10303ff, 'textswap_ctrl_enter', 'T-TEXTSWAP',
+                                      'f_7000295740 entry: live text swap dialogue controller capture')
+PATCHES[0x7000295370] = SyncedOpPatch(0xd10103ff, 'textswap_name_enter', 'T-TEXTSWAP',
+                                      'f_7000295370 entry: live text swap name-tab wrapper capture (set + measure + tab scale)')
+PATCHES[0x70001e7ed0] = SyncedOpPatch(0xd10143ff, 'textswap_art_enter', 'T-TEXTSWAP',
+                                      'f_70001e7ed0 entry: live text swap battle art name/description wrapper capture')
+PATCHES[0x700020c620] = SyncedOpPatch(0xd10183ff, 'textswap_pill_enter', 'T-TEXTSWAP',
+                                      'f_700020c620 entry: live text swap shop compare pill wrapper capture')
+PATCHES[0x70001dc720] = SyncedOpPatch(0xfc1c0fea, 'textswap_maplabel_enter', 'T-TEXTSWAP',
+                                      'f_70001dc720 entry: live text swap map label wrapper capture (set + measure + scale)')
+PATCHES[0x70001de230] = SyncedOpPatch(0xd10103ff, 'textswap_maptooltip_enter', 'T-TEXTSWAP',
+                                      'f_70001de230 entry: live text swap map tooltip/list wrapper capture')
+PATCHES[0x70002660e0] = SyncedOpPatch(0xd10683ff, 'textswap_helpbar_enter', 'T-TEXTSWAP',
+                                      'f_70002660e0 entry: live text swap help-bar layout capture (set + measure + position)')
+PATCHES[0x70002990a0] = SyncedOpPatch(0xd10283ff, 'textswap_itemname_enter', 'T-TEXTSWAP',
+                                      'f_70002990a0 entry: live text swap item-name box wrapper capture (set + icon position)')
+PATCHES[0x70002925d0] = SyncedOpPatch(0xd10303ff, 'textswap_sortbar_enter', 'T-TEXTSWAP',
+                                      'f_70002925d0 entry: live text swap sort/filter bar layout capture (measure + pill scale)')

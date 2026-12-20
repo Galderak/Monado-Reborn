@@ -15,7 +15,9 @@
 #include "../nvn/nvn.h"
 #include "../nvn/renderer.h"
 #include "../settings.h"
+#include "../ui/i18n.h"  // [XCDE] HUD toasts in the player's UI language
 #include "../input_bind.h"
+#include "textswap.h"  // [XCDE] live text-language swap toggle
 
 enum {
     BTN_A = 0, BTN_B, BTN_X, BTN_Y, BTN_LSTICK, BTN_RSTICK, BTN_L, BTN_R, BTN_ZL, BTN_ZR, BTN_PLUS, BTN_MINUS,
@@ -145,13 +147,36 @@ bool input_using_gamepad(void) {
     return atomic_load_explicit(&using_gamepad, memory_order_relaxed);
 }
 
+// [XCDE] GitHub #387: PADB_LABEL_A..Y, a face button by the letter printed on it: SDL's label for the open pad (A or
+// Cross, B or Circle, X or Square, Y or Triangle), by position (south = A, as an Xbox pad) when SDL knows none. The
+// rule RecompLauncher names a pressed button by (src-tauri/src/pads.rs button_name), so its bind_pads_ "A" means the
+// same button here. Kept per open pad (note_family), read from any thread.
+static _Atomic int8_t face_label[4] = {0, 1, 2, 3};  // SDL face button (south, east, west, north) -> label index
+static void note_face_labels(void) {
+    for (int b = 0; b < 4; b++) {
+        int l = b;
+        if (pad) switch (SDL_GetGamepadButtonLabel(pad, (SDL_GamepadButton)b)) {
+            case SDL_GAMEPAD_BUTTON_LABEL_A: case SDL_GAMEPAD_BUTTON_LABEL_CROSS: l = 0; break;
+            case SDL_GAMEPAD_BUTTON_LABEL_B: case SDL_GAMEPAD_BUTTON_LABEL_CIRCLE: l = 1; break;
+            case SDL_GAMEPAD_BUTTON_LABEL_X: case SDL_GAMEPAD_BUTTON_LABEL_SQUARE: l = 2; break;
+            case SDL_GAMEPAD_BUTTON_LABEL_Y: case SDL_GAMEPAD_BUTTON_LABEL_TRIANGLE: l = 3; break;
+            default: break;
+        }
+        face_label[b] = (int8_t)l;
+    }
+}
+int input_face_label_button(int i) {
+    for (int b = 0; b < 4; b++) if (face_label[b] == i) return b;
+    return i;
+}
+
 // The event was consumed by the menu, but SDL still reports the physical button held.
 void input_consume_menu_back(uint32_t device) {
     if (!pad || SDL_GetGamepadID(pad) != device) return;
     atomic_store(&menu_back_held_device, device);
     uint64_t mapped = 0;
     for (int i = 0; i < BIND_PAD_COUNT; ++i)
-        if (g_bind_pad[i] == SDL_GAMEPAD_BUTTON_EAST) mapped |= 1ull << i;
+        if (bind_pad_physical(g_bind_pad[i]) == SDL_GAMEPAD_BUTTON_EAST) mapped |= 1ull << i;
     atomic_fetch_and(&pad_buttons, ~mapped);
 }
 
@@ -335,6 +360,8 @@ static void recompute_pad(void) {
     // Likewise L3 + R3, the HUD Scaling shortcut (runtime/ui/menu_vk.cpp menu_handle_event).
     const uint32_t hud_chord = (1u << SDL_GAMEPAD_BUTTON_LEFT_STICK) | (1u << SDL_GAMEPAD_BUTTON_RIGHT_STICK);
     if ((host & hud_chord) == hud_chord) host &= ~hud_chord;
+    for (int f = 0; f < 4; f++)  // [XCDE] GitHub #387: the face buttons by their letter too (PADB_LABEL_*)
+        if (host >> f & 1) host |= 1u << (PADB_LABEL_A + face_label[f]);
     uint64_t b = 0;
     for (int i = 0; i < BIND_PAD_COUNT; i++)
         if (g_bind_pad[i] >= 0 && g_bind_pad[i] < PADB_HOST_COUNT && (host >> g_bind_pad[i] & 1)) b |= 1ull << i;
@@ -420,6 +447,7 @@ static void note_family(void) {
     }
     if (f != pad_family) LOG("[input] button prompts: %s controller\n", f == 1 ? "Xbox" : f == 2 ? "PlayStation" : "Nintendo / other");
     pad_family = f;
+    note_face_labels();
 }
 int input_pad_family(void) {
     static int env = -2;
@@ -526,11 +554,23 @@ void input_handle_event(const SDL_Event *e) {
             extern void menu_toast(const char *msg);
             g_settings.hide_hud = !g_settings.hide_hud;
             char msg[96];
-            const char *k = xcde_hotkey_label(g_settings.hotkey_hud, XCDE_KEY_F4, g_settings.ui_lang != 0);
+            const char *k = xcde_ui_text(g_settings.ui_lang, xcde_hotkey_label(g_settings.hotkey_hud, XCDE_KEY_F4));
             snprintf(msg, sizeof msg, g_settings.hide_hud
-                ? (g_settings.ui_lang ? "HUD hidden (%s to restore)" : "HUD oculto (%s para mostrar)")
-                : (g_settings.ui_lang ? "HUD visible" : "HUD visible"), k);
+                ? (xcde_ui_text(g_settings.ui_lang, "HUD hidden (%s to restore)"))
+                : (xcde_ui_text(g_settings.ui_lang, "HUD visible")), k);
             menu_toast(msg);
+        }
+        if (e->type == SDL_EVENT_KEY_DOWN && textswap_is_active() && g_settings.hotkey_textswap != XCDE_KEY_NONE &&
+            (int)e->key.scancode == g_settings.hotkey_textswap && !e->key.repeat) {  // [XCDE] live text-language swap
+            extern void menu_toast(const char *msg);  // (ui/menu.h; local extern, as in device.c)
+            const bool swapped = textswap_toggle();
+            if (g_settings.textswap_notify) {  // [XCDE] swap toast is opt-out (textswap_notify = 0)
+                char msg[128];
+                const char *name = swapped ? textswap_target_name() : settings_language_name();
+                snprintf(msg, sizeof msg, xcde_ui_text(g_settings.ui_lang,
+                    swapped ? "Text language swapped to %s" : "Text language restored (%s)"), name);
+                menu_toast(msg);
+            }
         }
         if (e->key.scancode < SDL_SCANCODE_COUNT) keys_down[e->key.scancode] = e->type == SDL_EVENT_KEY_DOWN;
         recompute_keyboard();

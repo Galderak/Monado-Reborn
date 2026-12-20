@@ -54,10 +54,12 @@ static uint32_t perf_hist_head, perf_hist_n;
 static uint64_t perf_last_tick_ns, perf_ticks;
 static int perf_game_w, perf_game_h;
 
+static bool perf_skip_next;
 static void perf_frame_tick(uint64_t now) {
     if (perf_last_tick_ns && now > perf_last_tick_ns) {
         uint64_t d = now - perf_last_tick_ns;
-        if (d < 2000000000ull) {  // (longer: a loading pause / breakpoint, not a frame worth graphing)
+        if (perf_skip_next) perf_skip_next = false;  // (first frame after a suspension resume: parked clocks)
+        else if (d < 2000000000ull) {  // (longer: a loading pause / breakpoint, not a frame worth graphing)
             perf_hist[perf_hist_head] = (float)(d / 1e6);
             perf_hist_head = (perf_hist_head + 1) % PERF_HIST;
             if (perf_hist_n < PERF_HIST) perf_hist_n++;
@@ -66,6 +68,9 @@ static void perf_frame_tick(uint64_t now) {
     perf_last_tick_ns = now;
     perf_ticks++;
 }
+// [XCDE] GH-406: re-anchor at a suspension resume, so neither the suspended wall-time nor the first
+// resumed frame (parked clocks / descheduled thread) is pushed into the history as a spike.
+static void perf_frame_reset(uint64_t now) { perf_last_tick_ns = now; perf_skip_next = true; }
 static float perf_hist_at(uint32_t back) { return perf_hist[(perf_hist_head + PERF_HIST - 1 - back) % PERF_HIST]; }
 
 // Values shown, refreshed twice a second (numbers that change every frame cannot be read).
@@ -384,7 +389,6 @@ static PerfSys perf_sys_get(void) {
 
 // ------------------------------------------------------------------------------------------------ drawing
 static ImFont *perf_font_big;  // the UI font at ~2x (menu_vk.cpp loads it next to the normal one)
-static const char *perf_l(const char *en, const char *es) { return g_settings.ui_lang == 1 ? en : es; }
 static ImU32 perf_col(unsigned rgb, float a = 1) { ImVec4 c = monado_rgb(rgb); c.w = a; return ImGui::GetColorU32(c); }
 enum : unsigned { PERF_TEAL = 0x5FD4DE, PERF_GOOD = 0x6EE0A0, PERF_WARN = 0xF2B84B, PERF_BAD = 0xF0506A, PERF_TRACK = 0x1B2833 };
 
@@ -498,7 +502,7 @@ static void perf_graph(float width, float height, int target, float s) {
     }
     char t[32];
     if (budget > 0) {  // legend: the dashed line is the frame budget (the top of the scale is left unlabelled)
-        snprintf(t, sizeof t, "%.1f ms %s", budget, perf_l("budget", "objetivo"));
+        snprintf(t, sizeof t, "%.1f ms %s", budget, xcde_ui_text(g_settings.ui_lang, "budget"));
         float lx = gx + 2 * s, ly = gy + 1 * s, th = ImGui::GetFontSize();
         ImVec2 ts = ImGui::CalcTextSize(t);
         dl->AddRectFilled(ImVec2(lx - 2 * s, ly), ImVec2(lx + 22 * s + ts.x + 4 * s, ly + th), perf_col(0x0B121A, 0.85f), 4 * s);
@@ -576,44 +580,44 @@ static void perf_draw_detailed(float s, float k, int target, uint32_t win_w, uin
         float x = top.x + big.x + 6 * s;
         dl->AddText(ImVec2(x, small_top), dim, "FPS");
         if (target > 0) {
-            snprintf(b, sizeof b, perf_l("target %d", "objetivo %d"), target);
+            snprintf(b, sizeof b, xcde_ui_text(g_settings.ui_lang, "target %d"), target);
             dl->AddText(ImVec2(x, small_top - em * 1.05f), dim, b);
         }
         snprintf(a, sizeof a, "%.2f ms", fps_meter.ms);
         float right = wp.x + width - ImGui::GetStyle().WindowPadding.x;
         dl->AddText(ImVec2(right - ImGui::CalcTextSize(a).x, small_top), ImGui::GetColorU32(ImGuiCol_Text), a);
-        const char *ft = perf_l("frame time", "tiempo por frame");
+        const char *ft = xcde_ui_text(g_settings.ui_lang, "frame time");
         dl->AddText(ImVec2(right - ImGui::CalcTextSize(ft).x, small_top - em * 1.05f), dim, ft);
         ImGui::SetCursorScreenPos(ImVec2(top.x, top.y + big.y + 4 * s));
     }
     if (perf_view.have) {
-        snprintf(a, sizeof a, "%.0f", perf_view.low1); perf_chip(perf_l("1% low", "1% mín"), a, perf_fps_rgb(perf_view.low1, target), s);
+        snprintf(a, sizeof a, "%.0f", perf_view.low1); perf_chip(xcde_ui_text(g_settings.ui_lang, "1% low"), a, perf_fps_rgb(perf_view.low1, target), s);
         ImGui::SameLine(0, 5 * s);
-        snprintf(a, sizeof a, "%.0f", perf_view.low01); perf_chip(perf_l("0.1% low", "0.1% mín"), a, perf_fps_rgb(perf_view.low01, target), s);
+        snprintf(a, sizeof a, "%.0f", perf_view.low01); perf_chip(xcde_ui_text(g_settings.ui_lang, "0.1% low"), a, perf_fps_rgb(perf_view.low01, target), s);
         ImGui::SameLine(0, 5 * s);
         snprintf(a, sizeof a, "%.1f ms", perf_view.max_ms);
-        perf_chip(perf_l("max", "máx"), a, target > 0 && perf_view.max_ms > 2000.0 / target ? PERF_BAD : 0xE8EEF2, s);
+        perf_chip(xcde_ui_text(g_settings.ui_lang, "max"), a, target > 0 && perf_view.max_ms > 2000.0 / target ? PERF_BAD : 0xE8EEF2, s);
     }
     ImGui::Dummy(ImVec2(0, 2 * s));
     perf_graph(width - ImGui::GetStyle().WindowPadding.x * 2, em * 3.4f, target, s);
 
     // ---- where the frame time goes
-    perf_section(perf_l("FRAME", "FRAME"));
+    perf_section(xcde_ui_text(g_settings.ui_lang, "FRAME"));
     double frame = fps_meter.ms > 0 ? fps_meter.ms : 0;
     if (perf_view.gpu_ms >= 0) {
         snprintf(a, sizeof a, "%.2f ms", perf_view.gpu_ms);
-        snprintf(b, sizeof b, "%s", perf_view.gpu_compiling ? perf_l("compiling", "compilando") : "");
-        perf_row(perf_l("GPU busy", "GPU ocupada"), a, b, frame > 0 ? (float)(perf_view.gpu_ms / frame) : -1, PERF_TEAL, s);
-    } else perf_row(perf_l("GPU busy", "GPU ocupada"), "--", perf_view.gpu_compiling ? perf_l("compiling", "compilando") : "", -1, PERF_TEAL, s);
+        snprintf(b, sizeof b, "%s", perf_view.gpu_compiling ? xcde_ui_text(g_settings.ui_lang, "compiling") : "");
+        perf_row(xcde_ui_text(g_settings.ui_lang, "GPU busy"), a, b, frame > 0 ? (float)(perf_view.gpu_ms / frame) : -1, PERF_TEAL, s);
+    } else perf_row(xcde_ui_text(g_settings.ui_lang, "GPU busy"), "--", perf_view.gpu_compiling ? xcde_ui_text(g_settings.ui_lang, "compiling") : "", -1, PERF_TEAL, s);
     snprintf(a, sizeof a, "%.2f ms", perf_view.gpu_wait_ms);
-    perf_row(perf_l("Waiting for GPU", "Esperando a la GPU"), a, "", frame > 0 ? (float)(perf_view.gpu_wait_ms / frame) : -1,
+    perf_row(xcde_ui_text(g_settings.ui_lang, "Waiting for GPU"), a, "", frame > 0 ? (float)(perf_view.gpu_wait_ms / frame) : -1,
              perf_view.gpu_wait_ms > 1.0 ? PERF_WARN : PERF_TEAL, s);
     snprintf(a, sizeof a, "%.2f ms", perf_view.shader_wait_ms);
-    perf_row(perf_l("Waiting for shaders", "Esperando shaders"), a, "", frame > 0 ? (float)(perf_view.shader_wait_ms / frame) : -1,
+    perf_row(xcde_ui_text(g_settings.ui_lang, "Waiting for shaders"), a, "", frame > 0 ? (float)(perf_view.shader_wait_ms / frame) : -1,
              perf_view.shader_wait_ms > 0.5 ? PERF_BAD : PERF_TEAL, s);
 
     // ---- hardware
-    perf_section(perf_l("HARDWARE", "HARDWARE"));
+    perf_section(xcde_ui_text(g_settings.ui_lang, "HARDWARE"));
     if (sys.gpu_util >= 0 || sys.gpu_temp >= 0) {
         if (sys.gpu_util >= 0) snprintf(a, sizeof a, "%.0f%%", sys.gpu_util); else snprintf(a, sizeof a, "--");
         b[0] = 0;
@@ -638,31 +642,31 @@ static void perf_draw_detailed(float s, float k, int target, uint32_t win_w, uin
         char u[24], t[24], g[24];
         perf_fmt_gb(u, sizeof u, used); perf_fmt_gb(t, sizeof t, total); perf_fmt_gb(g, sizeof g, game);
         snprintf(a, sizeof a, "%s / %s", u, t);
-        snprintf(b, sizeof b, sys.vram_used >= 0 ? perf_l("game %s", "juego %s") : "%s", sys.vram_used >= 0 ? g : "");
+        snprintf(b, sizeof b, sys.vram_used >= 0 ? xcde_ui_text(g_settings.ui_lang, "game %s") : "%s", sys.vram_used >= 0 ? g : "");
         if (total > 0) perf_row("VRAM", a, sys.vram_used >= 0 ? b : "", (float)(used / total), PERF_TEAL, s);
     }
     if (sys.cpu >= 0) {
         snprintf(a, sizeof a, "%.0f%%", sys.cpu);
-        if (sys.cpu_game >= 0) snprintf(b, sizeof b, perf_l("game %.0f%%", "juego %.0f%%"), sys.cpu_game); else b[0] = 0;
+        if (sys.cpu_game >= 0) snprintf(b, sizeof b, xcde_ui_text(g_settings.ui_lang, "game %.0f%%"), sys.cpu_game); else b[0] = 0;
         perf_row("CPU", a, b, sys.cpu / 100.0f, PERF_TEAL, s);
     }
     if (sys.ram_total > 0) {
         char u[24], t[24], g[24];
         perf_fmt_gb(u, sizeof u, sys.ram_used); perf_fmt_gb(t, sizeof t, sys.ram_total);
         snprintf(a, sizeof a, "%s / %s", u, t);
-        if (sys.ram_game >= 0) { perf_fmt_gb(g, sizeof g, sys.ram_game); snprintf(b, sizeof b, perf_l("game %s", "juego %s"), g); } else b[0] = 0;
+        if (sys.ram_game >= 0) { perf_fmt_gb(g, sizeof g, sys.ram_game); snprintf(b, sizeof b, xcde_ui_text(g_settings.ui_lang, "game %s"), g); } else b[0] = 0;
         perf_row("RAM", a, b, (float)(sys.ram_used / sys.ram_total), PERF_TEAL, s);
     }
 
     // ---- the render path
-    perf_section(perf_l("RENDER", "RENDER"));
+    perf_section(xcde_ui_text(g_settings.ui_lang, "RENDER"));
     // [XCDE] the real window size: win_w / win_h is the 1280x720 logical canvas the overlay lays out on (menu_vk.cpp),
     // which showed a 4K window as "1280x720" and the native 4K scene as "300%"
     snprintf(a, sizeof a, "%ux%u", px_w, px_h);
-    perf_row(perf_l("Window", "Ventana"), a, "", -1, PERF_TEAL, s);
+    perf_row(xcde_ui_text(g_settings.ui_lang, "Window"), a, "", -1, PERF_TEAL, s);
     if (perf_game_w > 0) {
         snprintf(a, sizeof a, "%dx%d", perf_game_w, perf_game_h);
-        perf_row(perf_l("Game image", "Imagen del juego"), a, "", -1, PERF_TEAL, s);
+        perf_row(xcde_ui_text(g_settings.ui_lang, "Game image"), a, "", -1, PERF_TEAL, s);
     }
     {
         uint32_t rw = 0, rh = 0, ow = 0, oh = 0;
@@ -671,38 +675,37 @@ static void perf_draw_detailed(float s, float k, int target, uint32_t win_w, uin
         double pct;
         if (tmp) {
             static const char *q_en[] = {"Native AA", "Quality", "Balanced", "Performance", "Ultra perf."};
-            static const char *q_es[] = {"AA nativo", "Calidad", "Equilibrado", "Rendimiento", "Ultra rend."};
             int qi = g_settings.upscale_quality >= 0 && g_settings.upscale_quality <= 4 ? g_settings.upscale_quality : 0;
-            snprintf(b, sizeof b, "%s %s", tmp, perf_l(q_en[qi], q_es[qi]));
+            snprintf(b, sizeof b, "%s %s", tmp, xcde_ui_text(g_settings.ui_lang, q_en[qi]));
             ups = b;
             pct = ow ? 100.0 * rw / ow : 0;
         } else {
             rw = (uint32_t)std::max(0, perf_game_w); rh = (uint32_t)std::max(0, perf_game_h);
             pct = px_w && px_h ? 100.0 * std::max((double)rw / px_w, (double)rh / px_h) : 0;
             ups = pct > 100.5 ? "Lanczos-2"
-                : pct >= 99.5 ? perf_l("Native", "Nativo")
-                : g_settings.upscaler == UPSCALE_FSR1 ? "AMD FSR 1.0" : perf_l("Bilinear", "Bilineal");
+                : pct >= 99.5 ? xcde_ui_text(g_settings.ui_lang, "Native")
+                : g_settings.upscaler == UPSCALE_FSR1 ? "AMD FSR 1.0" : xcde_ui_text(g_settings.ui_lang, "Bilinear");
         }
         if (rw) {
             snprintf(a, sizeof a, "%ux%u", rw, rh);
             char p[24]; snprintf(p, sizeof p, "%.0f%%", pct);
-            perf_row(perf_l("3D scene", "Escena 3D"), a, p, -1, PERF_TEAL, s);
+            perf_row(xcde_ui_text(g_settings.ui_lang, "3D scene"), a, p, -1, PERF_TEAL, s);
         }
         const char *aa_tag = g_settings.antialias == AA_SMAA ? "+ SMAA"
                            : g_settings.antialias == AA_SSAA_1_5X ? "SSAA 1.5x"
                            : g_settings.antialias == AA_SSAA_2X ? "SSAA 2x" : "";
-        perf_row(perf_l("Upscaling", "Escalado"), ups, aa_tag, -1, PERF_TEAL, s);
+        perf_row(xcde_ui_text(g_settings.ui_lang, "Upscaling"), ups, aa_tag, -1, PERF_TEAL, s);
     }
     {
-        if (g_settings.fps > 0) snprintf(a, sizeof a, "%d FPS", g_settings.fps); else snprintf(a, sizeof a, "%s", perf_l("Unlimited", "Sin límite"));
-        const char *cut = g_settings.cutscene_mode == 1 ? perf_l("cutscenes 30", "escenas 30")
-                        : g_settings.cutscene_mode == 2 ? perf_l("cutscenes 30 + FG", "escenas 30 + FG") : "";
-        perf_row(perf_l("Frame limit", "Límite"), a, cut, -1, PERF_TEAL, s);
+        if (g_settings.fps > 0) snprintf(a, sizeof a, "%d FPS", g_settings.fps); else snprintf(a, sizeof a, "%s", xcde_ui_text(g_settings.ui_lang, "Unlimited"));
+        const char *cut = g_settings.cutscene_mode == 1 ? xcde_ui_text(g_settings.ui_lang, "cutscenes 30")
+                        : g_settings.cutscene_mode == 2 ? xcde_ui_text(g_settings.ui_lang, "cutscenes 30 + FG") : "";
+        perf_row(xcde_ui_text(g_settings.ui_lang, "Frame limit"), a, cut, -1, PERF_TEAL, s);
         float hz = vk_display_hz_cached();
         b[0] = 0;
         if (hz > 0) snprintf(b, sizeof b, "%.0f Hz%s", hz, tmp_fg_active() ? " + FG" : "");
         else if (tmp_fg_active()) snprintf(b, sizeof b, "+ FG");
-        perf_row(perf_l("Presentation", "Presentación"), vk_present_mode_name(), b, -1, PERF_TEAL, s);
+        perf_row(xcde_ui_text(g_settings.ui_lang, "Presentation"), vk_present_mode_name(), b, -1, PERF_TEAL, s);
     }
 
     // ---- footer: the hardware names

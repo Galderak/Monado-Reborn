@@ -8,6 +8,7 @@
 #include "../../runtime/quality_policy.h"
 #include "../../runtime/perf_overlay_opts.h"
 #include "../../runtime/hle/foliage_distance.h"
+#include "../../runtime/services/voice_subtitles.h"
 // [XCDE] T275: runtime/log.c is not linked into this focused test.
 void rt_logf(const char *fmt, ...) { (void)fmt; }
 // (runtime/hle/framepace.c is not linked either: never in a cutscene here)
@@ -17,6 +18,8 @@ bool bind_settings_load(const char *key, const char *value) { (void)key; (void)v
 void bind_settings_save(FILE *f) { fputs("mouse_look = 1\n", f); }
 static int g_cheats_reported = -1;  // [XCDE] what runtime/hle/achievements.c would be told (Casual for cheats)
 void xcde_achievements_cheats(bool any_active) { g_cheats_reported = any_active; }
+static bool subtitles_enabled;
+void voice_subtitles_set_enabled(bool enabled) { subtitles_enabled = enabled; }
 bool settings_mod_enabled(const char *name);
 static void set_env(const char *name, const char *value) {
 #ifdef _WIN32
@@ -28,10 +31,11 @@ static void set_env(const char *name, const char *value) {
 static void check_party_affinity(void) {
     xcde_cheats_publish(NULL);
     assert(xcde_cheats_party_affinity(20) == 20 && g_cheats_reported == 0);
-    Settings opts = {.cheat_party_affinity_percent = 1500};
+    // [XCDE] master switch off (the default): a configured cheat stays inert and nothing is reported.
+    Settings opts = {.cheat_party_affinity_percent = 1500, .cheat_party_affinity = true};
     xcde_cheats_publish(&opts);
     assert(xcde_cheats_party_affinity(20) == 20 && g_cheats_reported == 0);
-    opts.cheat_party_affinity = true;
+    opts.cheats_enabled = true;  // [XCDE] the master switch is what lets the individual cheats act
     xcde_cheats_publish(&opts);
     assert(xcde_cheats_party_affinity(20) == 300 && g_cheats_reported == 1);
     assert(xcde_cheats_party_affinity(0) == 0);
@@ -45,8 +49,85 @@ static void check_party_affinity(void) {
     xcde_cheats_publish(&opts);
     assert(xcde_cheats_party_affinity(20) == 20 && g_cheats_reported == 0);
 }
+// [XCDE] GH-392: the value-only reward helpers behind the patches.py hooks.
+static uint32_t f32_bits(float f) { uint32_t u; memcpy(&u, &f, sizeof u); return u; }
+static float bits_f32(uint32_t u) { float f; memcpy(&f, &u, sizeof f); return f; }
+static void check_more_cheats(void) {
+    xcde_cheats_publish(NULL);
+    assert(xcde_cheats_collectibles() == 1 && xcde_cheats_material_count(5) == 5);
+    assert(xcde_cheats_affinity_coins(2) == 2 && xcde_cheats_arts_coins(3) == 3);
+    assert(xcde_cheats_collect_radius_sq(f32_bits(5.29f)) == f32_bits(5.29f));
+    for (uint32_t rank = 0; rank <= 4; rank++) assert(xcde_cheats_chest_tier(rank) == rank);
+    Settings opts = {.cheats_enabled = true, .cheat_collectibles_percent = 300, .cheat_materials_percent = 500, .cheat_collect_range_percent = 200,
+                     .cheat_affinity_coins_percent = 1000, .cheat_arts_coins_percent = 2000};
+    xcde_cheats_publish(&opts);  // percentages without the switches change nothing
+    assert(xcde_cheats_collectibles() == 1 && xcde_cheats_material_count(5) == 5 && g_cheats_reported == 0);
+    opts.cheat_collectibles = opts.cheat_materials = opts.cheat_collect_range = true;
+    opts.cheat_affinity_coins = opts.cheat_arts_coins = true;
+    xcde_cheats_publish(&opts);
+    assert(g_cheats_reported == 1);
+    assert(xcde_cheats_collectibles() == 3);
+    assert(xcde_cheats_material_count(1) == 5 && xcde_cheats_material_count(6) == 10);  // new stack / old 5 + 5
+    assert(xcde_cheats_material_count(97) == 99 && xcde_cheats_material_count(99) == 99);  // the native 99 cap
+    assert(xcde_cheats_material_count(0) == 0 && xcde_cheats_material_count(0x10003) == 7);  // 16-bit count
+    assert(bits_f32(xcde_cheats_collect_radius_sq(f32_bits(5.29f))) == 5.29f * 4.0f);
+    assert(xcde_cheats_collect_radius_sq(f32_bits(-1.0f)) == f32_bits(-1.0f));  // not a radius: native
+    assert(xcde_cheats_affinity_coins(1) == 10 && xcde_cheats_affinity_coins(500) == 999);
+    assert(xcde_cheats_affinity_coins(0) == 0 && xcde_cheats_affinity_coins((uint32_t)-3) == (uint32_t)-3);
+    assert(xcde_cheats_arts_coins(1) == 20 && xcde_cheats_arts_coins(10) == 99 && xcde_cheats_arts_coins((uint32_t)-1) == (uint32_t)-1);
+    opts.cheat_collectibles_percent = 150;  // whole items, rounded down
+    xcde_cheats_publish(&opts);
+    assert(xcde_cheats_collectibles() == 1);
+    Settings tier = {.cheats_enabled = true, .cheat_chest_tier = XCDE_CHEST_TIER_SILVER};  // [XCDE] master switch on
+    xcde_cheats_publish(&tier);
+    assert(g_cheats_reported == 1);
+    assert(xcde_cheats_chest_tier(0) == 0 && xcde_cheats_chest_tier(1) == 2 && xcde_cheats_chest_tier(3) == 2);
+    tier.cheat_chest_tier = XCDE_CHEST_TIER_GOLD;
+    xcde_cheats_publish(&tier);
+    assert(xcde_cheats_chest_tier(0) == 0 && xcde_cheats_chest_tier(1) == 3 && xcde_cheats_chest_tier(2) == 3);
+    tier.cheat_chest_tier = 7;  // out of range: the game's roll
+    xcde_cheats_publish(&tier);
+    assert(xcde_cheats_chest_tier(1) == 1 && g_cheats_reported == 0);
+    assert(xcde_cheat_chest_tier("2") == XCDE_CHEST_TIER_GOLD && xcde_cheat_chest_tier("1") == XCDE_CHEST_TIER_SILVER);
+    assert(xcde_cheat_chest_tier("3") == 0 && xcde_cheat_chest_tier("") == 0 && xcde_cheat_chest_tier("11") == 0);
+    // [XCDE] GH-223/GH-401: valuables (type 12 only), Time Attack Noponstones and the crystal-deposit cooldown.
+    assert(xcde_cheats_valuables_count(12, 2) == 2 && xcde_cheats_noponstones(100) == 100);
+    assert(bits_f32(xcde_cheats_mine_timer(f32_bits(1.0f), f32_bits(0.25f))) == 0.75f);
+    Settings extra = {.cheats_enabled = true, .cheat_valuables = true, .cheat_valuables_percent = 300, .cheat_noponstones = true,
+                      .cheat_noponstones_percent = 500, .cheat_mine_no_delay = true};
+    xcde_cheats_publish(&extra);
+    assert(g_cheats_reported == 1);
+    assert(xcde_cheats_valuables_count(12, 2) == 6 && xcde_cheats_valuables_count(12, 0) == 0 && xcde_cheats_valuables_count(12, 99) == 99);
+    assert(xcde_cheats_valuables_count(10, 2) == 2 && xcde_cheats_valuables_count(11, 2) == 2 && xcde_cheats_valuables_count(13, 2) == 2);
+    assert(xcde_cheats_noponstones(100) == 500 && xcde_cheats_noponstones(0) == 0 && xcde_cheats_noponstones(999999999u) == 999999999u);
+    assert(bits_f32(xcde_cheats_mine_timer(f32_bits(1.0f), f32_bits(0.016f))) == 0.0f);  // cooldown skipped
+    assert(bits_f32(xcde_cheats_mine_timer(f32_bits(0.5f), f32_bits(1.0f))) == -0.5f);  // already expired: native
+    extra.cheat_mine_no_delay = false;
+    xcde_cheats_publish(&extra);
+    assert(bits_f32(xcde_cheats_mine_timer(f32_bits(1.0f), f32_bits(0.25f))) == 0.75f);  // native countdown again
+    xcde_cheats_publish(NULL);
+}
+static void check_ui_lang_find(void) {  // [XCDE] zh script/region resolution (zh-Hans vs zh-Hant must not both land on zh-TW)
+    assert(xcde_ui_lang_find("zh-TW") == XCDE_UI_ZH_TW && xcde_ui_lang_find("zh-CN") == XCDE_UI_ZH_CN);
+    assert(xcde_ui_lang_find("zh-Hant-TW") == XCDE_UI_ZH_TW && xcde_ui_lang_find("zh-HK") == XCDE_UI_ZH_TW);
+    assert(xcde_ui_lang_find("zh-Hans-CN") == XCDE_UI_ZH_CN && xcde_ui_lang_find("zh_CN.UTF-8") == XCDE_UI_ZH_CN);
+    assert(xcde_ui_lang_find("zh_TW.UTF-8") == XCDE_UI_ZH_TW && xcde_ui_lang_find("zh-Hans") == XCDE_UI_ZH_CN);
+    assert(xcde_ui_lang_find("zh-Hant") == XCDE_UI_ZH_TW && xcde_ui_lang_find("zh") == XCDE_UI_ZH_TW);  // (bare primary: first registered zh code)
+    assert(xcde_ui_lang_find("ja-JP.UTF-8") == XCDE_UI_JA && xcde_ui_lang_find("es-ES") == XCDE_UI_ES && xcde_ui_lang_find("en-US") == XCDE_UI_EN);
+    assert(xcde_ui_lang_find("fr-FR") == XCDE_UI_FR && xcde_ui_lang_find("pt-BR") == XCDE_UI_PT_BR && xcde_ui_lang_find("pt-PT") == XCDE_UI_PT_BR);
+    assert(xcde_ui_lang_find("ko-KR") == -1 && xcde_ui_lang_parse("zh-Hans-CN") == XCDE_UI_ZH_CN && xcde_ui_lang_parse("bogus") == XCDE_UI_EN);
+    {   // (selector order: endonyms sorted byte-wise - Latin, then Cyrillic, then CJK by code point)
+        static const int want[] = {XCDE_UI_DE, XCDE_UI_EN, XCDE_UI_ES, XCDE_UI_FR, XCDE_UI_IT,
+                                   XCDE_UI_PT_BR, XCDE_UI_RU, XCDE_UI_JA, XCDE_UI_ZH_CN, XCDE_UI_ZH_TW};
+        int order[XCDE_UI_LANG_COUNT];
+        assert(xcde_ui_display_order(order) == XCDE_UI_LANG_COUNT);
+        for (int i = 0; i < XCDE_UI_LANG_COUNT; i++) assert(order[i] == want[i]);
+    }
+}
 int main(int argc, char **argv) {
+    check_ui_lang_find();
     check_party_affinity();
+    check_more_cheats();
     assert(argc == 2);
 #ifdef _WIN32
     assert(!_putenv_s("XCDE_INI", argv[1]));
@@ -58,16 +139,19 @@ int main(int argc, char **argv) {
           "gpu_gpl = off\ngpu_memory_budget = 0\ngpu_preset = performance\n"
           "occlusion = on\n"
           "vulkan_api = 1.2\nfps_overlay = 0\nfps_overlay_style = simple\nupscaler = auto\n"
-          "stick_deadzone = 20\neffects_off = 1\nrun_speed = 1.5\nrun_speed_combat_default = 1\nui_scale = 30\nfps_overlay_scale = 300\nfps_overlay_position = bottom-right\n"
+          "stick_deadzone = 20\neffects_off = 1\nrun_speed = 1.5\nclimb_speed = 1.5\nrun_speed_combat_default = 1\nui_scale = 30\nfps_overlay_scale = 300\nfps_overlay_position = bottom-right\n"
           "window = 1920x1080\n"
-          "cheat_damage_dealt = 1\ncheat_damage_dealt_percent = 250\ncheat_exp = 2\ncheat_exp_percent = 1o0\n"
+          "cheats_enabled = 1\ncheat_damage_dealt = 1\ncheat_damage_dealt_percent = 250\ncheat_exp = 2\ncheat_exp_percent = 1o0\n"
           "cheat_enemy_health = true\ncheat_enemy_health_percent = 5\ncheat_high_jump = true\ncamera_follow_jump = true\n"
           "cheat_party_affinity = true\ncheat_party_affinity_percent = 1500\n"
+          "cheat_affinity_coins = 1\ncheat_affinity_coins_percent = 500\ncheat_materials_percent = 99\ncheat_chest_tier = 2\n"
+          "cheat_valuables = 1\ncheat_valuables_percent = 300\ncheat_noponstones = true\ncheat_noponstones_percent = 50\ncheat_mine_no_delay = 1\n"
           "grass_lod = extreme\n"
           "audio_channels = 5.1\n"
           "future_plugin = preserve this\n", f); fclose(f);
     g_settings.hud_screen_edges = true;
     settings_load();
+    assert(g_settings.battle_overworld_subtitles && subtitles_enabled);
     assert(!g_settings.hud_screen_edges);  // Missing key keeps the original placement.
     assert(g_cheats_reported == 1);  // [XCDE] damage dealt at 250 %: the achievements session goes Casual
     // [XCDE] RecompLauncher: button_icons is auto (not in the file), so RECOMPLAUNCHER_PAD picks the prompt pack; other
@@ -106,6 +190,7 @@ int main(int argc, char **argv) {
     assert(!unsetenv("XCDE_GRASS_DISTANCE"));
 #endif
     assert(g_settings.run_speed == 1.5f);  // [XCDE] GitHub #100
+    assert(g_settings.climb_speed == 1.5f);  // [XCDE] GitHub #402
     assert(g_settings.run_speed_combat_default);  // [XCDE] GitHub #365
     assert(g_settings.ui_scale == 50);  // [XCDE] GitHub #121: below the minimum, clamped
     assert(g_settings.res_mode == RES_1_5);
@@ -127,6 +212,9 @@ int main(int argc, char **argv) {
     assert(g_settings.cheat_high_jump);  // [XCDE] T276: x8 jump opt-in
     assert(g_settings.camera_follow_jump);  // [XCDE] T276: camera follows jumps
     assert(xcde_cheats_snapshot().high_jump);  // published to the guest jump hook by settings_load
+    assert(g_settings.cheat_valuables && g_settings.cheat_valuables_percent == 300);  // [XCDE] GH-223
+    assert(g_settings.cheat_noponstones && g_settings.cheat_noponstones_percent == 100);  // 50 % is below the 1x floor
+    assert(g_settings.cheat_mine_no_delay && xcde_cheats_snapshot().mine_no_delay);  // [XCDE] GH-401
     xcde_quality_apply(&g_settings,QUALITY_POTATO); g_settings.effects_off=EFFECT_SSR;
     g_settings.cheat_sp = true; g_settings.cheat_sp_percent = 2500;  // [XCDE] out of range: saved as 1x
     g_settings.cheat_no_fall_damage = true;
@@ -166,11 +254,20 @@ int main(int argc, char **argv) {
     assert(fread(data, 1, sizeof data - 1, f)); fclose(f);
     assert(strstr(data, "future_plugin = preserve this"));
     // Recognized cheat settings serialize canonically, rather than passing through as unknown INI keys.
+    assert(strstr(data, "cheats_enabled = 1\n"));  // [XCDE] master switch round-trips through the file
     assert(strstr(data, "cheat_party_affinity = 1\n"));
     assert(strstr(data, "cheat_party_affinity_percent = 1500\n"));
-    g_settings.res_mode = RES_1_5; g_settings.run_speed = 2.0f; g_settings.run_speed_combat_default = false; g_settings.ui_scale = 75; g_settings.fps_overlay_scale = 80; g_settings.fps_overlay_pos = PERF_POS_TOP_RIGHT; settings_save();
-    g_settings.res_mode = RES_MATCH; g_settings.run_speed = 1.0f; g_settings.run_speed_combat_default = true; g_settings.ui_scale = 100; g_settings.fps_overlay_scale = 0; g_settings.fps_overlay_pos = 0; settings_load();
+    assert(strstr(data, "cheat_affinity_coins = 1\ncheat_affinity_coins_percent = 500\n"));  // [XCDE] GH-392
+    assert(strstr(data, "cheat_materials = 0\ncheat_materials_percent = 100\n"));  // below 1x reads as 1x
+    assert(strstr(data, "cheat_chest_tier = 2\n"));
+    assert(strstr(data, "cheat_valuables = 1\ncheat_valuables_percent = 300\n"));  // [XCDE] GH-223
+    assert(strstr(data, "cheat_noponstones = 1\ncheat_noponstones_percent = 100\n"));  // below 1x reads as 1x
+    assert(strstr(data, "cheat_mine_no_delay = 1\n"));  // [XCDE] GH-401
+    assert(strstr(data, "climb_speed = 1.50\n"));  // [XCDE] GitHub #402
+    g_settings.res_mode = RES_1_5; g_settings.run_speed = 2.0f; g_settings.climb_speed = 2.0f; g_settings.run_speed_combat_default = false; g_settings.ui_scale = 75; g_settings.fps_overlay_scale = 80; g_settings.fps_overlay_pos = PERF_POS_TOP_RIGHT; settings_save();
+    g_settings.res_mode = RES_MATCH; g_settings.run_speed = 1.0f; g_settings.climb_speed = 1.0f; g_settings.run_speed_combat_default = true; g_settings.ui_scale = 100; g_settings.fps_overlay_scale = 0; g_settings.fps_overlay_pos = 0; settings_load();
     assert(g_settings.res_mode == RES_1_5 && g_settings.run_speed == 2.0f && !g_settings.run_speed_combat_default);  // [XCDE] GitHub #100, #365
+    assert(g_settings.climb_speed == 2.0f);  // [XCDE] GitHub #402 round-trips too
     assert(g_settings.ui_scale == 75);  // [XCDE] GitHub #121
     g_settings.hud_screen_edges = true;
     settings_save();
@@ -200,6 +297,12 @@ int main(int argc, char **argv) {
     g_settings.audio_channels = AUDIO_OUT_SURROUND_51; settings_save();
     g_settings.audio_channels = AUDIO_OUT_AUTO; settings_load();
     assert(g_settings.audio_channels == AUDIO_OUT_SURROUND_51);
+    g_settings.battle_overworld_subtitles = false;
+    settings_save();
+    g_settings.battle_overworld_subtitles = true;
+    settings_load();
+    assert(!g_settings.battle_overworld_subtitles && !subtitles_enabled);
+
     // [XCDE] custom FPS and early limiter mode round-trip
     g_settings.fps = 72; g_settings.fps_limiter = FPS_LIMITER_EARLY; settings_save();
     g_settings.fps = 30; g_settings.fps_limiter = FPS_LIMITER_DEFAULT; settings_load();
@@ -238,6 +341,26 @@ int main(int argc, char **argv) {
     assert(g_settings.fullscreen_mode == FULLSCREEN_EXCLUSIVE && g_settings.display_index == 2);
     assert(!strcmp(g_settings.audio_device, "HDMI 5.1 AVR"));
     assert(g_settings.mute_unfocused && g_settings.bg_fps == 30);
+    // [XCDE] GH-406: bg_fps = BG_FPS_PAUSED (-1) round-trips, and the "pause" token / junk values parse as it / off
+    g_settings.bg_fps = BG_FPS_PAUSED; settings_save();
+    f = fopen(argv[1], "r"); assert(f);
+    fseek(f, 0, SEEK_END);
+    long fsz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *saved = malloc((size_t)fsz + 1); assert(saved);
+    size_t got = fread(saved, 1, (size_t)fsz, f); fclose(f);  // text mode: CRLF collapses, so got <= fsz
+    assert(got > 0);
+    saved[got] = 0;
+    assert(strstr(saved, "bg_fps = -1\n"));
+    free(saved);
+    g_settings.bg_fps = 15; settings_load();
+    assert(g_settings.bg_fps == BG_FPS_PAUSED);
+    f = fopen(argv[1], "a"); assert(f); fputs("bg_fps = pause\n", f); fclose(f);
+    g_settings.bg_fps = 30; settings_load();
+    assert(g_settings.bg_fps == BG_FPS_PAUSED);
+    f = fopen(argv[1], "a"); assert(f); fputs("bg_fps = 99\n", f); fclose(f);
+    g_settings.bg_fps = BG_FPS_PAUSED; settings_load();
+    assert(g_settings.bg_fps == BG_FPS_OFF);
     assert(g_settings.hotkey_menu == XCDE_KEY_INSERT && !g_settings.menu_pad_combo);
     assert(g_settings.hotkey_party == XCDE_KEY_F3 && g_settings.hotkey_screenshot == XCDE_KEY_PRINTSCREEN);
     assert(g_settings.hotkey_hud_config == XCDE_KEY_F8);
@@ -275,7 +398,7 @@ int main(int argc, char **argv) {
     // Quest drops alone must round-trip and mark unlocks Casual only at >1x.
     g_settings = (Settings){0};
     f = fopen(argv[1], "w"); assert(f);
-    fputs("cheat_quest_material_drops = 1\ncheat_quest_material_drops_percent = 500\n", f); fclose(f);
+    fputs("cheats_enabled = 1\ncheat_quest_material_drops = 1\ncheat_quest_material_drops_percent = 500\n", f); fclose(f);
     settings_load();
     assert(g_cheats_reported == 1);
     settings_save();
@@ -292,6 +415,20 @@ int main(int argc, char **argv) {
     fputs("cheat_quest_material_drops = 0\ncheat_quest_material_drops_percent = 500\n", f); fclose(f);
     settings_load();
     assert(g_cheats_reported == 0);
+    // [XCDE] Migration: a pre-switch ini (cheat on, no master key) keeps working with no re-picking.
+    g_settings = (Settings){0};
+    f = fopen(argv[1], "w"); assert(f);
+    fputs("cheat_quest_material_drops = 1\ncheat_quest_material_drops_percent = 500\n", f); fclose(f);
+    settings_load();
+    assert(g_settings.cheat_quest_material_drops && g_settings.cheats_enabled && g_cheats_reported == 1);
+    assert(xcde_cheats_snapshot().enabled[XCDE_CHEAT_QUEST_MATERIAL_DROPS]);
+    // ...but an explicit cheats_enabled = 0 stays off even with a cheat configured.
+    g_settings = (Settings){0};
+    f = fopen(argv[1], "w"); assert(f);
+    fputs("cheats_enabled = 0\ncheat_quest_material_drops = 1\ncheat_quest_material_drops_percent = 500\n", f); fclose(f);
+    settings_load();
+    assert(g_settings.cheat_quest_material_drops && !g_settings.cheats_enabled && g_cheats_reported == 0);
+    assert(xcde_cheats_snapshot().enabled[XCDE_CHEAT_QUEST_MATERIAL_DROPS] == false);
     // SSAA 1.5x and 2x round-trip through xcde.ini and parse legacy/alias tokens.
     assert(xcde_aa_parse("ssaa1.5") == AA_SSAA_1_5X && xcde_aa_parse("ssaa1.5x") == AA_SSAA_1_5X);
     assert(xcde_aa_parse("ssaa2") == AA_SSAA_2X && xcde_aa_parse("ssaa2x") == AA_SSAA_2X && xcde_aa_parse("ssaa") == AA_SSAA_2X);
@@ -317,7 +454,7 @@ int main(int argc, char **argv) {
     settings_save();
     settings_load();
     assert(g_settings.prompts == PROMPTS_AUTO);
-    // GH-368: auto-loot and loot notification suppression round-trip independently and are QoL (not Casual cheats).
+    // GH-368: auto-loot and loot notification suppression round-trip independently and are QoL (not Casual cheats, and not gated by cheats_enabled: no master key in these files).
     g_settings = (Settings){0};
     f = fopen(argv[1], "w"); assert(f);
     fputs("auto_loot_enemy_drops = 1\nsuppress_loot_notifications = 0\n", f); fclose(f);
@@ -357,7 +494,7 @@ int main(int argc, char **argv) {
     assert(xcde_dpad_action_valid(-1) == XCDE_DPAD_ACTION_NONE && xcde_dpad_action_valid(99) == XCDE_DPAD_ACTION_NONE);
     for (int a = XCDE_DPAD_ACTION_NONE; a < XCDE_DPAD_ACTION_COUNT; a++) {
         assert(xcde_dpad_action_parse(xcde_dpad_action_ini_name(a)) == a);
-        assert(xcde_dpad_action_label(a, true)[0] && xcde_dpad_action_label(a, false)[0]);
+        assert(xcde_dpad_action_label(a)[0]);  // (the English msgid; the UI localizes it)
     }
     g_settings = (Settings){0};
     f = fopen(argv[1], "w"); assert(f);
@@ -379,7 +516,7 @@ int main(int argc, char **argv) {
     settings_load();
     assert(g_settings.dpad_left_action == XCDE_DPAD_ACTION_HEART_TO_HEARTS);
     assert(g_settings.dpad_right_action == XCDE_DPAD_ACTION_SKILL_TREES);
-    // GH-379: overflow inventory stash round-trips and is QoL (not a Casual cheat).
+    // GH-379: overflow inventory stash round-trips and is QoL (not a Casual cheat, and not gated by cheats_enabled).
     g_settings = (Settings){0};
     f = fopen(argv[1], "w"); assert(f);
     fputs("overflow_inventory_stash = 1\n", f); fclose(f);

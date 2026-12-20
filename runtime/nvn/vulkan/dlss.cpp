@@ -1,4 +1,5 @@
 #include "../../platform.h"  // [XCDE] T275: timestamped diagnostics log (rt_logf)
+#include "../../ui/i18n.h"  // [XCDE] F1-menu DLSS notes in the player's UI language (embedded catalog)
 
 #ifdef _WIN32  // [XCDE] T-LINUX: the Streamline integration below is Windows-only
 #define VK_USE_PLATFORM_WIN32_KHR
@@ -41,8 +42,8 @@ static PFN_vkGetInstanceProcAddr p_proxyInstanceProcAddr;
 static PFun_slShutdown *p_slShutdown;
 extern "C" const char *dlss_status(void) { return dlss_note; }
 static void dlss_note_set(const char *text) { snprintf(dlss_note, sizeof dlss_note, "%s", text); DLOG("[dlss] %s\n", text); }
-// [XCDE] F1-menu / log text in the player's language (launcher_lang: 1 English, 0 Spanish), as the Linux path below does
-#define DLSS_TR(en, es) (g_settings.ui_lang ? (en) : (es))
+// [XCDE] F1-menu text in the player's UI language (the es argument is the retired second literal, kept for call-site shape)
+#define DLSS_TR(en, es) xcde_ui_text(g_settings.ui_lang, (en))
 // [XCDE] GitHub #216: NOT registered with atexit (see the note at the sl_initialized assignment in dlss_init_early).
 // atexit handlers run in reverse order of registration, and DLSS initialises after the window handler in device.c, so
 // an atexit shutdown ran BEFORE the renderer's quick exit: slShutdown unloaded the Streamline plugins while the render
@@ -70,7 +71,16 @@ static sl::FeatureRequirements reqs;
 // (a message repeated every frame is logged a few times only: keyed by the text after Streamline's "[...]" prefixes,
 // whose time stamp changes)
 static void sl_log(sl::LogType type, const char *msg) {
-    if (type == sl::LogType::eInfo) return;
+    if (type == sl::LogType::eInfo || !msg) return;
+    // [XCDE] #455: Streamline's Vulkan backend logs "isFormatSupported] Cannot have undefined format"
+    // 12 times per frame for untagged optional DLSS slots, causing 720 fflush/s and 10+ MB logs.
+    if (strstr(msg, "Cannot have undefined format")) {
+        static int undef_count;
+        if (++undef_count > 1) return;
+        DLOG("[dlss] %s[dlss] (suppressing further 'Cannot have undefined format' Streamline messages)\n", msg);
+        return;
+    }
+    // (custom: any other message repeated every frame is logged a few times only)
     const char *key = strrchr(msg, ']');
     key = key ? key + 1 : msg;
     static struct { char text[160]; int n; } seen[64];
@@ -86,12 +96,12 @@ static void sl_log(sl::LogType type, const char *msg) {
 // Before the Vulkan instance: load Streamline with the DLSS plugin (only when DLSS is the chosen upscaler).
 extern "C" bool dlss_init_early(void) {
     if ((!g_settings.upscaler_auto && g_settings.upscaler != UPSCALE_DLSS) || getenv("XCDE_TMP_OFF")) {
-        dlss_note_set(DLSS_TR("DLSS not requested (choose Automatic or DLSS and restart)", "DLSS no solicitado (elige Automático o DLSS y reinicia)")); return false;
+        dlss_note_set(DLSS_TR("DLSS not requested (choose Automatic or DLSS and restart)", "")); return false;
     }
     uint32_t count = 0; char error[512];
     XcdeGpu *adapters = xcde_gpu_scan(&count, error, sizeof error);
     XcdeGpuInfo *infos = count ? (XcdeGpuInfo *)calloc(count, sizeof *infos) : nullptr;
-    if (!adapters || !infos) { free(adapters); free(infos); dlss_note_set(DLSS_TR("Could not probe Vulkan adapter", "No se pudo comprobar el adaptador Vulkan")); return false; }
+    if (!adapters || !infos) { free(adapters); free(infos); dlss_note_set(DLSS_TR("Could not probe Vulkan adapter", "")); return false; }
     for (uint32_t i = 0; i < count; ++i) infos[i] = adapters[i].info;
     bool fallback;
     int selected = xcde_gpu_choose(infos, count, getenv("LARECOMP_GPU"), g_settings.gpu_uuid, g_settings.gpu_index, &fallback);
@@ -99,18 +109,18 @@ extern "C" bool dlss_init_early(void) {
         10 + (int)VK_API_VERSION_MINOR(xcde_vk_loader_version()), g_settings.vulkan_api, &fallback) : 0;
     bool nvidia = selected >= 0 && infos[selected].vendor == 0x10de;
     free(adapters); free(infos);
-    if (!nvidia) { dlss_note_set(DLSS_TR("Selected GPU is not NVIDIA RTX; DLSS disabled", "La GPU seleccionada no es NVIDIA RTX; DLSS desactivado")); return false; }
-    if (route < 13) { dlss_note_set(DLSS_TR("DLSS requires Vulkan 1.3 or 1.4 route", "DLSS requiere la ruta Vulkan 1.3 o 1.4")); return false; }
+    if (!nvidia) { dlss_note_set(DLSS_TR("Selected GPU is not NVIDIA RTX; DLSS disabled", "")); return false; }
+    if (route < 13) { dlss_note_set(DLSS_TR("DLSS requires Vulkan 1.3 or 1.4 route", "")); return false; }
     wchar_t dir[MAX_PATH];
     DWORD n = GetModuleFileNameW(NULL, dir, MAX_PATH);
-    if (!n || n >= MAX_PATH) { dlss_note_set(DLSS_TR("Executable path unavailable", "Ruta del ejecutable no disponible")); return false; }
+    if (!n || n >= MAX_PATH) { dlss_note_set(DLSS_TR("Executable path unavailable", "")); return false; }
     while (n && dir[n - 1] != L'\\' && dir[n - 1] != L'/') n--;
     dir[n] = 0;
     wchar_t path[MAX_PATH + 32];
     swprintf(path, MAX_PATH + 32, L"%lssl.interposer.dll", dir);
-    if (!xcde_nvidia_signature(path)) { dlss_note_set(DLSS_TR("Official DLSS runtime missing or its NVIDIA signature is invalid", "Falta el runtime oficial o su firma NVIDIA no es válida")); return false; }
+    if (!xcde_nvidia_signature(path)) { dlss_note_set(DLSS_TR("Official DLSS runtime missing or its NVIDIA signature is invalid", "")); return false; }
     sl_mod = LoadLibraryExW(path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!sl_mod) { snprintf(dlss_note, sizeof dlss_note, DLSS_TR("Could not load DLSS (Win32 %lu). Check the DLLs and Visual C++ x64", "No se pudo cargar DLSS (Win32 %lu). Comprueba DLL y Visual C++ x64"), GetLastError()); DLOG("[dlss] %s\n", dlss_note); return false; }
+    if (!sl_mod) { snprintf(dlss_note, sizeof dlss_note, DLSS_TR("Could not load DLSS (Win32 %lu). Check the DLLs and Visual C++ x64", ""), GetLastError()); DLOG("[dlss] %s\n", dlss_note); return false; }
 #define GET(f) p_##f = (PFun_##f *)(void *)GetProcAddress(sl_mod, #f)
     GET(slShutdown); GET(slInit); GET(slGetFeatureRequirements); GET(slSetVulkanInfo); GET(slIsFeatureSupported); GET(slGetFeatureFunction);
     GET(slGetNewFrameToken); GET(slSetConstants); GET(slSetTagForFrame); GET(slEvaluateFeature);
@@ -120,7 +130,7 @@ extern "C" bool dlss_init_early(void) {
     if (!p_slInit || !p_slShutdown || !p_slGetFeatureRequirements || !p_slSetVulkanInfo || !p_slEvaluateFeature ||
         !p_slIsFeatureSupported || !p_slGetFeatureFunction || !p_slGetNewFrameToken || !p_slSetConstants ||
         !p_slSetTagForFrame || !p_proxyDeviceProcAddr || !p_proxyInstanceProcAddr) {
-        dlss_note_set(DLSS_TR("Streamline runtime lacks required functions", "El runtime Streamline no contiene todas las funciones requeridas"));
+        dlss_note_set(DLSS_TR("Streamline runtime lacks required functions", ""));
         return false;
     }
     static const wchar_t *paths[1];
@@ -142,12 +152,12 @@ extern "C" bool dlss_init_early(void) {
     pref.projectId = "5b7c1d8e-6a4f-4e1d-9c3a-2f8e7d6b5a41";
     pref.renderAPI = sl::RenderAPI::eVulkan;
     sl::Result r = p_slInit(pref, sl::kSDKVersion);
-    if (r != sl::Result::eOk) { snprintf(dlss_note, sizeof dlss_note, DLSS_TR("Streamline failed to start (SDK %d)", "Streamline no pudo iniciarse (SDK %d)"), (int)r); DLOG("[dlss] %s\n", dlss_note); return false; }
+    if (r != sl::Result::eOk) { snprintf(dlss_note, sizeof dlss_note, DLSS_TR("Streamline failed to start (SDK %d)", ""), (int)r); DLOG("[dlss] %s\n", dlss_note); return false; }
     sl_initialized = true;  // [XCDE] GitHub #216: no atexit(dlss_shutdown) here (the note at dlss_shutdown has the reason)
     r = p_slGetFeatureRequirements(sl::kFeatureDLSS, reqs);
-    if (r != sl::Result::eOk) { snprintf(dlss_note, sizeof dlss_note, DLSS_TR("Could not load the DLSS plugin (SDK %d)", "No se pudo cargar el plugin DLSS (SDK %d)"), (int)r); DLOG("[dlss] %s\n", dlss_note); return false; }
+    if (r != sl::Result::eOk) { snprintf(dlss_note, sizeof dlss_note, DLSS_TR("Could not load the DLSS plugin (SDK %d)", ""), (int)r); DLOG("[dlss] %s\n", dlss_note); return false; }
     sl_ok = true;
-    dlss_note_set(DLSS_TR("Official runtime loaded; checking RTX GPU/driver", "Runtime oficial cargado; comprobando GPU/controlador RTX"));
+    dlss_note_set(DLSS_TR("Official runtime loaded; checking RTX GPU/driver", ""));
     DLOG("[dlss] Streamline loaded: %u instance / %u device extensions, %u + %u extra queues\n", reqs.vkNumInstanceExtensions,
          reqs.vkNumDeviceExtensions, reqs.vkNumGraphicsQueuesRequired, reqs.vkNumComputeQueuesRequired);
     return true;
@@ -194,7 +204,7 @@ extern "C" void dlss_validate_adapter(VkPhysicalDevice phys, uint32_t api, uint3
         if (!queues || qfam >= nq || required > queues[qfam].queueCount || required > 16) supported = false;
         free(queues);
     }
-    if (!supported) { sl_ok = dlss_ok = false; dlss_note_set(DLSS_TR("GPU/driver lacks the Vulkan DLSS requirements; using fallback upscaling", "GPU/controlador sin los requisitos DLSS de Vulkan; se usa escalado alternativo")); }
+    if (!supported) { sl_ok = dlss_ok = false; dlss_note_set(DLSS_TR("GPU/driver lacks the Vulkan DLSS requirements; using fallback upscaling", "")); }
 }
 
 // The device's extensions (appended to ext[*n]) and features (OR-ed into f12 / f13); extra queues it asks for.
@@ -210,7 +220,7 @@ extern "C" void dlss_device_requirements(VkInstance inst, VkPhysicalDevice phys,
         for (uint32_t j = 0; j < *n; ++j) present |= !strcmp(ext[j], reqs.vkDeviceExtensions[i]);
         if (!present) ++additional;
     }
-    if (*n > max || additional > max - *n) { sl_ok = false; dlss_note_set(DLSS_TR("Too many optional DLSS extensions; using fallback upscaling", "Demasiadas extensiones opcionales DLSS; se usa escalado alternativo")); return; }
+    if (*n > max || additional > max - *n) { sl_ok = false; dlss_note_set(DLSS_TR("Too many optional DLSS extensions; using fallback upscaling", "")); return; }
     for (uint32_t i = 0; i < reqs.vkNumDeviceExtensions && *n < max; i++) {
         bool dup = false;
         for (uint32_t j = 0; j < *n; j++) dup |= !strcmp(ext[j], reqs.vkDeviceExtensions[i]);
@@ -242,12 +252,12 @@ extern "C" void dlss_device_created(VkInstance inst, VkPhysicalDevice phys, VkDe
     info.computeQueueIndex = compute_index;
     sl_device = dev;
     sl::Result r = p_slSetVulkanInfo(info);
-    if (r != sl::Result::eOk) { snprintf(dlss_note, sizeof dlss_note, DLSS_TR("Could not set up DLSS on Vulkan (SDK %d)", "No se pudo preparar DLSS en Vulkan (SDK %d)"), (int)r); DLOG("[dlss] %s\n", dlss_note); sl_ok = false; return; }
+    if (r != sl::Result::eOk) { snprintf(dlss_note, sizeof dlss_note, DLSS_TR("Could not set up DLSS on Vulkan (SDK %d)", ""), (int)r); DLOG("[dlss] %s\n", dlss_note); sl_ok = false; return; }
     sl::AdapterInfo ai{};
     VkPhysicalDevice pd = phys;
     ai.vkPhysicalDevice = pd;
     r = p_slIsFeatureSupported(sl::kFeatureDLSS, ai);
-    if (r != sl::Result::eOk) { sl_ok = false; snprintf(dlss_note, sizeof dlss_note, DLSS_TR("DLSS not supported on this GPU/driver (SDK %d)", "DLSS no compatible con esta GPU/controlador (SDK %d)"), (int)r); DLOG("[dlss] %s\n", dlss_note); return; }
+    if (r != sl::Result::eOk) { sl_ok = false; snprintf(dlss_note, sizeof dlss_note, DLSS_TR("DLSS not supported on this GPU/driver (SDK %d)", ""), (int)r); DLOG("[dlss] %s\n", dlss_note); return; }
     void *f = nullptr;
     if (p_slGetFeatureFunction(sl::kFeatureDLSS, "slDLSSSetOptions", f) != sl::Result::eOk || !f) {
         DLOG("[dlss] slDLSSSetOptions missing\n");
@@ -265,7 +275,7 @@ extern "C" bool dlss_create_surface(void *sdl_window, VkInstance instance, VkPhy
     auto destroy = (PFN_vkDestroySurfaceKHR)p_proxyInstanceProcAddr(instance, "vkDestroySurfaceKHR");
     HWND hwnd = (HWND)SDL_GetPointerProperty(SDL_GetWindowProperties((SDL_Window *)sdl_window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
     if (!create || !destroy || !hwnd) {
-        dlss_note_set(DLSS_TR("Missing hook or window for the DLSS surface", "Falta el hook o la ventana para preparar la superficie DLSS"));
+        dlss_note_set(DLSS_TR("Missing hook or window for the DLSS surface", ""));
         return false;
     }
     VkWin32SurfaceCreateInfoKHR info{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
@@ -275,7 +285,7 @@ extern "C" bool dlss_create_surface(void *sdl_window, VkInstance instance, VkPhy
     VkSurfaceKHR hooked = VK_NULL_HANDLE;
     VkResult r = create(instance, &info, nullptr, &hooked);
     if (r != VK_SUCCESS || !hooked) {
-        snprintf(dlss_note, sizeof dlss_note, DLSS_TR("Streamline surface failed (Vulkan %d)", "Falló la superficie Streamline (Vulkan %d)"), (int)r);
+        snprintf(dlss_note, sizeof dlss_note, DLSS_TR("Streamline surface failed (Vulkan %d)", ""), (int)r);
         DLOG("[dlss] %s\n", dlss_note);
         return false;
     }
@@ -283,13 +293,13 @@ extern "C" bool dlss_create_surface(void *sdl_window, VkInstance instance, VkPhy
     r = vkGetPhysicalDeviceSurfaceSupportKHR(phys, qfam, hooked, &present);
     if (r != VK_SUCCESS || !present) {
         destroy(instance, hooked, nullptr);
-        snprintf(dlss_note, sizeof dlss_note, DLSS_TR("The queue cannot present the Streamline surface (Vulkan %d)", "La cola no puede presentar la superficie Streamline (Vulkan %d)"), (int)r);
+        snprintf(dlss_note, sizeof dlss_note, DLSS_TR("The queue cannot present the Streamline surface (Vulkan %d)", ""), (int)r);
         DLOG("[dlss] %s\n", dlss_note);
         return false;
     }
     *surface = hooked;
     sl_surface_ready = true;
-    dlss_note_set(DLSS_TR("DLSS Super Resolution available on the active GPU", "DLSS Super Resolution disponible en la GPU activa"));
+    dlss_note_set(DLSS_TR("DLSS Super Resolution available on the active GPU", ""));
     return true;
 }
 
@@ -403,7 +413,7 @@ extern "C" bool dlss_evaluate(VkCommandBuffer cb, const TexBackend *color, const
     const sl::BaseStructure *inputs[] = {&vp};
     sl::Result r = p_slEvaluateFeature(sl::kFeatureDLSS, *token, inputs, 1, (sl::CommandBuffer *)cb);
     vk_external_state_changed(); // SDK may change pipeline, descriptors and dynamic state
-    if (r != sl::Result::eOk) { snprintf(dlss_note, sizeof dlss_note, DLSS_TR("DLSS dispatch failed (SDK %d); frame used fallback upscaling", "DLSS dispatch falló (SDK %d); frame con escalado alternativo"), (int)r); static int n; if (n++ < 5) DLOG("[dlss] %s\n", dlss_note); return false; }
+    if (r != sl::Result::eOk) { snprintf(dlss_note, sizeof dlss_note, DLSS_TR("DLSS dispatch failed (SDK %d); frame used fallback upscaling", ""), (int)r); static int n; if (n++ < 5) DLOG("[dlss] %s\n", dlss_note); return false; }
     return true;
 }
 extern "C" void dlss_reset(void) {}
@@ -556,8 +566,7 @@ static bool find_feature_dir(char *out, size_t cap) {
 
 extern "C" bool dlss_init_early(void) {
     if ((!g_settings.upscaler_auto && g_settings.upscaler != UPSCALE_DLSS) || getenv("XCDE_TMP_OFF") || getenv("XCDE_PRECOMPILING")) {
-        dlss_note_set(g_settings.ui_lang ? "DLSS not requested (choose Automatic or DLSS and restart)"
-                                         : "DLSS no solicitado (elige Automático o DLSS y reinicia)");
+        dlss_note_set(xcde_ui_text(g_settings.ui_lang, "DLSS not requested (choose Automatic or DLSS and restart)"));
         return false;
     }
     uint32_t count = 0; char error[512];
@@ -565,7 +574,7 @@ extern "C" bool dlss_init_early(void) {
     XcdeGpuInfo *infos = count ? (XcdeGpuInfo *)calloc(count, sizeof *infos) : nullptr;
     if (!adapters || !infos) {
         free(adapters); free(infos);
-        dlss_note_set(g_settings.ui_lang ? "Could not probe Vulkan adapter" : "No se pudo comprobar el adaptador Vulkan");
+        dlss_note_set(xcde_ui_text(g_settings.ui_lang, "Could not probe Vulkan adapter"));
         return false;
     }
     for (uint32_t i = 0; i < count; ++i) infos[i] = adapters[i].info;
@@ -576,19 +585,16 @@ extern "C" bool dlss_init_early(void) {
     bool nvidia = selected >= 0 && infos[selected].vendor == 0x10de;
     free(adapters); free(infos);
     if (!nvidia) {
-        dlss_note_set(g_settings.ui_lang ? "Selected GPU is not NVIDIA RTX; DLSS disabled"
-                                         : "La GPU seleccionada no es NVIDIA RTX; DLSS desactivado");
+        dlss_note_set(xcde_ui_text(g_settings.ui_lang, "Selected GPU is not NVIDIA RTX; DLSS disabled"));
         return false;
     }
     if (route < 13) {
-        dlss_note_set(g_settings.ui_lang ? "DLSS requires Vulkan 1.3 or 1.4 route"
-                                         : "DLSS requiere la ruta Vulkan 1.3 o 1.4");
+        dlss_note_set(xcde_ui_text(g_settings.ui_lang, "DLSS requires Vulkan 1.3 or 1.4 route"));
         return false;
     }
     char feature_dir[4096];
     if (!find_feature_dir(feature_dir, sizeof feature_dir) || !load_dlss_module()) {
-        dlss_note_set(g_settings.ui_lang ? "Linux NVIDIA NGX DLSS runtime not installed"
-                                         : "Falta el runtime NVIDIA NGX DLSS para Linux");
+        dlss_note_set(xcde_ui_text(g_settings.ui_lang, "Linux NVIDIA NGX DLSS runtime not installed"));
         return false;
     }
     char cache[4096];
@@ -603,13 +609,11 @@ extern "C" bool dlss_init_early(void) {
         }
     }
     if (!p_ngx_init(feature_dir, cache)) {
-        dlss_note_set(g_settings.ui_lang ? "NVIDIA NGX initialization failed"
-                                         : "No se pudo iniciar NVIDIA NGX");
+        dlss_note_set(xcde_ui_text(g_settings.ui_lang, "NVIDIA NGX initialization failed"));
         return false;
     }
     ngx_prepared = true;  // [XCDE] GitHub #216: no atexit(dlss_shutdown_linux) here (the note at the function has the reason)
-    dlss_note_set(g_settings.ui_lang ? "NVIDIA NGX runtime loaded; checking RTX GPU/driver"
-                                     : "Runtime NVIDIA NGX cargado; comprobando GPU/controlador RTX");
+    dlss_note_set(xcde_ui_text(g_settings.ui_lang, "NVIDIA NGX runtime loaded; checking RTX GPU/driver"));
     return true;
 }
 
@@ -625,8 +629,7 @@ extern "C" void dlss_validate_adapter(VkPhysicalDevice phys, uint32_t api, uint3
     if (api < VK_API_VERSION_1_3 || props.vendorID != 0x10de) {
         ngx_prepared = ngx_ok = false;
         if (p_ngx_shutdown) p_ngx_shutdown();
-        dlss_note_set(g_settings.ui_lang ? "GPU/driver lacks Vulkan 1.3+ NVIDIA RTX support for DLSS"
-                                         : "GPU/controlador sin los requisitos DLSS de Vulkan; se usa escalado alternativo");
+        dlss_note_set(xcde_ui_text(g_settings.ui_lang, "GPU/driver lacks Vulkan 1.3+ NVIDIA RTX support for DLSS"));
     }
 }
 
@@ -640,8 +643,7 @@ extern "C" void dlss_device_requirements(VkInstance inst, VkPhysicalDevice phys,
     if (!p_ngx_device_exts(inst, phys, ext, n, max)) {
         ngx_prepared = false;
         if (p_ngx_shutdown) p_ngx_shutdown();
-        dlss_note_set(g_settings.ui_lang ? "DLSS device requirements unsupported on this GPU/driver"
-                                         : "Requisitos de dispositivo DLSS no compatibles en esta GPU/controlador");
+        dlss_note_set(xcde_ui_text(g_settings.ui_lang, "DLSS device requirements unsupported on this GPU/driver"));
         return;
     }
     bool needs_address = false;
@@ -655,8 +657,7 @@ extern "C" void dlss_device_requirements(VkInstance inst, VkPhysicalDevice phys,
         *n = original_count;
         ngx_prepared = false;
         if (p_ngx_shutdown) p_ngx_shutdown();
-        dlss_note_set(g_settings.ui_lang ? "Required bufferDeviceAddress unavailable; using fallback"
-                                         : "Falta bufferDeviceAddress requerido para DLSS; se usa escalado alternativo");
+        dlss_note_set(xcde_ui_text(g_settings.ui_lang, "Required bufferDeviceAddress unavailable; using fallback"));
         return;
     }
     f12->bufferDeviceAddress = VK_TRUE;
@@ -668,11 +669,9 @@ extern "C" void dlss_device_created(VkInstance inst, VkPhysicalDevice phys, VkDe
     p_ngx_device_created(inst, phys, dev, qfam);
     ngx_ok = p_ngx_available();
     if (ngx_ok) {
-        dlss_note_set(g_settings.ui_lang ? "DLSS Super Resolution / DLAA available on active GPU"
-                                         : "DLSS Super Resolution / DLAA disponible en la GPU activa");
+        dlss_note_set(xcde_ui_text(g_settings.ui_lang, "DLSS Super Resolution / DLAA available on active GPU"));
     } else {
-        dlss_note_set(g_settings.ui_lang ? "DLSS unavailable on this GPU or driver update required"
-                                         : "DLSS no compatible con esta GPU o requiere actualizar controlador");
+        dlss_note_set(xcde_ui_text(g_settings.ui_lang, "DLSS unavailable on this GPU or driver update required"));
     }
 }
 

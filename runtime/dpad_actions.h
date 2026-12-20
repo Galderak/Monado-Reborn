@@ -74,7 +74,8 @@ static inline int xcde_dpad_action_parse(const char *v) {
     return XCDE_DPAD_ACTION_NONE;
 }
 
-static inline const char *xcde_dpad_action_label(int a, bool english) {
+// The English catalog msgid; UI callers pass it through xcde_ui_text() (this header is also used by C settings code).
+static inline const char *xcde_dpad_action_label(int a) {
     static const char *const en[XCDE_DPAD_ACTION_COUNT] = {
         "None (default)",
         "Change Time",
@@ -93,26 +94,8 @@ static inline const char *xcde_dpad_action_label(int a, bool english) {
         "Switch character (previous)",
         "Switch character (next)",
     };
-    static const char *const es[XCDE_DPAD_ACTION_COUNT] = {
-        "Ninguna (por defecto)",
-        "Cambiar hora",
-        "Mapas de zona",
-        "Registro de misiones",
-        "Objetos",
-        "Cambiar equipo",
-        "Artes",
-        "Árboles de poderes",
-        "Afinigrama",
-        "Colecciopedia",
-        "Conversaciones",
-        "Logros",
-        "Menú principal",
-        "Menú de sistema",
-        "Cambiar personaje (anterior)",
-        "Cambiar personaje (siguiente)",
-    };
     int idx = xcde_dpad_action_valid(a);
-    return english ? en[idx] : es[idx];
+    return en[idx];
 }
 
 static inline bool xcde_dpad_action_is_party_switch(int a) {

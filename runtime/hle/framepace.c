@@ -259,7 +259,11 @@ static bool pace_trace_on(void) {
 }
 void xcde_present_pace_wait(void) {
     extern bool xcde_window_focused(void);
-    bool bg_cap = !diag_deterministic() && g_settings.bg_fps > 0 && !xcde_window_focused();
+    // [XCDE] GH-406: Paused counts here too (no present pacing while suspended), but this thread never
+    // blocks: the frame-boundary limiter thread below is the one that suspends, so an in-flight present finishes.
+    bool focused = xcde_window_focused();
+    bool bg_cap = !diag_deterministic() && (xcde_bg_cap_active(g_settings.bg_fps, focused) ||
+                                            xcde_bg_pause_active(g_settings.bg_fps, focused));
     if (bg_cap || !present_pace_enabled()) return;
     int target = xcde_present_fps();
     uint64_t now = plat_now_ns();
@@ -276,9 +280,40 @@ void xcde_present_pace_wait(void) {
     if (wake) pace_sleep_until(wake, now, false);
 }
 
+// [XCDE] GH-406: "Paused" background mode. Blocks the guest's frame thread at the frame boundary until the
+// window regains focus (or the setting changes), so simulation and rendering stop entirely instead of
+// running at a capped rate. The UI thread keeps pumping SDL events meanwhile, so focus regain and window
+// close (exit(0) in device.c's ui_run) still work while suspended. The stall watchdog is told to stand
+// down -- a suspended game is not stalled -- and both pacers are re-anchored on resume, so the long gap
+// cannot trigger burst catch-up frames. Deterministic runs never suspend (virtual time, no host window).
+static void bg_pause_wait(void) {
+    extern bool xcde_window_focused(void);
+    LOG("[bg] window unfocused: game paused until it regains focus\n");
+    diag_watchdog_set_paused(true);
+    while (!diag_deterministic() && xcde_bg_pause_active(g_settings.bg_fps, xcde_window_focused()))
+        plat_sleep_until_ns(plat_now_ns() + 10000000ull);  // 10 ms poll: ~0% CPU, resumes within one frame
+    diag_watchdog_set_paused(false);
+    {   // Re-anchor the overlay meters and the frame-time loggers at the resume (weak: absent in headless
+        // builds without the menu / Vulkan device); otherwise they graph/report the suspended wall-time
+        // as one giant frame.
+        extern void menu_fps_suspend_resumed(void) __attribute__((weak));
+        if (menu_fps_suspend_resumed) menu_fps_suspend_resumed();
+        extern void xcde_bg_suspend_resumed(void) __attribute__((weak));
+        if (xcde_bg_suspend_resumed) xcde_bg_suspend_resumed();
+    }
+    xcde_early_limiter_reset(&early_lim);
+    pthread_mutex_lock(&present_pacer_lock);
+    xcde_present_pacer_reset(&present_pacer);
+    pthread_mutex_unlock(&present_pacer_lock);
+    LOG("[bg] window focused again: game resumed\n");
+}
+
 static void early_limiter_pace(void) {
     extern bool xcde_window_focused(void);
-    bool bg_cap = !diag_deterministic() && g_settings.bg_fps > 0 && !xcde_window_focused();
+    bool focused = xcde_window_focused();
+    if (!diag_deterministic() && xcde_bg_pause_active(g_settings.bg_fps, focused)) bg_pause_wait();
+    // (re-read focus here: after a suspension it has changed, and the setting may have too)
+    bool bg_cap = !diag_deterministic() && xcde_bg_cap_active(g_settings.bg_fps, xcde_window_focused());
     if (!bg_cap && !early_limiter_active()) {
         xcde_early_limiter_reset(&early_lim);
         pthread_mutex_lock(&present_pacer_lock);

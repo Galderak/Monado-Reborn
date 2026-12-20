@@ -18,7 +18,7 @@ describes the project at its start. The documentation index is [`docs/README.md`
 | `cmake/` | CMake helpers (zig toolchain file, upscaler DLL copy script). |
 | `packaging/linux/` | AppImage glue: `AppRun`, desktop entry and icon. |
 | `.github/workflows/` | `ci.yml` (unit tests, guards, Windows component build) and `release.yml` (release packages via CMake). |
-| root `*.bat` | Windows double-click entry points for players: building, playing, diagnostics, portable packaging, cache cleanup. |
+| root `*.bat` | Windows double-click entry points for players: building, portable packaging, cache cleanup. Playing is `build/xcde_launcher.exe` directly (diagnostics: its `--metrics` / `--stutter-diagnostics` flags). |
 | `CMakeLists.txt`, `CMakePresets.json` | Canonical build for releases and for an incremental local build. |
 
 ## runtime/

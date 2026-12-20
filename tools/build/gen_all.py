@@ -39,12 +39,14 @@ def main(argv=None):
     gen = os.path.join(ROOT, 'tools', 'lifter', 'gen.py')
     procs = []
     t0 = time.time()
-    for m in prof['modules']:
-        if not m['lift']:
-            continue
+    lifted = [m for m in prof['modules'] if m['lift']]
+    for m in lifted:
         out = os.path.join(a.out, m['name'])
         cmd = [sys.executable, '-E', '-s', gen, m['name'], os.path.join(a.exefs, m['name']), m['base'], out,
                '--simd', a.simd, '--patches', a.patches, '--hle', a.hle]
+        for peer in lifted:
+            if peer['name'] != m['name']:
+                cmd += ['--peer', f'{os.path.join(a.exefs, peer["name"])}:{peer["base"]}']
         log = open(os.path.join(a.out, m['name'] + '.log'), 'w') if os.path.isdir(a.out) else None
         if log is None:
             os.makedirs(a.out, exist_ok=True)

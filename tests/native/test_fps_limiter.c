@@ -41,6 +41,36 @@ int main(void) {
     assert(xcde_fps_limiter_valid(FPS_LIMITER_EARLY) == FPS_LIMITER_EARLY);
     assert(xcde_fps_limiter_valid(99) == FPS_LIMITER_DEFAULT);
 
+    // Background behaviour (GH-406): off / 15 / 30 caps, or Paused (a suspend, not an fps target)
+    assert(xcde_bg_fps_parse("0") == BG_FPS_OFF);
+    assert(xcde_bg_fps_parse("15") == 15);
+    assert(xcde_bg_fps_parse("30") == 30);
+    assert(xcde_bg_fps_parse("-1") == BG_FPS_PAUSED);
+    assert(xcde_bg_fps_parse("pause") == BG_FPS_PAUSED);
+    assert(xcde_bg_fps_parse("paused") == BG_FPS_PAUSED);
+    assert(xcde_bg_fps_parse("99") == BG_FPS_OFF);
+    assert(xcde_bg_fps_parse("-2") == BG_FPS_OFF);
+    assert(xcde_bg_fps_parse("30abc") == BG_FPS_OFF);
+    assert(xcde_bg_fps_parse("bogus") == BG_FPS_OFF);
+    assert(xcde_bg_fps_parse("") == BG_FPS_OFF);
+    assert(xcde_bg_fps_parse(NULL) == BG_FPS_OFF);
+    assert(xcde_bg_fps_valid(BG_FPS_PAUSED) == BG_FPS_PAUSED);
+    assert(xcde_bg_fps_valid(0) == 0 && xcde_bg_fps_valid(15) == 15 && xcde_bg_fps_valid(30) == 30);
+    assert(xcde_bg_fps_valid(99) == 0 && xcde_bg_fps_valid(-2) == 0);
+    // The suspend engages only when unfocused, and Paused never acts as an fps cap target
+    assert(xcde_bg_pause_active(BG_FPS_PAUSED, false));
+    assert(!xcde_bg_pause_active(BG_FPS_PAUSED, true));
+    assert(!xcde_bg_pause_active(15, false) && !xcde_bg_pause_active(BG_FPS_OFF, false));
+    assert(xcde_bg_cap_active(15, false) && xcde_bg_cap_active(30, false));
+    assert(!xcde_bg_cap_active(BG_FPS_PAUSED, false) && !xcde_bg_cap_active(15, true));
+    // Combo index mapping (F1 menu and launcher share it)
+    assert(xcde_bg_fps_from_index(0) == BG_FPS_OFF && xcde_bg_fps_from_index(1) == 15);
+    assert(xcde_bg_fps_from_index(2) == 30 && xcde_bg_fps_from_index(3) == BG_FPS_PAUSED);
+    assert(xcde_bg_fps_from_index(99) == BG_FPS_OFF && xcde_bg_fps_from_index(-1) == BG_FPS_OFF);
+    for (int i = 0; i < BG_FPS_CHOICE_COUNT; i++)
+        assert(xcde_bg_fps_index(xcde_bg_fps_from_index(i)) == i);
+    assert(xcde_bg_fps_index(99) == 0);
+
     // Early limiter fixed-cadence state machine
     XcdeEarlyLimiter lim = {0};
     uint64_t t = 1000000000ull;  // 1.0 s

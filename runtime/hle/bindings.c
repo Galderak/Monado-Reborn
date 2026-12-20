@@ -10,6 +10,7 @@
 #include "../key_names.h"
 
 _Static_assert(PADB_LTRIGGER == SDL_GAMEPAD_BUTTON_COUNT, "trigger pseudo-buttons follow SDL's buttons");
+_Static_assert(PADB_HOST_COUNT == XCDE_PAD_HOSTS, "key_names.h pad names cover every host button");
 
 // Defaults: Nintendo layout by position (east = A, south = B, north = X, west = Y), triggers = ZL / ZR;
 // [XCDE] keyboard + mouse as an MMO: WASD move, the mouse (right button held) or numpad 8/5/4/6 the camera, F / Enter
@@ -54,6 +55,7 @@ static const char *const k_pad_ini[PADB_HOST_COUNT] = {
     "south", "east", "west", "north", "back", "guide", "start", "lstick", "rstick", "lshoulder", "rshoulder",
     "dpad_up", "dpad_down", "dpad_left", "dpad_right", "misc1", "rpaddle1", "lpaddle1", "rpaddle2", "lpaddle2",
     "touchpad", "misc2", "misc3", "misc4", "misc5", "misc6", "ltrigger", "rtrigger",
+    "label_a", "label_b", "label_x", "label_y",  // [XCDE] GitHub #387 (input_bind.h PADB_LABEL_*)
 };
 
 int bind_slot_from_name(const char *name) {
@@ -73,16 +75,19 @@ const char *bind_pad_label(int host, int fam) {
         "B", "A", "Y", "X", "Minus", "Home", "Plus", "Left stick press", "Right stick press", "L", "R",
         "D-pad Up", "D-pad Down", "D-pad Left", "D-pad Right", "Capture", "Right paddle 1", "Left paddle 1",
         "Right paddle 2", "Left paddle 2", "Touchpad", "Misc 2", "Misc 3", "Misc 4", "Misc 5", "Misc 6", "ZL", "ZR",
+        "A", "B", "X", "Y",
     };
     static const char *const xb[PADB_HOST_COUNT] = {
         "A", "B", "X", "Y", "View", "Xbox", "Menu", "LS (press)", "RS (press)", "LB", "RB",
         "D-pad Up", "D-pad Down", "D-pad Left", "D-pad Right", "Share", "Paddle P1", "Paddle P3",
         "Paddle P2", "Paddle P4", "Touchpad", "Misc 2", "Misc 3", "Misc 4", "Misc 5", "Misc 6", "LT", "RT",
+        "A", "B", "X", "Y",
     };
     static const char *const ps[PADB_HOST_COUNT] = {
         "Cross", "Circle", "Square", "Triangle", "Create", "PS", "Options", "L3", "R3", "L1", "R1",
         "D-pad Up", "D-pad Down", "D-pad Left", "D-pad Right", "Mute", "Right back button", "Left back button",
         "Right Fn", "Left Fn", "Touchpad", "Misc 2", "Misc 3", "Misc 4", "Misc 5", "Misc 6", "L2", "R2",
+        "Cross", "Circle", "Square", "Triangle",
     };
     if (host < 0 || host >= PADB_HOST_COUNT) return "(none)";
     return fam == 1 ? xb[host] : fam == 2 ? ps[host] : nin[host];
@@ -139,7 +144,26 @@ bool bind_is_default_slot(int dev, int slot) {
                                : g_bind_key[slot] == k_def_key[slot];
 }
 
-int bind_prompt_host(int slot) { return slot >= 0 && slot < BIND_PAD_COUNT ? g_bind_pad[slot] : -1; }
+int bind_pad_physical(int host) {
+    return host >= PADB_LABEL_A && host <= PADB_LABEL_Y ? input_face_label_button(host - PADB_LABEL_A) : host;
+}
+int bind_prompt_host(int slot) { return slot >= 0 && slot < BIND_PAD_COUNT ? bind_pad_physical(g_bind_pad[slot]) : -1; }
+
+// [XCDE] GitHub #387: the face buttons in one go (key_names.h xcde_pad_face_layouts; the other inputs keep theirs)
+void bind_pad_set_face_layout(int layout) {
+    if (layout < 0 || layout > 1) return;
+    for (int i = 0; i < 4; i++) g_bind_pad[BIND_A + i] = (int16_t)xcde_pad_face_layouts[layout][i];
+    LOG("[input] controller face buttons: %s\n", layout ? "by the letters on the pad" : "Switch layout (by position)");
+    result(5, BIND_DEV_PAD, -1, -1);
+}
+int bind_pad_face_layout(void) {
+    for (int l = 0; l < 2; l++) {
+        int i = 0;
+        while (i < 4 && g_bind_pad[BIND_A + i] == xcde_pad_face_layouts[l][i]) i++;
+        if (i == 4) return l;
+    }
+    return -1;
+}
 
 // ------------------------------------------------------------------ capture
 static _Atomic int cap_dev = -1, cap_slot = -1;
@@ -206,6 +230,13 @@ bool bind_capture_event(const SDL_Event *e) {
     case SDL_EVENT_KEY_DOWN:
         if (e->key.repeat) return true;
         if (e->key.scancode == SDL_SCANCODE_ESCAPE) { bind_capture_cancel(); return true; }
+        if (e->key.scancode == SDL_SCANCODE_DELETE && dev != BIND_DEV_PAD) {  // [XCDE] GitHub #387: Delete = no key
+            cap_dev = -1;
+            (dev == BIND_DEV_KEY2 ? g_bind_key2 : g_bind_key)[cap_slot] = 0;
+            LOG("[input] keyboard %s %s -> none\n", k_names[cap_slot], dev == BIND_DEV_KEY2 ? "(second key)" : "");
+            result(1, dev, cap_slot, -1);
+            return true;
+        }
         // F1 (menu), F9 (frame dump), F11 (fullscreen) stay the overlay's; a controller capture ignores keys
         if (dev == BIND_DEV_PAD || e->key.scancode == SDL_SCANCODE_F1 || e->key.scancode == SDL_SCANCODE_F9 ||
             e->key.scancode == SDL_SCANCODE_F11 || e->key.scancode >= SDL_SCANCODE_COUNT) return true;
@@ -250,6 +281,22 @@ bool bind_capture_event(const SDL_Event *e) {
 // wherever it is, since only an editor that knows nothing of the two-line form changes it alone. A bind_keys_ line
 // with a name this build can't read, or more than two keys, is skipped and the two lines apply. Names: key_names.h.
 static bool g_bind_joined[BIND_KEY_COUNT];
+// [XCDE] GitHub #387: bind_pads_<input> = one controller button (key_names.h xcde_pad_names), RecompLauncher's
+// controller list. Written after bind_pad_ (which older builds read) and winning over it wherever it is, as
+// bind_keys_. An empty line (the launcher's cleared chip) or a name it can't read (a keyboard key) is skipped.
+static bool g_bind_pad_joined[BIND_PAD_COUNT];
+static void bind_pad_joined_load(int slot, const char *val) {
+    char buf[64];
+    while (*val == ' ' || *val == '\t') val++;
+    size_t n = strlen(val);
+    while (n && (val[n - 1] == ' ' || val[n - 1] == '\t')) n--;
+    if (!n || n >= sizeof buf) return;
+    memcpy(buf, val, n), buf[n] = 0;
+    int h = xcde_pad_from_name(buf, k_pad_ini);
+    if (h < 0) return;
+    g_bind_pad[slot] = (int16_t)h;
+    g_bind_pad_joined[slot] = true;
+}
 static bool bind_joined_load(int slot, const char *val) {
     int keys[2] = {0, 0}, n = 0;
     char buf[160];
@@ -281,12 +328,18 @@ bool bind_settings_load(const char *key, const char *val) {
         if (slot >= 0) bind_joined_load(slot, val);
         return true;
     }
+    if (!strncmp(key, "bind_pads_", 10)) {
+        int slot = bind_slot_from_name(key + 10);
+        if (slot >= 0 && slot < BIND_PAD_COUNT) bind_pad_joined_load(slot, val);
+        return true;
+    }
     bool pad = !strncmp(key, "bind_pad_", 9), kb = !strncmp(key, "bind_key_", 9), kb2 = !strncmp(key, "bind_key2_", 10);
     if (!pad && !kb && !kb2) return false;
     const char *name = key + (kb2 ? 10 : 9);
     for (int i = 0; i < (pad ? BIND_PAD_COUNT : BIND_KEY_COUNT); i++) {
         if (strcmp(name, k_ini[i])) continue;
         if (pad) {
+            if (g_bind_pad_joined[i]) continue;
             for (int h = 0; h < PADB_HOST_COUNT; h++)
                 if (!strcmp(val, k_pad_ini[h])) g_bind_pad[i] = (int16_t)h;
         } else if (!g_bind_joined[i]) {
@@ -301,6 +354,9 @@ void bind_settings_save(FILE *f) {
     for (int i = 0; i < BIND_PAD_COUNT; i++)
         if (g_bind_pad[i] >= 0 && g_bind_pad[i] < PADB_HOST_COUNT)
             fprintf(f, "bind_pad_%s = %s\n", k_ini[i], k_pad_ini[g_bind_pad[i]]);
+    for (int i = 0; i < BIND_PAD_COUNT; i++)  // (RecompLauncher's controller list, after the older form)
+        if (g_bind_pad[i] >= 0 && g_bind_pad[i] < PADB_HOST_COUNT)
+            fprintf(f, "bind_pads_%s = %s\n", k_ini[i], xcde_pad_name(g_bind_pad[i], k_pad_ini));
     fprintf(f, "bind_layout = 2\n");
     for (int i = 0; i < BIND_KEY_COUNT; i++) {
         fprintf(f, "bind_key_%s = %s\n", k_ini[i], g_bind_key[i] ? bind_key_label(g_bind_key[i]) : "none");

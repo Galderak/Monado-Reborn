@@ -12,7 +12,7 @@ class LauncherGameExe(unittest.TestCase):
         # Code lines only: comments may still describe the Windows layout.
         code = '\n'.join(line.split('//', 1)[0] for line in LAUNCHER.splitlines())
         self.assertNotIn('xcde.exe', code.replace('"build/xcde.exe"', '').replace('"xcde.exe"', ''))
-        self.assertIn('T("Falta %s (compila el juego primero)."), GAME_EXE)', LAUNCHER)
+        self.assertIn('T("%s is missing (build the game first)."), GAME_EXE)', LAUNCHER)
 
     def test_the_game_beside_the_launcher_wins(self):
         # CMake writes the game and the launcher to the same folder (also with -DMONADO_OUT_DIR), the AppImage has

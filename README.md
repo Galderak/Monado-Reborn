@@ -19,10 +19,10 @@ Vulkan. Windows x86-64 is the primary target; Linux builds are supported too.
 
 1. Put your extracted `exefs` and `romfs` folders inside `targets/`, so that `targets/exefs` and `targets/romfs`
    exist. The folder names are lowercase on every system.
-2. **Portable build:** run `Play Monado.bat`. **From source:** run `Build Monado.bat` (Windows; it installs the
+2. **Portable build:** double-click `build/xcde_launcher.exe` (in a release ZIP, `Monado.exe` at the top folder instead; the ZIP ships an empty `targets/` with a readme inside it). **From source:** run `Build Monado.bat` (Windows; it installs the
    toolchain, a few GB) or follow [`docs/guides/BUILD-CMAKE.md`](docs/guides/BUILD-CMAKE.md) /
    [`docs/guides/LINUX.md`](docs/guides/LINUX.md).
-3. Start the game with `Play Monado.bat`: it opens the launcher (graphics, scaling, controls, language) and then
+3. Start the game with `build/xcde_launcher.exe` (release ZIP: `Monado.exe`): it opens the launcher (graphics, scaling, controls, language) and then
    the game. The first start precompiles shaders and can take a while; later starts use the cache.
 4. From another launcher or a shortcut: `build/xcde.exe --game <folder with exefs/ and romfs/, or a .nup>`. The
    older `build/xcde.exe <folder>` form still works. On Linux: `Monado-x86_64.AppImage --game <folder or .nup>`.
@@ -38,7 +38,7 @@ copy, prepares the shaders (a tick on its setup screen) and puts Monado's settin
   reflections, bloom...).
 - **HDR:** on / off, peak brightness, paper white and menu brightness (tone mapper, gamma and saturation under
   advanced options).
-- **Frame rate and overlay:** FPS target, V-Sync, cutscene frame rate, frame limiter, background FPS cap, and the
+- **Frame rate and overlay:** FPS target, V-Sync, cutscene frame rate, frame limiter, background FPS cap or pause-when-unfocused, and the
   performance overlay's style, corner and size.
 - **Audio and language:** volume, 5.1 / stereo output, mute in the background, video sound, game language.
 - **Controls:** button prompts, vibration, stick dead zone, mouse camera and sensitivity, and keyboard and mouse
@@ -49,9 +49,9 @@ copy, prepares the shaders (a tick on its setup screen) and puts Monado's settin
 The game's own 200 achievements count as Recomp Achievements there: unlock toasts, Beaten / Mastered and the
 leaderboards ([`docs/guides/RECOMPLAUNCHER.md`](docs/guides/RECOMPLAUNCHER.md)).
 
-Extra launchers: `Play Monado (performance metrics).bat` and `Play Monado (stutter diagnostics).bat` are
-diagnostic variants; `Crear Monado Portable.bat` builds a movable folder for another PC / USB disk (for your own
-use only), and `Limpiar Monado.bat` deletes this PC's shader cache, crash reports and logs before you move it.
+Diagnostics: `build/xcde_launcher.exe --metrics` writes frame metrics to `build/native_metrics.csv`, and
+`build/xcde_launcher.exe --stutter-diagnostics` samples what the CPU was doing on slow frames; `Crear Monado Portable.bat` builds a movable folder for another PC / USB disk (for your own
+use only), and, in a portable folder, `Limpiar Monado.bat` deletes this PC's shader cache, crash reports and logs before you move it (release downloads don't include it).
 
 ## Features
 
@@ -63,7 +63,7 @@ Monado-Reborn builds on the original Monado project with major graphics, perform
 - **Ultrawide & multi-monitor support:** Native **21:9**, **32:9**, and **48:9 super-ultrawide** aspect ratios with adjustable HUD scaling, display/monitor selection, and borderless or exclusive fullscreen. In **HUD Scaling** (F3 by default), set **HUD placement → Screen edges** to move side HUD, notifications, and side battle widgets outward on ultrawide.
 
 ### Performance & Frame Pacing
-- **Unlocked FPS & smooth frame pacing:** Play at custom FPS targets (15–1000 FPS or unlimited) with **FPS-unlocked cutscenes**, present-aligned frame pacing, an **RTSS/MangoHud-style early FPS limiter**, and optional unfocused background FPS caps.
+- **Unlocked FPS & smooth frame pacing:** Play at custom FPS targets (15–1000 FPS or unlimited) with **FPS-unlocked cutscenes**, present-aligned frame pacing, an **RTSS/MangoHud-style early FPS limiter**, and optional unfocused background FPS caps — or pause the game entirely (simulation, rendering and audio) while its window is out of focus.
 - **Broad hardware scalability:** Tuned for strong performance across a wide range of hardware—from integrated GPUs and handhelds to high-end desktops—backed by a persistent SPIR-V shader cache and GPU pipeline policy (with AMD/Intel refinements) to eliminate gameplay stutter.
 
 ### Audio

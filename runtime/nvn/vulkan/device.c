@@ -12,6 +12,7 @@
 
 #include "../../paths.h"
 #include "../../settings.h"
+#include "../../ui/i18n.h"  // [XCDE] screenshot toast in the player's UI language
 #include "vkq.h"  // [XCDE] T-LINUX-THREE
 #include "../../ui/menu.h"
 #include "vk.h"
@@ -1401,6 +1402,19 @@ void renderer_save_texture_tex(TexBackend *b, const char *path);
 static uint64_t frames, total_frames, g_frame_counter;
 uint64_t renderer_present_count(void) { return total_frames; }
 
+// [XCDE] GH-406: bumped by framepace.c when a background suspension ends, so the frame-time loggers in
+// backend_present ([hitch], [present] stats, [vk] fps stats) and native_intervals restart their windows
+// at the resume instead of reporting the suspended wall-time as one giant frame.
+static _Atomic uint64_t bg_suspend_gen;
+uint64_t xcde_bg_suspend_generation(void) { return atomic_load(&bg_suspend_gen); }
+void xcde_bg_suspend_resumed(void) { atomic_fetch_add(&bg_suspend_gen, 1); }
+static bool bg_suspend_changed(uint64_t *seen) {
+    uint64_t g = atomic_load(&bg_suspend_gen);
+    bool changed = g != *seen;
+    *seen = g;
+    return changed;
+}
+
 // Renderer frame numbers, before the corresponding present increments the counter.
 static uint64_t hdr_input_pair_start = UINT64_MAX;
 int vk_hdr_input_pair_mode(void) {
@@ -1810,13 +1824,14 @@ void backend_present(NvnTexture *t) {
         // waiting for pipelines; pipelines made from the disk cache / linked from libraries / compiled whole, count +
         // time on the build threads; bytes uploaded). At most 300 lines a run; XCDE_LOG_HITCH=0: off.
         static int on = -1, n;
-        static uint64_t last, prev[9];
+        static uint64_t last, prev[9], susp_seen;
         if (on < 0) { const char *e = getenv("XCDE_LOG_HITCH"); on = !(e && *e == '0'); }
         extern void vk_hitch_counters(uint64_t c[9]);
         uint64_t now = SDL_GetTicksNS(), c[9];
         vk_hitch_counters(c);
         static double avg = 16.7e6;  // (recent frame time: a hitch = over twice it, and over 25 ms)
         uint64_t dt = last ? now - last : 0;
+        if (bg_suspend_changed(&susp_seen)) dt = 0;  // [XCDE] GH-406: the gap was a suspension, not a hitch
         if (last && dt > 25000000 && dt > 1.35 * avg && total_frames > 300) {  // (XCDE_HITCH_SAMPLE=1: what the CPU did in it)
             extern void diag_hitch_sample(double ms);
             diag_hitch_sample(dt / 1e6);
@@ -1974,9 +1989,11 @@ void backend_present(NvnTexture *t) {
         {   // XCDE_PRESENT_STATS=1: game frame intervals (first present of each), every 120 frames
             static int on = -1;
             if (on < 0) on = getenv("XCDE_PRESENT_STATS") != NULL;
-            static uint64_t lastp, mn = ~0ull, mx, sum, cnt, n17, n33, n50;
+            static uint64_t lastp, mn = ~0ull, mx, sum, cnt, n17, n33, n50, susp_seen;
             uint64_t now = SDL_GetTicksNS();
-            if (on && lastp) {
+            bool resumed = bg_suspend_changed(&susp_seen);
+            if (resumed) mn = ~0ull, mx = sum = cnt = n17 = n33 = n50 = 0;  // [XCDE] GH-406: restart the window at a resume
+            if (on && lastp && !resumed) {
                 uint64_t d = now - lastp;
                 if (d < mn) mn = d;
                 if (d > mx) mx = d;
@@ -2156,14 +2173,17 @@ void backend_present(NvnTexture *t) {
             else snprintf(path, sizeof path, "screenshots/xcde_%s.png", stamp);
             renderer_save_texture_tex(b, path);
             char note[300];
-            snprintf(note, sizeof note, g_settings.ui_lang ? "Screenshot saved: %s" : "Captura guardada: %s", path);
+            snprintf(note, sizeof note, xcde_ui_text(g_settings.ui_lang, "Screenshot saved: %s"), path);
             menu_toast(note);
         }
     }
     double now = SDL_GetTicks() / 1000.0;
     static double fps_iv = -1, prev_present, max_gap;
+    static uint64_t susp_seen;
     if (fps_iv < 0) fps_iv = getenv("LARECOMP_FPS_INTERVAL") ? atof(getenv("LARECOMP_FPS_INTERVAL")) : 2.0;
-    if (prev_present > 0 && now - prev_present > max_gap) max_gap = now - prev_present;
+    if (bg_suspend_changed(&susp_seen)) {  // [XCDE] GH-406: restart the fps interval at a suspension resume
+        max_gap = 0; frames = 0; last_fps_time = now;
+    } else if (prev_present > 0 && now - prev_present > max_gap) max_gap = now - prev_present;
     prev_present = now;
     if (now - last_fps_time >= fps_iv) {
         if (last_fps_time > 0)
@@ -2488,6 +2508,16 @@ int ui_run(void) {
             extern bool input_user_blocked(const SDL_Event *e);
             if (input_user_blocked(&e)) continue;  // scripted test runs: the real keyboard / mouse / pads do nothing (as metal.m)
             input_cursor_event(&e);  // cursor switching also applies while the F1 menu consumes input
+            {   // [XCDE] GitHub #387: the F1 Controls tab's "click a binding, then press" takes the next press first;
+                // a capture still waiting when the menu closes is dropped, so it can't eat a press in the game
+                extern bool bind_capture_event(const SDL_Event *e);
+                extern void bind_capture_cancel(void);
+                static bool menu_was_open;
+                const bool menu_open = menu_is_open();
+                if (menu_was_open && !menu_open) bind_capture_cancel();
+                menu_was_open = menu_open;
+                if (menu_open && bind_capture_event(&e)) continue;
+            }
             if (menu_handle_event(&e)) continue;
             input_handle_event(&e);
         }
