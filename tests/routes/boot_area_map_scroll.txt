@@ -1,0 +1,19 @@
+# xcde input v1
+# with XCDE_BOOT_SAVE=2 at the FPS option's 90 (frames count from the confirmed load): open the Area Map with Y,
+# then scroll the map (left stick) right, up, down, zoom out / in (right stick), and scroll up / down again
+# (16:10: map icons and labels flipping between their 16:10 and 16:9 places in the right third)
+1 0 0 0 0 0
+600 8 0 0 0 0
+612 0 0 0 0 0
+800 0 26000 0 0 0
+1000 0 0 26000 0 0
+1150 0 0 -26000 0 0
+1300 0 0 0 0 0
+1350 0 0 0 0 -26000
+1420 0 0 0 0 0
+1480 0 0 0 0 26000
+1550 0 0 0 0 0
+1600 0 26000 26000 0 0
+1750 0 26000 -26000 0 0
+1900 0 0 26000 0 0
+2050 0 0 0 0 0

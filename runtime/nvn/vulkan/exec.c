@@ -13275,13 +13275,13 @@ static bool ui_scale_element(CmdRec *r, bool indexed, ShaderInfo *fi, float *ax,
         int mfps = xcde_present_fps();
         uint64_t mhold = mfps > 0 ? (uint64_t)mfps * UI_SCALE_MENU_OBJ_HOLD_MS / 1000 : 60;  // (unlimited: 60 frames)
         int8_t mwas = obj_ext.e[oslot].m_decided ? obj_ext.e[oslot].m_edge : -1;
-        int8_t me = ui_scale_menu_object_edge(&obj_ext, oslot, oext, fh, mnow, mhold);
+        int8_t me = ui_scale_menu_object_edge(&obj_ext, oslot, oext, fh, mnow, mhold, uo[2] != 0);
         if (edge_log && me != mwas && el_lines < 20000) {  // (every switch, the whole session: XCDE_UI_EDGE_LOG)
             static const char *const men[3] = {"none", "bottom", "top"};
             el_lines++;
-            LOG("[ui-edge] f %llu menu object %llx %s -> %s | box %.0f %.0f %.0f %.0f ext %.0f %.0f %.0f %.0f\n",
-                (unsigned long long)mnow, (unsigned long long)uo[1], mwas < 0 ? "new" : men[mwas], men[me],
-                box[0], box[1], box[2], box[3], oext[0], oext[1], oext[2], oext[3]);
+            LOG("[ui-edge] f %llu menu object %llx screen %d %s -> %s | box %.0f %.0f %.0f %.0f ext %.0f %.0f %.0f %.0f\n",
+                (unsigned long long)mnow, (unsigned long long)uo[1], (int)(uo[2] != 0), mwas < 0 ? "new" : men[mwas],
+                men[me], box[0], box[1], box[2], box[3], oext[0], oext[1], oext[2], oext[3]);
         }
         if (!me || ui_menu_fill_hit || world_panel || action_dot) return false;
         float mx, my;
@@ -15708,10 +15708,11 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
             // leave edge-shifted HUD and widened world overlays unclipped.
             // [XCDE] (merge) and the 16:10 edge draws: moved to the window's edge (ui_e_dy) or stretched over the
             // band (ui_fill_y), they lie outside the box on purpose
-            if (menu_open && hud_shift_x == 0 && ui_e_dy == 0 && !ui_fill_y && !wide_ui) {
+            // [XCDE] (merge) sideways only: the glow is an ultrawide case (box_ox). On a taller frame (16:10, box_oy) the
+            // clip cut the Area Map at the 16:9 box's top edge - the map reaches past it and is drawn there on purpose,
+            // as before the merge (the user's Steam Deck, 1920x1200)
+            if (menu_open && hud_shift_x == 0 && ui_e_dy == 0 && !ui_fill_y && !wide_ui)
                 menu_inset_x = (int)floorf(fmaxf(box_ox, 0));
-                menu_inset_y = (int)floorf(fmaxf(box_oy, 0));
-            }
         }
         }  // (if !ui_stretch ...)
     }

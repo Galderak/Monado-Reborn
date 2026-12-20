@@ -1436,11 +1436,17 @@ static inline bool ui_scale_menu_object_keeps(const float ext[4], float w, float
 // in that band for hold without a break (the map's layers left out for a frame or two). An object's first decision, or
 // the first after it was not drawn for UI_SCALE_OBJEXT_GAP frames, is taken at once: a menu's title bar is on its edge
 // from its first frame.
+// Only an object the game marks as a 2D screen layout (screen: cmdbuf.c record_draw, "ABCD" at +0x110) moves at all,
+// as on the HUD, where a world object never moves. A scripted run on the Area Map at 1920x1200 (route
+// boot_area_map_scroll, pre-merge and current builds) showed it: the title bar and the button bar are screen objects;
+// the map's icons and labels, the left panel and the backdrop are not. Scrolled so that every icon the map draws lay
+// in the top band, the map's object fit the band for over half a second and went to the top edge, then dropped back
+// as the next icon came into view (the right third: the user's Steam Deck). The pre-merge box rules flipped there too.
 #define UI_SCALE_MENU_OBJ_HOLD_MS 500
 static inline int8_t ui_scale_menu_object_edge(UiScaleObjExts *t, int slot, const float ext[4], float h, uint64_t frame,
-                                               uint64_t hold) {
+                                               uint64_t hold, bool screen) {
     UiScaleObjExt *e = &t->e[slot];
-    int8_t want = ext[3] <= h * UI_SCALE_MENU_TOP ? 2 : ext[1] >= h * (1 - UI_SCALE_MENU_BOTTOM) ? 1 : 0;
+    int8_t want = !screen ? 0 : ext[3] <= h * UI_SCALE_MENU_TOP ? 2 : ext[1] >= h * (1 - UI_SCALE_MENU_BOTTOM) ? 1 : 0;
     bool fresh = !e->m_decided || frame < e->m_seen || frame - e->m_seen > UI_SCALE_OBJEXT_GAP;
     e->m_seen = frame;
     if (fresh || want != e->m_want) { e->m_want = want; e->m_since = frame; }
