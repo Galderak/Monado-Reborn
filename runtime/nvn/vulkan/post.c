@@ -15,6 +15,7 @@
 #endif
 #include "temporal.h"
 #include "fsr4.h"
+#include "rt_pipeline.h"
 #include "../renderer.h"
 #include "../../settings.h"
 #include "../../ui/menu.h"
@@ -1050,6 +1051,8 @@ void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, floa
     double oh = fsr_h ? fsr_h : (pv[7] > 0 ? vh / pv[7] : vh);
     bool pre_dithered = false;
     VkImageView src = post_process(cb, b, ow, oh, fsr_w != 0, scene_test, &frame_suspended, &pre_dithered);
+    VkImageView rt_dbg = rt_debug_present_view();
+    if (rt_dbg != VK_NULL_HANDLE) src = rt_dbg;
     if (scene_test && pre_dithered) sdr_map[1] = 0.0f;
     vk_gp_mark(cb, "post: present %ux%u", g_vk.sc_extent.width, g_vk.sc_extent.height);
     VkPipeline p = present_pipeline(g_vk.sc_format, g_vk.hdr_output, scene_test);

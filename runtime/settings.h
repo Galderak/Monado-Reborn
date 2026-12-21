@@ -138,6 +138,13 @@ typedef struct {
     int gpu_gpl;         // GPU_GPL_*; explicit graphics-pipeline-library override, restart required
     int occlusion;       // OCCL_*; occlusion-culling override (restart): auto = on, GitHub #14
     int gpu_vrs;         // GPU_VRS_*; optional edge-aware VRS on deferred lighting (live, 1080p+, requires VK_KHR_fragment_shading_rate)
+    bool rt_gi, rt_reflections, rt_ddgi, rt_half_res;
+    float rt_roughness_cutoff;
+    float rt_gi_intensity;
+    float rt_shadow_strength;
+    float rt_reflection_intensity;
+    float rt_rough_reflection_intensity;
+    int rt_debug_view;
     int grass_lod;       // [XCDE] GRASS_*: grass draw distance, applied on the next guest foliage pass (no restart)
     int environment_draw_distance;  // Percent. Published separately for the guest renderer.
     GraphicsOptions graphics;  // [XCDE] T-GRAPHICS-SCALABILITY: 0 = original everywhere; most apply live

@@ -270,6 +270,15 @@ int main(int argc, char **argv) {
     assert(g_settings.quality_preset == QUALITY_HANDHELD && g_settings.gpu_performance);
     assert(g_settings.upscaler == UPSCALE_FSR3 && g_settings.grass_lod == GRASS_ORIGINAL && g_settings.graphics.value[GFX_FILTERING] == 3);
     // [XCDE] Edge-aware VRS setting round-trips cleanly (off / quality / balanced)
+    assert(!g_settings.rt_gi && !g_settings.rt_reflections && g_settings.rt_half_res);
+    g_settings.rt_gi = g_settings.rt_reflections = true;
+    g_settings.rt_half_res = false;
+    settings_save();
+    g_settings.rt_gi = g_settings.rt_reflections = false;
+    g_settings.rt_half_res = true;
+    settings_load();
+    assert(g_settings.rt_gi && g_settings.rt_reflections && !g_settings.rt_half_res);
+
     g_settings.gpu_vrs = GPU_VRS_BALANCED; settings_save();
     g_settings.gpu_vrs = GPU_VRS_OFF; settings_load();
     assert(g_settings.gpu_vrs == GPU_VRS_BALANCED);

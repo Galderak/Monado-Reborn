@@ -4,6 +4,7 @@
 #if defined(_WIN32)
 #define XCDE_UI_LOCALE_HAVE_WINDOWS 1  // (opt into the OS-locale fallback in runtime/ui_locale.h)
 #endif
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,7 +29,7 @@ const char *const g_language_names[N_LANGUAGES] = {"Auto", "Japanese", "English"
                                                    "Chinese (Simplified)", "Chinese (Traditional)"};
 int g_upscaler_auto_choice = UPSCALE_FSR1;
 bool g_settings_first_run = false;
-Settings g_settings = {.fps = 30, .fps_overlay = true, .upscaler_auto = true, .volume = 1.0f, .bg_fps = 15, .display_index = -1, .hotkey_menu = XCDE_KEY_F1, .menu_pad_combo = true, .hotkey_party = XCDE_KEY_F2, .hotkey_screenshot = XCDE_KEY_F12, .hotkey_hud_config = XCDE_KEY_F3, .hotkey_hud = XCDE_KEY_F4, .hotkey_textswap = XCDE_KEY_F6, .textswap = false, .textswap_notify = true, .movie_audio = true, .battle_overworld_subtitles = true, .res_mode = RES_MATCH, .upscaler = UPSCALE_FSR1, .upscale_quality = UQ_QUALITY, .upscale_sharpness = -1.0f, .game_blur = false, .taa_off = true, .vsync = true, .ui_lang = XCDE_UI_EN, .gpu_index = -1, .gpu_profile = GPU_PROFILE_AUTO, .gpu_gpl = GPU_GPL_AUTO, .occlusion = OCCL_AUTO, .gpu_memory_budget = true, .input_rumble = true, .grass_lod = GRASS_DEFAULT, .environment_draw_distance = 100, .run_speed = 1.0f, .climb_speed = 1.0f, .ui_scale = 100, .damage_number_scale = 100,
+Settings g_settings = {.fps = 30, .fps_overlay = true, .upscaler_auto = true, .volume = 1.0f, .bg_fps = 15, .display_index = -1, .hotkey_menu = XCDE_KEY_F1, .menu_pad_combo = true, .hotkey_party = XCDE_KEY_F2, .hotkey_screenshot = XCDE_KEY_F12, .hotkey_hud_config = XCDE_KEY_F3, .hotkey_hud = XCDE_KEY_F4, .hotkey_textswap = XCDE_KEY_F6, .textswap = false, .textswap_notify = true, .movie_audio = true, .battle_overworld_subtitles = true, .res_mode = RES_MATCH, .upscaler = UPSCALE_FSR1, .upscale_quality = UQ_QUALITY, .upscale_sharpness = -1.0f, .game_blur = false, .taa_off = true, .vsync = true, .ui_lang = XCDE_UI_EN, .gpu_index = -1, .gpu_profile = GPU_PROFILE_AUTO, .gpu_gpl = GPU_GPL_AUTO, .occlusion = OCCL_AUTO, .rt_gi = false, .rt_reflections = false, .rt_ddgi = true, .rt_half_res = true, .rt_roughness_cutoff = 0.72f, .rt_gi_intensity = 1.0f, .rt_shadow_strength = 1.0f, .rt_reflection_intensity = 1.0f, .rt_rough_reflection_intensity = 1.0f, .rt_debug_view = 0, .gpu_memory_budget = true, .input_rumble = true, .grass_lod = GRASS_DEFAULT, .environment_draw_distance = 100, .run_speed = 1.0f, .climb_speed = 1.0f, .ui_scale = 100, .damage_number_scale = 100,
     .hdr_tonemapper = 1, .hdr_saturation_percent = 100, .hdr_gamma_percent = 120,
     .hdr_grading = HDR_GRADING_DEFAULTS,
     .hdr_hue_percent = 50, .hdr_blowout_percent = 50,
@@ -315,6 +316,28 @@ void settings_load(void) {
         else if (!strcmp(k, "gpu_gpl")) g_settings.gpu_gpl = !strcmp(v, "on") ? GPU_GPL_ON : !strcmp(v, "off") ? GPU_GPL_OFF : GPU_GPL_AUTO;
         else if (!strcmp(k, "occlusion")) g_settings.occlusion = !strcmp(v, "on") ? OCCL_ON : !strcmp(v, "off") ? OCCL_OFF : OCCL_AUTO;
         else if (!strcmp(k, "gpu_vrs")) g_settings.gpu_vrs = (!strcmp(v, "balanced") || !strcmp(v, "2")) ? GPU_VRS_BALANCED : (!strcmp(v, "quality") || !strcmp(v, "1")) ? GPU_VRS_QUALITY : GPU_VRS_OFF;
+        else if (!strcmp(k, "rt_gi")) g_settings.rt_gi = atoi(v) != 0;
+        else if (!strcmp(k, "rt_reflections")) g_settings.rt_reflections = atoi(v) != 0;
+        else if (!strcmp(k, "rt_ddgi")) g_settings.rt_ddgi = atoi(v) != 0;
+        else if (!strcmp(k, "rt_half_res")) g_settings.rt_half_res = atoi(v) != 0;
+        else if (!strcmp(k, "rt_roughness_cutoff")) {
+            float x = (float)atof(v);
+            g_settings.rt_roughness_cutoff = x < 0.0f ? 0.0f : x > 1.0f ? 1.0f : x;
+        } else if (!strcmp(k, "rt_gi_intensity") || !strcmp(k, "rt_shadow_strength") ||
+                   !strcmp(k, "rt_reflection_intensity") || !strcmp(k, "rt_rough_reflection_intensity")) {
+            char *end;
+            float x = strtof(v, &end);
+            if (end != v && !*end && isfinite(x)) {
+                x = x < 0.0f ? 0.0f : x > 2.0f ? 2.0f : x;
+                if (!strcmp(k, "rt_gi_intensity")) g_settings.rt_gi_intensity = x;
+                else if (!strcmp(k, "rt_shadow_strength")) g_settings.rt_shadow_strength = x;
+                else if (!strcmp(k, "rt_reflection_intensity")) g_settings.rt_reflection_intensity = x;
+                else g_settings.rt_rough_reflection_intensity = x;
+            }
+        } else if (!strcmp(k, "rt_debug_view")) {
+            int n = atoi(v);
+            g_settings.rt_debug_view = (n >= 0 && n < 11) ? n : 0;
+        }
         else if (!strcmp(k, "gpu_memory_budget")) g_settings.gpu_memory_budget = atoi(v) != 0;
         else if (!strcmp(k, "rumble")) g_settings.input_rumble = atoi(v) != 0;
         else if (!strcmp(k, "environment_draw_distance")) {
@@ -516,6 +539,13 @@ void settings_save(void) {
             g_settings.occlusion == OCCL_ON ? "on" : g_settings.occlusion == OCCL_OFF ? "off" : "auto",
             g_settings.gpu_vrs == GPU_VRS_BALANCED ? "balanced" : g_settings.gpu_vrs == GPU_VRS_QUALITY ? "quality" : "off",
             g_settings.gpu_memory_budget);
+    fprintf(f, "rt_gi = %d\nrt_reflections = %d\nrt_ddgi = %d\nrt_half_res = %d\nrt_roughness_cutoff = %.3f\nrt_debug_view = %d\n",
+            g_settings.rt_gi, g_settings.rt_reflections, g_settings.rt_ddgi, g_settings.rt_half_res,
+            g_settings.rt_roughness_cutoff, g_settings.rt_debug_view);
+    fprintf(f, "rt_gi_intensity = %.3f\nrt_shadow_strength = %.3f\n",
+            g_settings.rt_gi_intensity, g_settings.rt_shadow_strength);
+    fprintf(f, "rt_reflection_intensity = %.3f\nrt_rough_reflection_intensity = %.3f\n",
+            g_settings.rt_reflection_intensity, g_settings.rt_rough_reflection_intensity);
     fprintf(f, "rumble = %d\n", g_settings.input_rumble);
     fprintf(f, "grass_lod = %s\n", grass_lod_ini[grass_lod_valid(g_settings.grass_lod)]);  // [XCDE]
     fprintf(f, "environment_draw_distance = %d\n", g_settings.environment_draw_distance);

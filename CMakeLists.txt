@@ -179,7 +179,8 @@ set(RT_UNITS loader dispatch kernel ipc fnprof log services/fs services/romfs_vi
     diag/crashdump paths)
 set(NVN_UNITS astc cmdbuf formats maxwell/translate objects output_scale smaa_data tegra vulkan/device
     vulkan/exec vulkan/post vulkan/precompile vulkan/precompile_sig vulkan/prompt_swap vulkan/tex_override vulkan/shaders vulkan/textures vulkan/temporal
-    vulkan/vkq vulkan/fsr4)
+    vulkan/vkq vulkan/fsr4
+    vulkan/rt_accel vulkan/rt_scene vulkan/rt_reflect vulkan/rt_ddgi vulkan/rt_gi vulkan/rt_denoise vulkan/rt_composite vulkan/rt_pipeline vulkan/rt_coverage)
 set(IMGUI third_party/imgui)
 set(UI_SOURCES ${IMGUI}/imgui.cpp ${IMGUI}/imgui_draw.cpp ${IMGUI}/imgui_tables.cpp ${IMGUI}/imgui_widgets.cpp
     ${IMGUI}/backends/imgui_impl_vulkan.cpp runtime/nvn/vulkan/imgui_glue.cpp runtime/ui/menu_vk.cpp)

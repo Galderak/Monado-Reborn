@@ -62,7 +62,8 @@ rt=(loader dispatch kernel ipc fnprof log platform/linux services/fs services/ro
     hle/achievements hle/textswap host/rl_achievements_sdk host/stubs host/settings_ini
     host/gamelib_static host/main_boot diag/diag diag/sampler diag/watchdog diag/crashdump paths)
 nvn=(astc cmdbuf formats maxwell/translate objects output_scale smaa_data tegra vulkan/device vulkan/exec vulkan/post
-     vulkan/precompile vulkan/precompile_sig vulkan/prompt_swap vulkan/tex_override vulkan/shaders vulkan/textures vulkan/temporal vulkan/fsr4 vulkan/vkq)
+     vulkan/precompile vulkan/precompile_sig vulkan/prompt_swap vulkan/tex_override vulkan/shaders vulkan/textures vulkan/temporal vulkan/fsr4 vulkan/vkq
+     vulkan/rt_accel vulkan/rt_scene vulkan/rt_reflect vulkan/rt_ddgi vulkan/rt_gi vulkan/rt_denoise vulkan/rt_composite vulkan/rt_pipeline vulkan/rt_coverage)
 for f in "${nvn[@]}"; do rt+=("nvn/$f"); done
 for f in "${rt[@]}"; do
   obj="$rtdir/${f//\//_}.o"

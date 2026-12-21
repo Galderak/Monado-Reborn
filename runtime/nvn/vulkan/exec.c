@@ -43,6 +43,10 @@
 #include "cpu_writers.h"  // [XCDE] T-CPU-WRITERS
 #include "bloom.h"  // [XCDE] T-WATER-BLOOM
 #include "gtao.h"  // [XCDE] GitHub #178 / #125: native per-frame physical-resolution GTAO
+#include "rt_pipeline.h"
+#include "rt_lights.h"
+#include "rt_pbr.h"
+#include "rt_coverage.h"
 #include "temporal.h"
 #include "tex_resize.h"
 void vk_watch(VkImage dst, const char *site);  // [XCDE] debugging: log writes to a watched image
@@ -2208,6 +2212,23 @@ void vk_exec_init(void) {
         new_chunk(CHUNK_SIZE);
         new_chunk(CHUNK_SIZE);
     }
+    if (rt_init()) {
+        RtConfig rcfg;
+        rt_config_defaults(&rcfg);
+        rcfg.rt_gi = g_settings.rt_gi;
+        rcfg.rt_reflections = g_settings.rt_reflections;
+        rcfg.rt_ddgi = g_settings.rt_ddgi;
+        rcfg.half_res = g_settings.rt_half_res;
+        rcfg.roughness_cutoff = g_settings.rt_roughness_cutoff;
+        rcfg.gi_intensity = g_settings.rt_gi_intensity;
+        rcfg.shadow_strength = g_settings.rt_shadow_strength;
+        rcfg.reflection_intensity = g_settings.rt_reflection_intensity;
+        rcfg.rough_reflection_intensity = g_settings.rt_rough_reflection_intensity;
+        rcfg.debug_view = (RtDebugView)((g_settings.rt_debug_view >= 0 && g_settings.rt_debug_view < DEBUG_RT_COUNT)
+                                            ? g_settings.rt_debug_view : DEBUG_RT_OFF);
+        rt_config_apply_env(&rcfg);
+        rt_set_config(&rcfg);
+    }
 }
 
 void renderer_texture_scale(NvnTexture *t, float *sx, float *sy);
@@ -3736,10 +3757,12 @@ typedef struct {
     uint8_t spv_new, prewarmed;
     uint64_t vs_code_hash, fs_code_hash;
     bool bloom_seed, bloom_prefilter, bloom_pyramid, bloom_downsample, bloom_tent, bloom_combine;
+    bool rt_bloom_signature;
     bool cliff_candidate;  // [XCDE] T-CLIFF-BATCH: one of the content-identified cliff programs
     uint8_t gpu_cull_transform_attr;
     uint8_t gpu_cull_cb3_row;
     bool material_source, material_tried, vertex_translated, fragment_translated;
+    RtMaterialPlan rt_material;
     enum {
         FEEDBACK_UNRECOGNIZED, FEEDBACK_PROJECTED_MATERIAL, FEEDBACK_PROJECTED_SURFACE, FEEDBACK_PROJECTED_DETAIL,
         FEEDBACK_PROJECTED_BOUNDS_ONLY,  // [XCDE] T-FB-BOUNDS: own-pixel reads (bounded copies), resolution kept
@@ -3829,13 +3852,15 @@ static void save_glsl(const char *src, uint64_t addr, const char *suffix) {
 
 // [XCDE] T-BLOOM-PREFILTER (bloom_prefilter.h): matched by the guest program's code (the draw-time fragment
 // hash), so every translated variant of it is replaced; the replacement source has its own SPIR-V cache identity.
-static const char *bloom_prefilter_src(uint64_t code_hash, uint64_t code, uint64_t code_size) {
+static bool bloom_signature(uint64_t code_hash, uint64_t code, uint64_t code_size) {
+    return code && (code_hash == 0x1f401816221a2d5aull ||
+           (code_size >= 0x230 && hmix(1469598103934665603ull, (const void *)(uintptr_t)(code + 0x30), 0x200) == 0x2aa23b65117ab1a5ull));
+}
+
+static const char *bloom_prefilter_src(bool matched) {
     static int mode = -1;
     if (mode < 0) { const char *e = getenv("XCDE_BLOOM_PREFILTER"); mode = e ? atoi(e) : 3; }
-    if (!mode || !code) return NULL;
-    if (code_hash != 0x1f401816221a2d5aull &&
-        (code_size < 0x230 || hmix(1469598103934665603ull, (const void *)(uintptr_t)(code + 0x30), 0x200) != 0x2aa23b65117ab1a5ull))
-        return NULL;
+    if (!mode || !matched) return NULL;
     static int reported;
     if (!__atomic_exchange_n(&reported, 1, __ATOMIC_RELAXED))
         LOG("[bloom] prefilter enabled%s\n", mode == 1 ? " (unweighted)" : mode == 3 ? " (weighted, max 4x4 taps)" : " (full-footprint, weighted)");
@@ -4818,7 +4843,8 @@ static void compile_program(void *arg) {
     Prog *p = arg;
     size_t nv = 0, nf = 0;
     const char *fs_src = p->fi->msl;
-    const char *prefilter = bloom_prefilter_src(p->fs_code_hash, p->src[1], p->cmax[1]);
+    p->rt_bloom_signature = bloom_signature(p->fs_code_hash, p->src[1], p->cmax[1]);
+    const char *prefilter = bloom_prefilter_src(p->rt_bloom_signature);
     if (prefilter) fs_src = prefilter;
     const char *tent = bloom_tent_src(p->src[1]);
     if (tent) fs_src = tent;
@@ -7123,6 +7149,7 @@ void vk_texture_gone(NvnTexture *t) {
         tmp_cam.ok = false;
         tmp_cam_frame = ~0ull;
     }
+    if (t && t->backend) rt_texture_gone((const TexBackend *)t->backend);
     snapshots_invalidate(t);
     for (int k = 0; k < 8; k++) if (snap_tex[k] == t) { snap_tex[k] = NULL; snap_ok[k] = false; snap_ok_mask &= (uint8_t)~(1u << k); }
     for (int k = 0; k < nsnaps; k++) if (snaps[k].key == t) snaps[k].key = NULL;  // (image is reused, key is not)
@@ -7142,6 +7169,289 @@ static inline bool is_attachment(NvnTexture *t) {
     if (t == st.rt.depth) return true;
     for (int i = 0; i < st.rt.ncolor; i++) if (t == st.rt.color[i]) return true;
     return false;
+}
+
+// Resolve ShaderInfo slots through the current draw's handle table. Never retain
+// descriptors or CB pointers in the cached shader analysis.
+static TexBackend *rt_bound_image(ShaderInfo *fi, unsigned index, bool volume) {
+    if (!index || index > (unsigned)fi->ntex) return NULL;
+    ShaderTexture *t = &fi->tex[index-1];
+    if (t->type != (volume ? TEXTYPE_3D : TEXTYPE_2D) || t->shadow || t->is_image || t->bindless || t->is_uint ||
+        t->handle_offset < 0x20 || t->handle_offset >= 0x120 || (t->handle_offset & 7)) return NULL;
+    NvnTexture *tex = shader_texture_object(1, t);
+    if (!tex || !tex->backend || is_attachment(tex)) return NULL;
+    TexBackend *b = tex->backend;
+    return b->base_type == (volume ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D) &&
+           b->aspect == VK_IMAGE_ASPECT_COLOR_BIT && b->samples <= 1u && !b->gpu_owned && b->uploaded ? b : NULL;
+}
+
+static TexBackend *rt_bound_map(ShaderInfo *fi, unsigned index) {
+    return rt_bound_image(fi, index, false);
+}
+
+// Per-frame alpha-cutout depth-prepass table: XCDE renders grass/foliage/cutout meshes in
+// a depth prepass (often ncolor == 0) with discard, then a DEPTH_EQUAL color pass without discard.
+// Recording the prepass cutout lets the DEPTH_EQUAL color pass inherit true alpha-tested cutout masks
+// instead of entering the TLAS as solid opaque billboard cards.
+typedef struct {
+    uint64_t frame;
+    uint64_t key;
+    TexBackend *tex;
+    uint8_t channel;
+    uint8_t alpha_func;
+    uint16_t alpha_ref;
+} RtPrepassCutout;
+
+#define RT_PREPASS_CUTOUT_CAP 2048u
+static RtPrepassCutout rt_prepass_cutouts[RT_PREPASS_CUTOUT_CAP];
+
+static uint64_t rt_prepass_key(uint64_t vb_addr, uint64_t iaddr, uint32_t count, int32_t base_vertex) {
+    uint64_t h = vb_addr ^ (iaddr * 0x9e3779b97f4a7c15ull) ^
+                 (((uint64_t)count << 32) | (uint32_t)base_vertex);
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ull;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebull;
+    h ^= h >> 31;
+    return h ? h : 1ull;
+}
+
+static void rt_prepass_cutout_put(uint64_t frame, uint64_t key, TexBackend *tex,
+                                  uint8_t ch, uint8_t afunc, uint16_t aref) {
+    if (!key || !tex) return;
+    uint32_t mask = RT_PREPASS_CUTOUT_CAP - 1u;
+    uint32_t slot = (uint32_t)(key ^ (key >> 32)) & mask;
+    for (uint32_t probe = 0u; probe < 16u; ++probe) {
+        RtPrepassCutout *e = &rt_prepass_cutouts[(slot + probe) & mask];
+        if (e->frame != frame || e->key == key) {
+            e->frame = frame;
+            e->key = key;
+            e->tex = tex;
+            e->channel = ch;
+            e->alpha_func = afunc;
+            e->alpha_ref = aref;
+            return;
+        }
+    }
+}
+
+static const RtPrepassCutout *rt_prepass_cutout_get(uint64_t frame, uint64_t key) {
+    if (!key) return NULL;
+    uint32_t mask = RT_PREPASS_CUTOUT_CAP - 1u;
+    uint32_t slot = (uint32_t)(key ^ (key >> 32)) & mask;
+    for (uint32_t probe = 0u; probe < 16u; ++probe) {
+        const RtPrepassCutout *e = &rt_prepass_cutouts[(slot + probe) & mask];
+        if (e->frame != frame) return NULL;
+        if (e->key == key) return e;
+    }
+    return NULL;
+}
+
+static void rt_record_prepass_cutout(Prog *pr, const PipeKey *kp, bool indexed,
+                                     uint32_t icount, uint32_t count, int32_t base_vertex,
+                                     uint64_t iaddr, uint64_t frame) {
+    if (!pr || !pr->fi || !kp) return;
+    RtMaterialPlan *p = &pr->rt_material;
+    if (!p->ready) *p = rt_material_plan(pr->fi->msl);
+    bool has_sh_op = (p->opacity.kind == RT_SRC_SAMPLE);
+    bool has_hw_op = (pr->fkey.alpha_func > 0 && pr->fkey.alpha_func < 8 && p->alpha.kind == RT_SRC_SAMPLE);
+    if (!has_sh_op && !has_hw_op) return;
+
+    const NvnShaderStage *fs = &st.program->stages[1];
+    const void *c1 = fs->code_addr ? (const void *)(uintptr_t)(fs->code_addr + fs->const_offset) : NULL;
+    Range cb3 = st.ubuf[1][0], cb4 = st.ubuf[1][1], cb5 = st.ubuf[1][2];
+    const void *c3 = cb3.addr >= HEAP_BASE ? (const void *)(uintptr_t)cb3.addr : NULL;
+    const void *c4 = cb4.addr >= HEAP_BASE ? (const void *)(uintptr_t)cb4.addr : NULL;
+    const void *c5 = cb5.addr >= HEAP_BASE ? (const void *)(uintptr_t)cb5.addr : NULL;
+
+    TexBackend *tex = NULL;
+    uint8_t ch = 0, afunc = 0;
+    uint16_t aref = 0;
+    float ref = 0.0f;
+    if (has_sh_op && rt_material_float_cb(p->threshold, c1, fs->const_size, c3, cb3.size, c4, cb4.size, c5, cb5.size, &ref)) {
+        tex = rt_bound_map(pr->fi, p->opacity.bits);
+        ch = p->opacity.channel;
+        afunc = p->opacity_lt ? 7 : 5;
+        aref = rt_f32_to_f16(ref);
+    } else if (has_hw_op) {
+        tex = rt_bound_map(pr->fi, p->alpha.bits);
+        ch = p->alpha.channel;
+        afunc = pr->fkey.alpha_func;
+        aref = pr->fkey.alpha_ref;
+    }
+    if (!tex) return;
+
+    int pos_attr = (kp->attr_mask & 1u) ? 0 : (kp->attr_mask ? __builtin_ctz(kp->attr_mask) : -1);
+    int split = rt_split_position(kp->attr_mask, kp->attr_fmt, kp->attr_bind, kp->attr_off, kp->stride, kp->divisor);
+    int skin = rt_skin_position(st.program->stages[0].code_hash, kp->attr_mask, kp->attr_fmt,
+                                kp->attr_bind, kp->attr_off, kp->stride, kp->divisor);
+    if (skin && (!pr->vi || !pr->vi->msl || !strstr(pr->vi->msl, "cb0[17][0]"))) skin = 0;
+    if (skin || split) pos_attr = skin ? skin : split;
+    else if (rt_interleaved_foliage(kp->attr_mask, kp->attr_fmt, kp->attr_bind, kp->attr_off,
+                                    kp->stride, kp->divisor)) pos_attr = 4;
+    if (pos_attr < 0 || kp->attr_bind[pos_attr] >= 16u) return;
+    Range v = st.vbuf[kp->attr_bind[pos_attr]];
+    if (!v.addr) return;
+    uint64_t key = rt_prepass_key(v.addr, indexed ? iaddr : 0u, indexed ? icount : count, base_vertex);
+    rt_prepass_cutout_put(frame, key, tex, ch, afunc, aref);
+}
+
+static void rt_resolve_material(Prog *pr, RtDrawCapture *cap) {
+    cap->is_opaque = true;
+    cap->roughness = 1.0f;
+    cap->base_color[3] = 1.0f;
+    if (!pr->fi) return;
+    RtMaterialPlan *p = &pr->rt_material;
+    if (!p->ready) *p = rt_material_plan(pr->fi->msl);
+    Range cb3 = st.ubuf[1][0], cb4 = st.ubuf[1][1], cb5 = st.ubuf[1][2];
+    const NvnShaderStage *fs = &st.program->stages[1];
+    const void *c1 = fs->code_addr ? (const void *)(uintptr_t)(fs->code_addr + fs->const_offset) : NULL;
+    const void *c3 = cb3.addr >= HEAP_BASE ? (const void *)(uintptr_t)cb3.addr : NULL;
+    const void *c4 = cb4.addr >= HEAP_BASE ? (const void *)(uintptr_t)cb4.addr : NULL;
+    const void *c5 = cb5.addr >= HEAP_BASE ? (const void *)(uintptr_t)cb5.addr : NULL;
+    if (fs->code_hash == 0xdd4c5b2ff2820baaull && st.program->stages[0].code_hash == 0x3322bc61ca518c8dull) {
+        float color[19];
+        if (rt_material_read((RtCbView){c4,cb4.size},0,19,color)) {
+            float y = color[16]*0.30f + color[17]*0.59f + color[18]*0.11f;
+            for (unsigned k=0;k<3;++k)
+                cap->base_color[k] = powf(fmaxf(0,color[16+k]+color[9]*(y-color[16+k])),2.2f);
+            cap->surface.known |= RT_HAS_COLOR;
+        }
+    }
+    bool uv = cap->uv_format != VK_FORMAT_UNDEFINED;
+    if (uv) {
+        cap->albedo_tex = rt_bound_map(pr->fi, p->albedo);
+        // This vertex program passes UV0 directly to v4. Its fragment variants
+        // feed t1 into the CB7 view-dependent rim tint, with t0 as normal.
+        if (st.program->stages[0].code_hash == 0x383a1e74d1e1e4b9ull &&
+            cap->uv_offset == 16 && cap->uv_format == VK_FORMAT_R32G32_SFLOAT) {
+            switch (fs->code_hash) {
+            case 0x84d948262c12b0abull:
+            case 0x367d67d5447170ddull:
+            case 0xb01ea091e34b434cull:
+                cap->albedo_tex = rt_bound_map(pr->fi, 3);
+                break;
+            case 0x71144663f606fc96ull:
+            case 0xa749c404fab90f3bull:
+            case 0x017c9b44fab90f3bull:
+            case 0x9bf70e56c5689818ull:
+            case 0xe40b1fd8500889bbull:
+            case 0xde4150ace1615e0full:
+                cap->albedo_tex = rt_bound_map(pr->fi, 2);
+                break;
+            }
+        }
+        if (st.program->stages[0].code_hash == 0xa46605658e6c7a51ull &&
+            (fs->code_hash == 0x1b02c2d5feb3a8c2ull || fs->code_hash == 0x62869645e520f42dull) &&
+            cap->uv_offset == 16 && cap->uv_format == VK_FORMAT_R32G32_SFLOAT)
+            cap->albedo_tex = rt_bound_map(pr->fi, 2);
+        if (!cap->albedo_tex && cap->uv_offset == 16 && cap->uv_format == VK_FORMAT_R32G32_SFLOAT) {
+            if (fs->code_hash == 0x376643b01c3d6b2dull) cap->albedo_tex = rt_bound_map(pr->fi, 1);
+            else if (fs->code_hash == 0x61fa7850c340f4b0ull) cap->albedo_tex = rt_bound_map(pr->fi, 4);
+        }
+        TexBackend *normal = rt_bound_map(pr->fi, p->normal);
+        if (normal && (normal->format == VK_FORMAT_BC5_UNORM_BLOCK || normal->format == VK_FORMAT_BC5_SNORM_BLOCK))
+            cap->material_tex = normal;
+    }
+    bool constant = !(cap->surface.known & RT_HAS_COLOR);
+    for (unsigned k=0;constant && k<3;++k)
+        constant &= rt_material_float_cb(p->color[k],c1,fs->const_size,c3,cb3.size,c4,cb4.size,c5,cb5.size,&cap->base_color[k]);
+    if (constant) cap->surface.known |= RT_HAS_COLOR;
+    else if (!(cap->surface.known & RT_HAS_COLOR)) for (unsigned k=0;k<3;++k) cap->base_color[k] = 1.0f;
+
+    const RtSource inputs[] = {p->metal,p->smooth,p->opacity};
+    for (unsigned k=0;k<sizeof inputs/sizeof inputs[0];++k) {
+        RtSource src = inputs[k];
+        float f;
+        if (uv && src.kind == RT_SRC_SAMPLE) {
+            cap->surface.maps[k] = rt_bound_map(pr->fi,src.bits);
+            cap->surface.channels[k] = src.channel;
+        } else if (rt_material_float_cb(src,c1,fs->const_size,c3,cb3.size,c4,cb4.size,c5,cb5.size,&f)) {
+            if (k == RT_METAL) { cap->metallic = f; cap->surface.known |= RT_HAS_METAL; }
+            if (k == RT_SMOOTH) { cap->roughness = 1.0f-f; cap->surface.known |= RT_HAS_SMOOTH; }
+        }
+    }
+    // A depth prepass only reads alpha. Its RGB is usable only if the
+    // scene table independently sees the same texture as a base color.
+    if (st.program->stages[0].code_hash == 0xcba681569c52d145ull &&
+        (fs->code_hash == 0x906979eca79a2f68ull || fs->code_hash == 0x546d79eca79a2f68ull))
+        cap->surface.known |= RT_DEPTH_MASK;
+    float ref;
+    if (cap->surface.maps[RT_OPACITY] && rt_material_float_cb(p->threshold,c1,fs->const_size,c3,cb3.size,c4,cb4.size,c5,cb5.size,&ref)) {
+        cap->alpha_func = p->opacity_lt ? 7 : 5; // shader discards when sample < or <= reference
+        cap->alpha_ref = rt_f32_to_f16(ref);
+        cap->is_opaque = false;
+    } else if (uv && pr->fkey.alpha_func > 0 && pr->fkey.alpha_func < 8 &&
+               p->alpha.kind == RT_SRC_SAMPLE && (cap->surface.maps[RT_OPACITY] = rt_bound_map(pr->fi,p->alpha.bits))) {
+        cap->surface.channels[RT_OPACITY] = p->alpha.channel;
+        cap->alpha_func = pr->fkey.alpha_func;
+        cap->alpha_ref = pr->fkey.alpha_ref;
+        cap->is_opaque = false;
+    }
+}
+
+static RtCbView rt_material_cb(Range range) {
+    return (RtCbView){(const void *)(uintptr_t)range.addr, range.size};
+}
+
+static void rt_resolve_properties(Prog *pr, RtDrawCapture *cap) {
+    if (!pr->fi || cap->uv_format == VK_FORMAT_UNDEFINED) return;
+    RtLayer *l = &cap->surface.layer;
+    RtPropertyPlan p = rt_property_plan(st.program->stages[1].code_hash, l->mode, rt_material_cb(st.ubuf[1][1]));
+    if (!p.kind) return;
+    TexBackend *maps[3] = {0};
+    for (unsigned i = 0; i < 3; ++i)
+        if (p.texture[i] && !(maps[i] = rt_bound_map(pr->fi, p.texture[i]))) return;
+    memcpy(cap->surface.maps + RT_PROP0, maps, sizeof maps);
+    memcpy(l->pbr, p.value, sizeof p.value);
+    l->property = p.kind;
+}
+
+static void rt_resolve_layers(Prog *pr, RtDrawCapture *cap) {
+    RtLayerBindings b = rt_layer_bindings(st.program->stages[0].code_hash, st.program->stages[1].code_hash,
+        cap->vertex_stride, rt_material_cb(st.ubuf[0][0]), rt_material_cb(st.ubuf[0][1]),
+        rt_material_cb(st.ubuf[0][2]), rt_material_cb(st.ubuf[1][1]));
+    // Animated water uses a projected scene texture. Keep only the optical
+    // constants here. A projected attachment cannot be retained as a texture.
+    if (st.program->stages[0].code_hash == 0x199b40ba9b3b4335ull &&
+        st.program->stages[1].code_hash == 0xb4a83d1121e08c9cull && cap->vertex_stride == 32) {
+        rt_water_inputs(rt_material_cb(st.ubuf[1][1]), cap);
+        return;
+    }
+    if (st.program->stages[0].code_hash == 0xb0446db99215dcc1ull &&
+        st.program->stages[1].code_hash == 0x4c760f60f143f12dull && cap->vertex_stride == 32) {
+        float f[10];
+        if (!rt_material_read(rt_material_cb(st.ubuf[0][0]), 0, 4, b.layer.uv_scale) ||
+            !rt_material_read(rt_material_cb(st.ubuf[1][0]), 0, 10, f)) return;
+        b.layer.mode = RT_LAYER_SUM_SCALED;
+        b.layer.gray = f[9];
+        b.base = 4;
+        b.detail = 3;
+        cap->metallic = f[5];
+        cap->roughness = 1.0f - f[4];
+        cap->surface.known |= RT_HAS_METAL | RT_HAS_SMOOTH;
+    }
+    if (!b.layer.mode) return;
+    TexBackend *base = rt_bound_map(pr->fi,b.base);
+    TexBackend *detail = rt_bound_map(pr->fi,b.detail);
+    TexBackend *mask = rt_bound_map(pr->fi,b.mask);
+    TexBackend *properties = rt_bound_map(pr->fi,b.properties);
+    if (!base || !detail || (b.mask && !mask) || (b.properties && !properties)) return;
+    TexBackend *extra[RT_PROP0 - RT_EXTRA0];
+    for (unsigned i = 0; i < RT_PROP0 - RT_EXTRA0; ++i) {
+        extra[i] = rt_bound_map(pr->fi, b.extra[i]);
+        if (b.extra[i] && !extra[i]) return;
+    }
+    memcpy(&cap->surface.maps[RT_EXTRA0], extra, sizeof extra);
+    cap->albedo_tex = base;
+    cap->surface.layer = b.layer;
+    cap->surface.maps[RT_DETAIL] = detail;
+    cap->surface.maps[RT_BLEND] = mask;
+    if (properties) {
+        cap->surface.maps[RT_METAL] = cap->surface.maps[RT_SMOOTH] = properties;
+        cap->surface.channels[RT_METAL] = b.layer.mode == RT_LAYER_PAINT_SCALE ? 2 : 1;
+        cap->surface.channels[RT_SMOOTH] = b.layer.mode == RT_LAYER_PAINT_SCALE && b.layer.params[3] != 0;
+    }
 }
 
 // Default to half resolution only for audited projected color feedback.
@@ -10864,6 +11174,7 @@ static int g_cs_n;  // (compute program table below)
 void vk_exec_reset(void) {
     extern void vk_exec_reset_mv(void);
     vk_exec_reset_mv();
+    rt_reset();
     vkq_drain();  // [XCDE] release nothing queued recording still references
     memset(desc_fast, 0, sizeof desc_fast);
     memset(desc_fast_rr, 0, sizeof desc_fast_rr);
@@ -14969,6 +15280,46 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
     if (watch_fs == (const char *)1) watch_fs = getenv("XCDE_WATCH_FS");
     if (watch_fs && g_cur_fs_hash == strtoull(watch_fs, NULL, 16) && st.rt.depth && st.rt.depth->backend)
         g_watch_img = ((TexBackend *)st.rt.depth->backend)->image;
+    static RtGbufferInput rt_pending_gb;
+    static bool rt_pending_gb_valid = false;
+    if (__builtin_expect(rt_pending_gb_valid && rt_pending_gb.frame_index != renderer_present_count(), 0)) {
+        rt_pending_gb_valid = false;
+    }
+    if (__builtin_expect(rt_pending_gb_valid && rt_active() && pr && pr->fi, 0)) {
+        uint64_t fsh = st.program->stages[1].code_hash;
+        bool is_bloom_entry = pr->rt_bloom_signature || pr->bloom_seed || fsh == 0x1f401816221a2d5aull || fsh == 0x1658aa1a7e3e6a20ull;
+        bool is_tonemap_fallback = (fsh == 0xf3cc4fa9087f7b27ull);
+        if ((is_bloom_entry || is_tonemap_fallback) &&
+            rt_pending_gb.frame_index == renderer_present_count()) {
+            TexBackend *binput = NULL;
+            if (pr->fi->ntex > 0) {
+                NvnTexture *bsrc = shader_texture_object(1, &pr->fi->tex[0]);
+                if (bsrc && bsrc->backend) binput = (TexBackend *)bsrc->backend;
+            }
+            if (binput && binput->aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
+                rt_pending_gb.depth &&
+                binput->width == rt_pending_gb.depth->width &&
+                binput->height == rt_pending_gb.depth->height) {
+                rt_pending_gb.lighting = binput;
+            }
+            rt_pending_gb_valid = false;
+            static int rt_hook_log = 0;
+            if (rt_hook_log < 3 && getenv("XCDE_RT_TIMING") && atoi(getenv("XCDE_RT_TIMING")) != 0) {
+                rt_hook_log++;
+                LOG("[rt-diag] deferred execute at %s (fs=0x%llx) lit=%p fmt=%d %ux%u\n",
+                    is_bloom_entry ? "bloom_seed" : "tonemap",
+                    (unsigned long long)fsh, (void *)rt_pending_gb.lighting,
+                    rt_pending_gb.lighting ? (int)rt_pending_gb.lighting->format : 0,
+                    rt_pending_gb.lighting ? rt_pending_gb.lighting->width : 0u,
+                    rt_pending_gb.lighting ? rt_pending_gb.lighting->height : 0u);
+            }
+            vk_end_pass();
+            st.rt_dirty = true;
+            rt_cov.post = fsh;
+            rt_execute_frame(vk_cmd(), &rt_pending_gb);
+            vk_external_state_changed();
+        }
+    }
     // Follow the prefilter's output through the bloom-only blur and reduction
     // draws. The combine pass writes back into the already tagged first level.
     if ((pr->bloom_seed || pr->bloom_pyramid) && vk_bloom_half_res() &&
@@ -16742,11 +17093,14 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
         menu_hud_preview_hit(renderer_present_count(), preview_group, normalized);
     }
     float jx = 0, jy = 0;
-    if (tmp_enabled()) {
+    static TexBackend *rt_vel_tex = NULL;
+    static uint64_t rt_vel_frame = ~0ull;
+    if (tmp_enabled() || rt_active()) {
         tmp_scene_world = tmp_draw(pr, &jx, &jy);  // [XCDE] temporal upscaling: the camera, the scene depth, jitter
+        if (!tmp_enabled()) { jx = 0; jy = 0; }
         fast_tmp_scene_world = tmp_scene_world;
     }
-    if (tmp_enabled()) {  // [XCDE] T215: the game's velocity buffer (gTVelocity of its temporal AA / AO / shadow passes)
+    if (tmp_enabled() || rt_active()) {  // [XCDE] T215: the game's velocity buffer (gTVelocity of its temporal AA / AO / shadow passes)
         // read at the gTVelocity unit of the game's own readers, found by their code hashes (container names,
         // tools/research/spch_attrs.py + the SPCH layout). Written in the G-buffer pass, also with the game's AA off.
         static const struct { uint64_t h; int unit; } vr[] = {
@@ -16761,7 +17115,11 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
             uint64_t h = st.tex[1][vr[i].unit];
             uint32_t tic = h & 0xFFFFF;
             NvnTexture *t = h && st.tpool && tic < (uint32_t)st.tpool->count ? ((NvnTexEntry *)st.tpool->entries)[tic].tex : NULL;
-            if (t && t->backend) tmp_set_velocity((TexBackend *)t->backend);
+            if (t && t->backend) {
+                tmp_set_velocity((TexBackend *)t->backend);
+                rt_vel_tex = (TexBackend *)t->backend;
+                rt_vel_frame = renderer_present_count();
+            }
             static int nl, vel_find = -1;
             if (vel_find < 0) vel_find = getenv("XCDE_VEL_FIND") != NULL;
             if (vel_find && nl++ < 8)
@@ -17056,10 +17414,25 @@ fast_draw_vtx:;
             vkCmdBeginQuery(cb, q->pool, (uint32_t)ck_q, 0);
         }
     }
+    // RT needs each world draw's original index range, transform and material.
+    // The indirect path advances past the other draws without visiting capture.
+    bool rt_world = tmp_scene_world && rt_capturing_scene() && !rt_pending_gb_valid &&
+                    !st.raster_discard && st.rt.ncolor > 0;
+    if (rt_world && rt_auxiliary_pass(st.program->stages[0].code_hash, st.program->stages[1].code_hash,
+                                      indexed ? icount : count)) rt_world = false;
+    bool rt_prepass_depth = tmp_scene_world && rt_capturing_scene() && !rt_pending_gb_valid &&
+                            !st.raster_discard && st.rt.ncolor == 0 && st.rt.depth && st.ds[0] && st.ds[1] &&
+                            pr && pr->fi;
+    if (rt_prepass_depth) {
+        if (!pr->rt_material.ready) pr->rt_material = rt_material_plan(pr->fi->msl);
+        rt_prepass_depth = (pr->rt_material.opacity.kind == RT_SRC_SAMPLE) ||
+                           (pr->fkey.alpha_func > 0 && pr->fkey.alpha_func < 8 &&
+                            pr->rt_material.alpha.kind == RT_SRC_SAMPLE);
+    }
     bool did_mdi = false;
     // The classifier runs per draw. A batch would reuse its first draw's
     // viewport and anchor for later HUD draws with different geometry.
-    if (!ui_box && indexed && cliff_batch_pending.draws == 1 && scan_src != NULL && native && scan_isz >= 2 &&
+    if (!rt_world && !rt_prepass_depth && !ui_box && indexed && cliff_batch_pending.draws == 1 && scan_src != NULL && native && scan_isz >= 2 &&
         g_vk.multi_draw_indirect && !g_debug_frame && !g_gpuprof_frame && ck_q < 0 && !st.xfb_on &&
         !st.raster_discard && !draw_feedback_mask && !fbb_region_bound && !pr->has_images &&
         !pr->vi->uses_gmem_store && !pr->fi->uses_gmem_store && (!pr->gi || !pr->gi->uses_gmem_store) &&
@@ -17264,6 +17637,22 @@ fast_draw_vtx:;
             }
         }
     }
+    static uint64_t rt_stat_frame = ~0ull;
+    static uint32_t rt_stat_mdi = 0, rt_stat_direct = 0, rt_stat_cap = 0, rt_stat_inst = 0, rt_stat_ubo_xform = 0;
+    if (__builtin_expect(rt_world, 0)) {
+        uint64_t fr = renderer_present_count();
+        if (fr != rt_stat_frame) {
+            if (rt_stat_frame != ~0ull && (rt_stat_frame % 120u) == 0u && getenv("XCDE_RT_TIMING") && atoi(getenv("XCDE_RT_TIMING")) != 0) {
+                LOG("[rt-cap] frame %llu: world_draws mdi=%u direct=%u captured=%u inst_xform=%u ubo_xform=%u\n",
+                    (unsigned long long)rt_stat_frame, rt_stat_mdi, rt_stat_direct, rt_stat_cap, rt_stat_inst, rt_stat_ubo_xform);
+            }
+            rt_stat_frame = fr;
+            rt_stat_mdi = rt_stat_direct = rt_stat_cap = rt_stat_inst = rt_stat_ubo_xform = 0;
+        }
+        ++rt_cov.world;
+        if (did_mdi) rt_stat_mdi++;
+        else rt_stat_direct++;
+    }
     if (!did_mdi) {
         bool guest_depth = guest_depth_only(cb, pp, pr, false);
         if (!use_index) vkCmdDraw(cb, count, inst, first, base_inst);
@@ -17274,10 +17663,508 @@ fast_draw_vtx:;
             vk_end_pass();
             st.rt_dirty = true;
         }
+        // An alternate clustered shader must have the complete XCDE G-buffer signature.
+        bool rt_known_light = st.program->stages[1].code_hash == CLUSTERED_LIGHT_FS_HASH;
+        if (__builtin_expect(rt_known_light && rt_active(), 0)) {
+            static int signature_only = -1;
+            if (signature_only < 0) signature_only = rt_parse_bool_env(getenv("XCDE_RT_SIGNATURE_ONLY"), false);
+            if (signature_only) rt_known_light = false;
+        }
+        if (__builtin_expect((rt_known_light || (tmp_cam.ok && !rt_pending_gb_valid &&
+                             st.rt.ncolor <= 2 && pr && pr->fi && pr->fi->ntex >= 5)) && rt_active() &&
+                             st.rt.ncolor > 0 && st.rt.color[0] && st.rt.color[0]->backend && pr && pr->fi &&
+                             (rt_known_light || ((TexBackend *)st.rt.color[0]->backend)->format == VK_FORMAT_R16G16B16A16_SFLOAT), 0)) {
+            unsigned rt_signature = 0;
+            TexBackend *ct = (TexBackend *)st.rt.color[0]->backend;
+            TexBackend *gb_n = NULL, *gb_alb = NULL, *gb_etc = NULL, *gb_shadow = NULL;
+            TexBackend *vel_cur = (rt_vel_frame == renderer_present_count()) ? rt_vel_tex : NULL;
+            for (int ti = 0; ti < pr->fi->ntex; ti++) {
+                NvnTexture *nt = shader_texture_object(1, &pr->fi->tex[ti]);
+                if (!nt || !nt->backend || nt == st.rt.depth) continue;
+                TexBackend *tb = (TexBackend *)nt->backend;
+                if (tb->aspect != VK_IMAGE_ASPECT_COLOR_BIT || tb->width != ct->width || tb->height != ct->height) continue;
+                if (tb == vel_cur) continue;
+                // XCDE CLUSTERED_LIGHT_FS_HASH G-Buffer handle offsets (verified from 72c2c9e300_fs.glsl):
+                // 0x20 = gTEtc (R=metallic, G=smoothness, B=AO, A=mask), 0x28 = gTAlbedo (sRGB RGBA8),
+                // 0x30 = gTNormal (A2B10G10R10 view-space normal), 0x38 = 24-bit encoded linear depth (NOT albedo).
+                uint32_t off = pr->fi->tex[ti].handle_offset;
+                if (off == 0x30u && tb->format == VK_FORMAT_A2B10G10R10_UNORM_PACK32) {
+                    gb_n = tb;
+                    rt_signature |= 1;
+                    continue;
+                }
+                if (tb->format == VK_FORMAT_R8G8B8A8_UNORM) {
+                    if (off == 0x20u) rt_signature |= 2;
+                    if (off == 0x28u) rt_signature |= 4;
+                    if (off == 0x38u) rt_signature |= 8;
+                    if (off == 0x60u) rt_signature |= 16;
+                }
+                if (off == 0x20u) { gb_etc = tb; continue; }
+                if (off == 0x28u) { gb_alb = tb; continue; }
+                if (off == 0x60u && tb->format == VK_FORMAT_R8G8B8A8_UNORM) gb_shadow = tb;
+                if (off == 0x38u) continue;
+                if (!gb_n && tb->format == VK_FORMAT_A2B10G10R10_UNORM_PACK32) { gb_n = tb; continue; }
+            }
+            TexBackend *gb_depth = (tmp_depth_tex && tmp_depth_tex->backend) ? (TexBackend *)tmp_depth_tex->backend
+                                 : (st.rt.depth && st.rt.depth->backend) ? (TexBackend *)st.rt.depth->backend : NULL;
+            {
+                static int rt_gb_log_n = 0;
+                if (rt_gb_log_n < 2 && getenv("XCDE_RT_TIMING") && atoi(getenv("XCDE_RT_TIMING")) != 0) {
+                    rt_gb_log_n++;
+                    LOG("[rt-diag] CLUSTERED_LIGHT draw #%d: ct=%p fmt=%d %ux%u ntex=%d depth=%p(fmt=%d %ux%u) cam_ok=%d dm1=%d\n",
+                        rt_gb_log_n, (void *)ct, (int)ct->format, ct->width, ct->height, pr->fi->ntex,
+                        (void *)gb_depth, gb_depth ? (int)gb_depth->format : 0,
+                        gb_depth ? gb_depth->width : 0u, gb_depth ? gb_depth->height : 0u,
+                        (int)tmp_cam.ok, (int)tmp_dm1);
+                    for (int ti = 0; ti < pr->fi->ntex; ti++) {
+                        NvnTexture *nt = shader_texture_object(1, &pr->fi->tex[ti]);
+                        TexBackend *tb = (nt && nt->backend) ? (TexBackend *)nt->backend : NULL;
+                        LOG("[rt-diag]   tex[%d] off=0x%x tb=%p fmt=%d %ux%u asp=%u role=%s\n",
+                            ti, (unsigned)pr->fi->tex[ti].handle_offset, (void *)tb,
+                            tb ? (int)tb->format : 0, tb ? tb->width : 0u, tb ? tb->height : 0u,
+                            tb ? (unsigned)tb->aspect : 0u,
+                            tb == gb_n ? "NORM" : tb == gb_alb ? "ALB" : tb == gb_etc ? "ETC" : tb == vel_cur ? "VEL" : "-");
+                    }
+                }
+            }
+            if (rt_known_light) rt_cov.lighting = st.program->stages[1].code_hash;
+            else if ((rt_signature & 7) == 7) rt_cov.candidate = st.program->stages[1].code_hash;
+            // Prison Gate's final deferred pass also runs with the native
+            // shadow target disabled. Require the four full-size G-buffer
+            // inputs, current camera, matching depth and valid CB3 light.
+            bool prison_light = st.program->stages[1].code_hash == 0x17f15e8f3855a5b0ull && rt_signature == 15;
+            if (gb_depth && gb_n && (rt_known_light || ((rt_signature == 31 || prison_light) && tmp_frame == renderer_present_count() &&
+                gb_depth->width == ct->width && gb_depth->height == ct->height && (gb_depth->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)))) {
+                RtGbufferInput gb_in = {0};
+                gb_in.depth = gb_depth;
+                gb_in.normal = gb_n;
+                gb_in.albedo = gb_alb;
+                gb_in.material_etc = gb_etc ? gb_etc : gb_n;
+                gb_in.velocity = vel_cur;
+                gb_in.lighting = ct;
+                gb_in.shadow_mask = gb_shadow;
+                memcpy(gb_in.camera.view, tmp_cam.view, sizeof(gb_in.camera.view));
+                memcpy(gb_in.camera.proj, tmp_cam.proj, sizeof(gb_in.camera.proj));
+                memcpy(gb_in.camera.viewproj, tmp_cam.viewproj, sizeof(gb_in.camera.viewproj));
+                gb_in.camera.ok = tmp_cam.ok;
+                gb_in.depth_minus_one = tmp_dm1;
+                gb_in.frame_index = renderer_present_count();
+                // Clustered lighting CB3 is fragment UBO slot 0. Snapshot before later draws rebind it.
+                Range light_cb = st.ubuf[1][0];
+                gb_in.sun_color[3] = 0.35f;
+                if (light_cb.addr >= HEAP_BASE && light_cb.addr - HEAP_BASE <= gmem_size &&
+                    light_cb.size <= gmem_size - (light_cb.addr - HEAP_BASE))
+                    rt_read_directional_light(&gb_in, (const void *)(uintptr_t)light_cb.addr, light_cb.size);
+                {
+                    extern bool xcde_graphics_shadow_light_dir(float out_dir[3]);
+                    extern float xcde_graphics_shadow_strength(void);
+                    float auth_shw = xcde_graphics_shadow_strength();
+                    if (gb_in.has_shadow_strength) gb_in.shadow_strength *= auth_shw;
+                    else { gb_in.shadow_strength = auth_shw; gb_in.has_shadow_strength = true; }
+                    float sdir[3];
+                    if (xcde_graphics_shadow_light_dir(sdir)) {
+                        float align = sdir[0] * gb_in.sun_dir[0] + sdir[1] * gb_in.sun_dir[1] + sdir[2] * gb_in.sun_dir[2];
+                        float sign = (gb_in.sun_dir[3] > 0.0f) ? (align < 0.0f ? -1.0f : 1.0f)
+                                                               : (sdir[1] < 0.0f ? -1.0f : 1.0f);
+                        gb_in.shadow_dir[0] = sdir[0] * sign;
+                        gb_in.shadow_dir[1] = sdir[1] * sign;
+                        gb_in.shadow_dir[2] = sdir[2] * sign;
+                        gb_in.has_shadow_dir = true;
+                        static int rt_sdir_log = 0;
+                        if (rt_sdir_log < 2 && gb_in.sun_dir[3] > 0.0f && getenv("XCDE_RT_TIMING") && atoi(getenv("XCDE_RT_TIMING")) != 0) {
+                            rt_sdir_log++;
+                            LOG("[rt-diag] sun=(%.4f,%.4f,%.4f) shadow_raw=(%.4f,%.4f,%.4f) shadow_used=(%.4f,%.4f,%.4f)\n",
+                                gb_in.sun_dir[0], gb_in.sun_dir[1], gb_in.sun_dir[2],
+                                sdir[0], sdir[1], sdir[2],
+                                gb_in.shadow_dir[0], gb_in.shadow_dir[1], gb_in.shadow_dir[2]);
+                        }
+                    }
+                }
+                if (rt_known_light) {
+                    Range buffers[] = {st.sbuf[1][1], st.sbuf[1][0], st.sbuf[1][2], st.ubuf[1][1]};
+                    const void *ptr[4] = {0};
+                    for (unsigned i = 0; i < 4; ++i) {
+                        Range r = buffers[i];
+                        if (r.addr >= HEAP_BASE && r.addr - HEAP_BASE <= gmem_size &&
+                            r.size <= gmem_size - (r.addr - HEAP_BASE))
+                            ptr[i] = (const void *)(uintptr_t)r.addr;
+                    }
+                    rt_read_point_lights(&gb_in, ptr[0], buffers[0].size, ptr[1], buffers[1].size,
+                                         ptr[2], buffers[2].size, ptr[3], buffers[3].size);
+                }
+                // Defer RT execution until bloom_seed so characters, emissive lamps, skybox & VFX
+                // are already lit in the HDR scene buffer (u_scene_lit) and aren't overwritten.
+                // Require a valid light UBO as independent evidence for unknown shaders.
+                if (rt_known_light || gb_in.sun_dir[3] > 0.0f) {
+                    rt_cov.lighting = st.program->stages[1].code_hash;
+                    rt_cov.inferred = !rt_known_light;
+                    rt_cov.inputs = gb_etc && gb_alb;
+                    rt_pending_gb = gb_in;
+                    rt_pending_gb_valid = true;
+                }
+            }
+        }
         if (__builtin_expect(tmp_scene_world, 0))
             mv_record_scene_draw(pr, pp, kp, use_index, indexed, native, mode, indexed ? (uint32_t)r->x[1] : 0,
                                  itype_vk, indexed ? r->x[3] : 0, count, icount, inst, first, base_inst, base_vertex,
                                  max_index);
+        // Record alpha-cutout depth prepasses (even when ncolor == 0) so DEPTH_EQUAL color passes
+        // inherit the true blade/leaf opacity mask instead of entering the TLAS as solid opaque cards.
+        if (__builtin_expect(tmp_scene_world && rt_capturing_scene() && !rt_pending_gb_valid &&
+                             !st.raster_discard && st.rt.depth && st.ds[0] && st.ds[1], 0) &&
+            pr && kp && mode == 4 && base_vertex >= 0) {
+            rt_record_prepass_cutout(pr, kp, use_index && indexed, icount, count, base_vertex,
+                                     indexed ? r->x[3] : 0u, renderer_present_count());
+        }
+        // Capture opaque/scene G-Buffer triangle-list draws (skip depth-only prepass and post-lighting transparents/domes).
+        if (__builtin_expect(rt_world && !rt_pending_gb_valid, 0) && pr && kp && mode == 4 && base_vertex >= 0) {
+            ++rt_cov.eligible;
+            unsigned before = rt_cov.accepted;
+            unsigned stage = 0;
+            bool foliage_culled = false;
+            rt_begin_capture_frame(renderer_present_count());
+            int pos_attr = (kp->attr_mask & 1u) ? 0 : (kp->attr_mask ? __builtin_ctz(kp->attr_mask) : -1);
+            // XCDE split current/previous streams. The UV and normal precede
+            // the two position attributes. Only the current one drives gl_Position.
+            int split = rt_split_position(kp->attr_mask, kp->attr_fmt, kp->attr_bind, kp->attr_off,
+                                          kp->stride, kp->divisor);
+            int skin = rt_skin_position(st.program->stages[0].code_hash, kp->attr_mask, kp->attr_fmt,
+                                        kp->attr_bind, kp->attr_off, kp->stride, kp->divisor);
+            if (skin && (!pr->vi || !pr->vi->msl || !strstr(pr->vi->msl, "cb0[17][0]"))) skin = 0;
+            if (skin || split) pos_attr = skin ? skin : split;
+            else if (rt_interleaved_foliage(kp->attr_mask, kp->attr_fmt, kp->attr_bind, kp->attr_off,
+                                            kp->stride, kp->divisor)) pos_attr = 4;
+            VkFormat pos_fmt = pos_attr >= 0 ? (VkFormat)kp->attr_fmt[pos_attr] : VK_FORMAT_UNDEFINED;
+            if (pos_attr >= 0 && rt_pos_format_as_supported(pos_fmt) &&
+                kp->attr_bind[pos_attr] < 16u && kp->divisor[kp->attr_bind[pos_attr]] == 0u) {
+                stage = 1;
+                uint32_t pb = kp->attr_bind[pos_attr];
+                Range v = st.vbuf[pb];
+                VkBuffer vb = VK_NULL_HANDLE;
+                VkDeviceSize vb_off = 0;
+                if (v.addr && v.size && kp->stride[pb] >= 12u && guest_direct(v.addr, v.size, &vb, &vb_off)) {
+                    uint32_t total_v = (uint32_t)(v.size / kp->stride[pb]);
+                    stage = 2;
+                    RtDrawCapture cap = {0};
+                    cap.vb = vb;
+                    cap.vb_off = vb_off;
+                    cap.vertex_stride = kp->stride[pb];
+                    cap.pos_offset = kp->attr_off[pos_attr];
+                    cap.pos_format = pos_fmt;
+                    cap.index_type = VK_INDEX_TYPE_NONE_KHR;
+                    uint64_t iaddr = indexed ? r->x[3] : 0;
+                    if (use_index && indexed && iaddr && icount > 0) {
+                        uint64_t ib_bytes = (uint64_t)icount * (itype_vk == VK_INDEX_TYPE_UINT16 ? 2u : 4u);
+                        if (guest_direct(iaddr, ib_bytes, &cap.ib, &cap.ib_off)) {
+                            cap.index_count = icount;
+                            cap.index_type = itype_vk;
+                            cap.base_vertex = base_vertex;
+                            uint32_t avail_v = total_v > (uint32_t)base_vertex ? (total_v - (uint32_t)base_vertex) : 0u;
+                            uint32_t lo = 0u, hi = 0u;
+                            bool have_bounds = false;
+                            bool dyn_ib = mv_stream_is_dynamic(iaddr, ib_bytes);
+                            static struct { uint64_t addr; uint32_t count, itype, hi; bool ok; } rt_ib_cache[1024];
+                            uint32_t ib_slot = (uint32_t)((iaddr >> 4) ^ (uint64_t)icount * 2654435761u) & 1023u;
+                            if (!dyn_ib && rt_ib_cache[ib_slot].addr == iaddr &&
+                                rt_ib_cache[ib_slot].count == icount &&
+                                rt_ib_cache[ib_slot].itype == (uint32_t)r->x[1]) {
+                                hi = rt_ib_cache[ib_slot].hi;
+                                have_bounds = rt_ib_cache[ib_slot].ok;
+                            } else {
+                                have_bounds = mv_index_bounds(iaddr, icount, (uint32_t)r->x[1], st.prim_restart, st.restart_index, &lo, &hi);
+                                if (!dyn_ib) {
+                                    rt_ib_cache[ib_slot].addr = iaddr;
+                                    rt_ib_cache[ib_slot].count = icount;
+                                    rt_ib_cache[ib_slot].itype = (uint32_t)r->x[1];
+                                    rt_ib_cache[ib_slot].hi = hi;
+                                    rt_ib_cache[ib_slot].ok = have_bounds;
+                                }
+                            }
+                            if (have_bounds && hi < avail_v) {
+                                cap.vertex_count = hi + 1u;
+                            } else {
+                                if (!skin && !split) cap.vertex_count = avail_v;
+                            }
+                        }
+                    } else if (!indexed && count >= 3u) {
+                        uint32_t avail_v = total_v > first ? (total_v - first) : 0u;
+                        cap.first_vertex = first;
+                        cap.vertex_count = count <= avail_v ? count : avail_v;
+                    }
+                    if ((skin || split) && cap.vertex_count >= 3u) {
+                        Range uv = st.vbuf[kp->attr_bind[0]];
+                        uint32_t stride = kp->stride[kp->attr_bind[0]];
+                        uint64_t start = (indexed ? (uint64_t)base_vertex : first) * stride;
+                        uint64_t bytes = (uint64_t)cap.vertex_count * stride;
+                        if (uv.addr && start + bytes <= uv.size &&
+                            guest_direct(uv.addr + start, bytes, &cap.uv_vb, &cap.uv_vb_off)) {
+                            cap.uv_stride = stride;
+                            if (!skin || (kp->attr_bind[1] == kp->attr_bind[0] && kp->attr_fmt[1] == VK_FORMAT_R32G32_SFLOAT)) {
+                                cap.uv_offset = kp->attr_off[skin ? 1 : 0];
+                                cap.uv_format = VK_FORMAT_R32G32_SFLOAT;
+                            }
+                        }
+                    }
+                    if (skin && cap.vertex_count >= 3u) {
+                        // Resolve the same per-draw snapshot as cbuf_info (cb0[17]).
+                        Range bones = st.sbuf[0][0];
+                        uint64_t addr = cw_remap_storage(bones.addr, &bones.size);
+                        if (!cap.uv_stride || !tmp_cam.ok || !gmem_buf || addr < HEAP_BASE ||
+                            addr - HEAP_BASE > gmem_size || bones.size > gmem_size - (addr - HEAP_BASE) ||
+                            bones.size < 48 || bones.size > 65536u * 48u || (addr & 3)) {
+                            cap.vertex_count = 0;
+                        } else {
+                            cap.palette = gmem_buf;
+                            cap.palette_offset = addr - HEAP_BASE;
+                            cap.palette_bytes = (uint32_t)(bones.size / 48) * 48u;
+                        }
+                    }
+                    if (cap.vertex_count >= 3u) {
+                        stage = 3;
+                        for (uint32_t am = kp->attr_mask & ~(1u << pos_attr); am; ) {
+                            int ai = __builtin_ctz(am);
+                            am &= am - 1u;
+                            if (skin || split || kp->attr_bind[ai] != pb) continue;
+                            VkFormat af = (VkFormat)kp->attr_fmt[ai];
+                            uint32_t ef = rt_encode_attr_fmt(af);
+                            if (ef == RT_ATTR_FMT_NONE) continue;
+                            bool is_vec3 = (ef == RT_ATTR_FMT_R32G32B32_F || ef == RT_ATTR_FMT_R16G16B16A16_F ||
+                                            ef == RT_ATTR_FMT_A2B10G10R10_SNORM || ef == RT_ATTR_FMT_R8G8B8A8_SNORM ||
+                                            ef == RT_ATTR_FMT_R16G16B16A16_SNORM);
+                            bool is_vec2 = (ef == RT_ATTR_FMT_R32G32_F || ef == RT_ATTR_FMT_R16G16_F ||
+                                            ef == RT_ATTR_FMT_R16G16_UNORM || ef == RT_ATTR_FMT_R16G16_SNORM);
+                            if (cap.normal_format == VK_FORMAT_UNDEFINED && is_vec3) {
+                                cap.normal_offset = kp->attr_off[ai];
+                                cap.normal_format = af;
+                            } else if (cap.uv_format == VK_FORMAT_UNDEFINED && is_vec2) {
+                                cap.uv_offset = kp->attr_off[ai];
+                                cap.uv_format = af;
+                            }
+                        }
+                        cap.is_dynamic = mv_stream_is_dynamic(v.addr, v.size);
+                        rt_resolve_material(pr, &cap);
+                        if (cap.is_opaque && cap.uv_format != VK_FORMAT_UNDEFINED && st.rt.depth && st.ds[0]) {
+                            uint64_t pkey = rt_prepass_key(v.addr, indexed ? iaddr : 0u, indexed ? icount : count, base_vertex);
+                            const RtPrepassCutout *pc = rt_prepass_cutout_get(renderer_present_count(), pkey);
+                            if (pc && pc->tex) {
+                                cap.surface.maps[RT_OPACITY] = pc->tex;
+                                cap.surface.channels[RT_OPACITY] = pc->channel;
+                                cap.alpha_func = pc->alpha_func;
+                                cap.alpha_ref = pc->alpha_ref;
+                                cap.is_opaque = false;
+                            }
+                        }
+                        if (!cap.albedo_tex && pr->fi && cap.uv_format == VK_FORMAT_R32G32_SFLOAT &&
+                            (cap.uv_offset == 12 || cap.uv_offset == 16) && !cap.uv_stride && cap.pos_offset == 0 &&
+                            cap.pos_format == VK_FORMAT_R32G32B32_SFLOAT) {
+                            bool skin_uv = cap.uv_offset == 16;
+                            unsigned color = cap.vertex_stride >= 60 ? (cap.vertex_stride-20)/8 :
+                                             cap.vertex_stride >= 48 ? 4 : cap.vertex_stride >= 40 ? 3 : 2;
+                            bool valid = !skin_uv && color <= 7 && st.program->stages[0].code_hash != 0x9a98abc8c364fbe3ull &&
+                                         st.program->stages[0].code_hash != 0x5ac47f220c0df6b7ull;
+                            if (skin_uv && (st.program->stages[0].code_hash == 0x9a98abc8c364fbe3ull ||
+                                            st.program->stages[0].code_hash == 0x5ac47f220c0df6b7ull)) {
+                                bool skin_color = cap.vertex_stride == 36;
+                                valid = (kp->attr_mask & 8u) && kp->attr_bind[3] == pb && kp->attr_off[3] == 24 &&
+                                        kp->attr_fmt[3] == (skin_color ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R32G32_SFLOAT);
+                            }
+                            bool two_colors = cap.vertex_stride == 44 || cap.vertex_stride == 52 || cap.vertex_stride >= 60;
+                            for (unsigned k = 2; valid && !skin_uv && k <= color + two_colors; ++k) {
+                                VkFormat fmt = k < color ? VK_FORMAT_R32G32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+                                unsigned offset = 20 + 8 * (k < color ? k - 2 : color - 2) + (k > color ? 4 : 0);
+                                valid &= (kp->attr_mask & (1u << k)) && kp->attr_bind[k] == pb &&
+                                         kp->attr_fmt[k] == fmt && kp->attr_off[k] == offset;
+                            }
+                            if (valid)
+                                rt_resolve_layers(pr, &cap);
+                        }
+                        rt_resolve_properties(pr, &cap);
+                        if (!cap.albedo_tex && !(cap.surface.known & (RT_HAS_COLOR | RT_WATER_TINT))) {
+                            uint64_t vs = st.program->stages[0].code_hash, fs = st.program->stages[1].code_hash;
+                            // Animated materials sample a volume at (a1.xy, CB4[0].x).
+                            if (pr->fi && vs == 0x20f44d047a889e40ull && cap.vertex_stride == 28 &&
+                                cap.uv_offset == 12 && cap.uv_format == VK_FORMAT_R32G32_SFLOAT &&
+                                (fs == 0x41222c137ba112ffull || fs == 0x162e56ae8cedaa8cull)) {
+                                RtCbView cb = rt_material_cb(st.ubuf[1][1]);
+                                RtLayer l = {.params = {1,1,1}};
+                                TexBackend *volume = rt_bound_image(pr->fi, 4, true);
+                                if (volume && rt_material_read(cb, 0, 1, l.second) &&
+                                    rt_material_read(cb, 10, 1, &l.gray) &&
+                                    (fs == 0x162e56ae8cedaa8cull || rt_material_read(cb, 12, 3, l.params))) {
+                                    cap.albedo_tex = volume;
+                                    cap.surface.layer = l;
+                                    cap.surface.known |= RT_VOLUME_COLOR;
+                                }
+                            }
+                            if (skin == 2 && vs == 0xc653a6fffb8c1532ull && fs == 0x6db81251f703ab5bull &&
+                                kp->attr_bind[1] == 1 && kp->stride[1] == 4 && !kp->divisor[1] &&
+                                kp->attr_fmt[1] == VK_FORMAT_R8G8B8A8_UNORM && !kp->attr_off[1]) {
+                                Range paint = st.vbuf[1];
+                                uint64_t start = (indexed ? (uint64_t)base_vertex : first) * 4;
+                                uint64_t bytes = (uint64_t)cap.vertex_count * 4;
+                                if (!paint.addr || start + bytes > paint.size ||
+                                    !guest_direct(paint.addr + start, bytes, &cap.paint_vb, &cap.paint_off) ||
+                                    (cap.paint_off & 3u) ||
+                                    !rt_vertex_paint(vs, fs, (RtCbView){0}, rt_material_cb(st.ubuf[1][1]), &cap))
+                                    cap.paint_vb = VK_NULL_HANDLE;
+                            }
+                            unsigned color = cap.vertex_stride == 20 ? 1 : cap.vertex_stride == 44 ? 3 : 2;
+                            unsigned offset = cap.vertex_stride == 20 ? 12 : cap.vertex_stride == 44 ? 28 : 20;
+                            if ((kp->attr_mask & (1u << color)) && kp->attr_bind[color] == pb &&
+                                kp->attr_fmt[color] == VK_FORMAT_R8G8B8A8_UNORM && kp->attr_off[color] == offset) {
+                                RtCbView cb4 = rt_material_cb(st.ubuf[1][1]);
+                                if (!rt_vertex_paint(vs, fs, rt_material_cb(st.ubuf[1][0]), cb4, &cap))
+                                    rt_reflected_water(vs, fs, cb4, &cap);
+                            }
+                        }
+                        // Structural fallback for unseen multi-layer shaders across the entire game:
+                        // after exact layered/property resolvers run, supply the primary RGB/normal map
+                        // contributing to MRT0/MRT2 so RTGI, DDGI, and reflections work everywhere automatically.
+                        if (pr->fi && cap.uv_format != VK_FORMAT_UNDEFINED) {
+                            if (!cap.albedo_tex && !(cap.surface.known & (RT_HAS_COLOR | RT_VERTEX_PAINT | RT_REFLECTED_WATER)) && pr->rt_material.albedo_fallback) {
+                                cap.albedo_tex = rt_bound_map(pr->fi, pr->rt_material.albedo_fallback);
+                            }
+                            if (!cap.material_tex && pr->rt_material.normal_fallback) {
+                                TexBackend *nfb = rt_bound_map(pr->fi, pr->rt_material.normal_fallback);
+                                if (nfb && (nfb->format == VK_FORMAT_BC5_UNORM_BLOCK || nfb->format == VK_FORMAT_BC5_SNORM_BLOCK))
+                                    cap.material_tex = nfb;
+                            }
+                        }
+                        cap.surface.draw_key = mv_draw_key(cap.vertex_stride, v.addr, iaddr,
+                                                           indexed ? icount : count, base_vertex, 1u);
+                        cap.mesh_key = mv_draw_key(st.program->stages[0].code_hash, v.addr, iaddr,
+                                                   indexed ? icount : count, base_vertex, 1u);
+                        // Preserve the BLAS opacity flag when a rigid draw moves off screen.
+                        if (cap.paint_vb) cap.mesh_key ^= st.vbuf[1].addr * 0x94d049bb133111ebull;
+                        if (!cap.is_opaque) cap.mesh_key ^= 0x75afdb79345a8e49ull;
+
+                        if (skin || split) {
+                            cap.is_dynamic = true;
+                            cap.mesh_key ^= st.vbuf[kp->attr_bind[0]].addr * 0x9e3779b97f4a7c15ull;
+                        }
+                        // Extract real object-to-world 3x4 transform:
+                        // 1) 3 consecutive vec4 instanced/constant transform attributes (environment, walls, cliffs, props)
+                        // 2) XCDE object UBO st.ubuf[0][1] + 0x40 (characters/actors; 0x00 is MVP!)
+                        // 3) Identity fallback for already-world-space geometry (never copy MVP at offset 0).
+                        bool submitted_inst = false;
+                        uint32_t ta = pr->gpu_cull_transform_attr ? pr->gpu_cull_transform_attr : pr->vi->rigid_cull_attr;
+                        if (ta == 0u) {
+                            for (uint32_t a = 1u; a + 2u < 32u; a++) {
+                                if (((kp->attr_mask >> a) & 7u) != 7u) continue;
+                                uint32_t b0 = kp->attr_bind[a];
+                                if (b0 >= 16u || b0 == pb) continue;
+                                if (kp->attr_bind[a + 1u] != b0 || kp->attr_bind[a + 2u] != b0) continue;
+                                if ((VkFormat)kp->attr_fmt[a] != VK_FORMAT_R32G32B32A32_SFLOAT ||
+                                    (VkFormat)kp->attr_fmt[a + 1u] != VK_FORMAT_R32G32B32A32_SFLOAT ||
+                                    (VkFormat)kp->attr_fmt[a + 2u] != VK_FORMAT_R32G32B32A32_SFLOAT) continue;
+                                if (kp->divisor[b0] != 0u || kp->stride[b0] == 0u) {
+                                    ta = a;
+                                    break;
+                                }
+                            }
+                        }
+                        if (skin) {
+                            rt_identity_transform3x4(cap.transform);
+                            rt_unview_transform(cap.transform, tmp_cam.view);
+                            rt_capture_draw(&cap);
+                            ++rt_stat_cap;
+                            submitted_inst = true;
+                        }
+                        if (!skin && inst >= 1u && ta > 0u && ta + 2u < 32u &&
+                            ((kp->attr_mask >> ta) & 7u) == 7u &&
+                            kp->attr_bind[ta] < 16u &&
+                            (kp->divisor[kp->attr_bind[ta]] != 0u || kp->stride[kp->attr_bind[ta]] == 0u) &&
+                            kp->attr_bind[ta + 1u] == kp->attr_bind[ta] &&
+                            kp->attr_bind[ta + 2u] == kp->attr_bind[ta]) {
+                            uint32_t tb = kp->attr_bind[ta];
+                            Range iv = st.vbuf[tb];
+                            uint32_t istr = kp->stride[tb];
+                            // Rows 3..6 are projection only. The 52-byte environment stream
+                            // also carries model-view rows on variants the shader analyzer misses.
+                            // The separate 56-byte foliage stream already uses world space.
+                            bool model_view = pr->gpu_cull_transform_attr ? pr->gpu_cull_cb3_row == 3 :
+                                              pr->vi->rigid_cull_attr ? pr->vi->rigid_cull_cb3_row == 3 : istr == 52u;
+                            // Skip all instanced grass/wildflower/weed cards (grass_mask or non-opaque 56B XFB foliage)
+                            // from casting RT shadows, while preserving full trees, bushes, buildings, and characters.
+                            if (pr->rt_material.grass_mask || (istr == 56u && !cap.is_opaque)) {
+                                submitted_inst = true;
+                                foliage_culled = true;
+                            } else {
+                                uint32_t ncap = (istr == 0u) ? 1u : (istr == 56u ? (inst > 128u ? 128u : inst) : (inst > 64u ? 64u : inst));
+                                if (iv.addr >= HEAP_BASE && (istr == 0u || istr >= 48u)) {
+                                    for (uint32_t ii = 0u; ii < ncap; ii++) {
+                                        uint64_t row_base = (istr == 0u) ? 0u : (uint64_t)(base_inst + ii) * istr;
+                                        if (row_base + kp->attr_off[ta + 2u] + 16u > iv.size) break;
+                                        const uint8_t *p = (const uint8_t *)(uintptr_t)(iv.addr + row_base);
+                                        memcpy(&cap.transform[0], p + kp->attr_off[ta + 0u], 16u);
+                                        memcpy(&cap.transform[4], p + kp->attr_off[ta + 1u], 16u);
+                                        memcpy(&cap.transform[8], p + kp->attr_off[ta + 2u], 16u);
+                                        if (model_view && tmp_cam.ok) rt_unview_transform(cap.transform, tmp_cam.view);
+                                        if (rt_transform3x4_finite(cap.transform)) {
+                                            cap.rigid_environment = (model_view || istr == 56u) && tmp_cam.ok;
+                                            rt_capture_draw(&cap);
+                                            rt_stat_cap++;
+                                            rt_stat_inst++;
+                                            submitted_inst = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (split == 1) {
+                            // This variant adds a per-instance world translation.
+                            Range iv = st.vbuf[kp->attr_bind[3]];
+                            submitted_inst = true;
+                            rt_identity_transform3x4(cap.transform);
+                            for (uint32_t ii = 0; ii < inst && ii < 64u; ++ii) {
+                                uint64_t off = ((uint64_t)base_inst + ii) * 24u;
+                                if (iv.addr < HEAP_BASE || off + 12 > iv.size ||
+                                    iv.addr - HEAP_BASE > gmem_size || off + 12 > gmem_size - (iv.addr - HEAP_BASE)) break;
+                                for (unsigned j = 0; j < 3; ++j)
+                                    memcpy(&cap.transform[j*4+3], (void *)(uintptr_t)(iv.addr + off + j*4), 4);
+                                if (!rt_transform3x4_finite(cap.transform)) continue;
+                                rt_capture_draw(&cap);
+                                ++rt_stat_inst;
+                                ++rt_stat_cap;
+                            }
+                        }
+                        if (!submitted_inst && !split && !pr->rt_material.grass_mask) {
+                            rt_identity_transform3x4(cap.transform);
+                            // XCDE actor/object vertex UBO: scan ubuf[1..3] for the 240B object UBO
+                            // (0x00=MVP 4x4, 0x40=World 3x4 row-major), falling back to ubuf[1].
+                            Range u1 = st.ubuf[0][1];
+                            for (int ui = 1; ui <= 3; ++ui) {
+                                if (st.ubuf[0][ui].size == 240u && st.ubuf[0][ui].addr >= HEAP_BASE &&
+                                    !tmp_cam_is_world(st.ubuf[0][ui].addr)) {
+                                    u1 = st.ubuf[0][ui];
+                                    break;
+                                }
+                            }
+                            if (u1.addr >= HEAP_BASE && u1.size >= 0x70u && !tmp_cam_is_world(u1.addr)) {
+                                const float *m = (const float *)(uintptr_t)(u1.addr + 0x40u);
+                                if (rt_transform3x4_finite(m)) {
+                                    float det = m[0] * (m[5] * m[10] - m[6] * m[9]) -
+                                                m[1] * (m[4] * m[10] - m[6] * m[8]) +
+                                                m[2] * (m[4] * m[9]  - m[5] * m[8]);
+                                    float tlen = fabsf(m[3]) + fabsf(m[7]) + fabsf(m[11]);
+                                    if (isfinite(det) && fabsf(det) > 1e-4f && fabsf(det) < 1e4f && tlen < 1e6f) {
+                                        memcpy(cap.transform, m, sizeof(cap.transform));
+                                        rt_stat_ubo_xform++;
+                                    }
+                                }
+                            }
+                            rt_capture_draw(&cap);
+                            rt_stat_cap++;
+                        }
+                    }
+                }
+            }
+            if (before != rt_cov.accepted || foliage_culled || pr->rt_material.grass_mask) ++rt_cov.captured_draws;
+            else if (stage == 0) ++rt_cov.miss_layout;
+            else if (stage == 1) ++rt_cov.miss_vertex;
+            else if (stage == 2) ++rt_cov.miss_range;
+            else ++rt_cov.miss_builder;
+        }
     }
     if (gpu_draw_cull && (xfb || pr->vi->uses_gmem_store || pr->fi->uses_gmem_store ||
                           (pr->gi && pr->gi->uses_gmem_store))) {

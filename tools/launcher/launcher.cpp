@@ -295,6 +295,7 @@ struct Cfg {
     bool frame_gen = false;
     int antialias = AA_OFF;
     bool dof = true;        // the game's depth of field (T183)
+    bool rt_gi = false, rt_reflections = false, rt_half_res = true;
     bool game_blur = false; // the game's own AA / temporal AA / motion blur (lib_nx.ini); off by default
     bool taa = false;       // the game's temporal AA alone (lib_nx.ini tmaa; false removes only it); off by default
     bool hdr_enabled = false;
@@ -632,6 +633,9 @@ static void load() {
         else if (!strcmp(k, "frame_gen")) g.frame_gen = atoi(v) != 0;
         else if (!strcmp(k, "antialias")) g.antialias = xcde_aa_parse(v);
         else if (!strcmp(k, "depth_of_field")) g.dof = atoi(v) != 0;
+        else if (!strcmp(k, "rt_gi")) g.rt_gi = atoi(v) != 0;
+        else if (!strcmp(k, "rt_reflections")) g.rt_reflections = atoi(v) != 0;
+        else if (!strcmp(k, "rt_half_res")) g.rt_half_res = atoi(v) != 0;
         else if (!strcmp(k, "game_blur")) g.game_blur = atoi(v) != 0;
         else if (!strcmp(k, "taa")) g.taa = atoi(v) != 0;
         else if (hdr_grading_load(&g.hdr_grading, k, v)) {
@@ -819,6 +823,7 @@ static bool save() {
     if (g.sharpness < 0.0f) fprintf(f, "upscale_sharpness = default\n");
     else fprintf(f, "upscale_sharpness = %.3f\n", g.sharpness);
     fprintf(f, "depth_of_field = %d\n", g.dof);
+    fprintf(f, "rt_gi = %d\nrt_reflections = %d\nrt_half_res = %d\n", g.rt_gi, g.rt_reflections, g.rt_half_res);
     fprintf(f, "game_blur = %d\n", g.game_blur);
     fprintf(f, "taa = %d\n", g.taa);
     hdr_grading_save(f, &g.hdr_grading);
@@ -2508,6 +2513,11 @@ static void tab_graphics() {
     ImGui::SetItemTooltip("%s", T("The temporal anti-aliasing (TMAA), motion blur and hair blur the game applies for the\nSwitch's 720p: at 1080p or more they soften the whole image.\nOff: a sharp image (combine it with SMAA for the edges)."));
     ImGui::Checkbox(T("The game's temporal anti-aliasing (TAA)"), &g.taa);
     ImGui::SetItemTooltip("%s", T("Only the TAA, leaving motion blur and hair blur alone.\nOff: removes the TAA smearing (combine with SMAA for the edges)."));
+    ImGui::SeparatorText(T("Ray tracing"));
+    ImGui::Checkbox(T("RT global illumination"), &g.rt_gi);
+    ImGui::Checkbox(T("RT reflections"), &g.rt_reflections);
+    ImGui::Checkbox(T("RT half resolution"), &g.rt_half_res);
+    ImGui::TextWrapped("%s", T("Ray tracing requires VK_KHR_ray_query and acceleration structure support."));
     ImGui::SeparatorText(T("Shadows"));
     monado_gfx_group(&g.graphics, gfx_ui_shadows, lang, 260 * g_scale);
     ImGui::SeparatorText(T("Detail"));
