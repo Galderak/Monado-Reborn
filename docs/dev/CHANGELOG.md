@@ -903,3 +903,7 @@ Lessons (also in `handoff-hud-menu-edges` notes and recomp-knowledge §11.2):
 - At 1280×800, compare projected Y at `0x7000336b3c` with the centre of the matching 672×384
   field atlas draw. The largest one-frame offset change went from 28.26 to 0.02 UI pixels across
   two enemies. The unpatched control with occlusion off also measured 0.02.
+- Not checked: "!" markers over ordinary NPCs (other marker kinds keep the original test), and whether the
+  marker sits higher than before over an enemy whose badge is not showing.
+- `tools/diag/guest_probe.py`: the method used here as a tool. It puts log lines or test changes into the
+  generated C of single game functions and relinks the game library in seconds.
