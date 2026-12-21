@@ -889,3 +889,17 @@ Lessons (also in `handoff-hud-menu-edges` notes and recomp-knowledge §11.2):
   in 10 s of Area Map), and a line for each HUD object draw that changes edge, with its texture, shaders and counts.
 - Lesson: before a fix for a "jump", check the resolution of the user's run - the same symptom at 16:9 rules the
   16:10 code out at once.
+
+## 2026-12-21 — T-QUEST-MARKER — steady quest bubbles over occluded enemies
+
+- The projected position in `f_7000336ae0` stayed smooth. The enemy badge disappearing changed the
+  marker flags at `+0x2c` from `0x433` to `0x430`. The test at `0x7000336a0c` then sent 0 instead of
+  0.28 to the `h_ctrl` track through `f_7000267e40`. When the badge returned, the bubble snapped up.
+- For kind 4 only, `games/xcde/patches.py` tests the badge setting (0x400) independently of active
+  badge state (0x2). The marker keeps the same clearance even when the badge is out of view.
+- Repro with a copy of slot 4 near the flying quest targets, `XCDE_BOOT_SAVE=4`, 120 fps,
+  `XCDE_INPUT_REPLAY=tests/routes/boot_quest_marker.txt`, `occlusion = auto`, `XCDE_OCCLUSION=1`.
+  Deterministic mode disables automatic occlusion unless explicitly overridden.
+- At 1280×800, compare projected Y at `0x7000336b3c` with the centre of the matching 672×384
+  field atlas draw. The largest one-frame offset change went from 28.26 to 0.02 UI pixels across
+  two enemies. The unpatched control with occlusion off also measured 0.02.

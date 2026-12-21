@@ -1,0 +1,6 @@
+# xcde input v1
+# Boot a save near flying quest targets and trees. At 120 fps, turn right after
+# the area loads, then hold the camera still. Use XCDE_OCCLUSION=1 with auto.
+1 0 0 0 0 0
+900 0 0 0 16000 0
+2600 0 0 0 0 0

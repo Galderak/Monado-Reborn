@@ -83,6 +83,18 @@ def _scene_fov(gen, addr):
 PATCHES[0x70006f822c] = Patch(0xbd04c660, _scene_fov, 'T283', 'str s0, [x19, #0x4c4] - scene vertical field of view')
 
 
+# Enemy quest markers (kind 4): the h_ctrl track reserves space above the enemy badge.
+# Flag 0x400 enables badges, but the active badge flag 0x2 drops when the model is occluded.
+# Testing both makes the "!" jump 28 UI pixels on reappearance. Keep the space while
+# badges are enabled, without changing badge visibility or the other marker kinds.
+def _quest_marker_height_mask(gen, addr):
+    return 'c->x[9] = LD32(c->x[19] + 0x28) == 4 ? 0x400u : 0x402u;'
+
+
+PATCHES[0x7000336a0c] = LocalOpPatch(0x52808049, _quest_marker_height_mask, 'T-QUEST-MARKER',
+                                    'mov w9, #0x402 - height mask for the projected quest marker')
+
+
 # [XCDE] GitHub #182: targeting reticle screen-bounds clamp. The battle HUD projects the targeted enemy to
 # 1280x720 UI coordinates ([sp+0x30], [sp+0x34]) and clamps to [0, screen_w] x [0, screen_h] (or snaps to
 # 0 / screen_w when behind the camera). On ultrawide / taller aspect ratios, widen those bounds to match
