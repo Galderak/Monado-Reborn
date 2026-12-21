@@ -31,6 +31,7 @@ run_test test_achievements -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror -I$RL_
   tests/native/test_achievements.c runtime/hle/achievements.c runtime/host/rl_achievements_sdk.c -lpthread -lm
 run_test test_char_light -std=c11 -Wall -Wextra -Werror tests/native/test_char_light.c
 run_test test_cliff_batch -std=c11 -Wall -Wextra -Werror tests/native/test_cliff_batch.c
+run_test test_rt_coverage -std=gnu11 -Wall -Wextra -Werror -DRT_STANDALONE_TEST tests/native/test_rt_coverage.c runtime/nvn/vulkan/rt_coverage.c
 run_test test_feedback_group -std=c11 -Wall -Wextra -Werror tests/native/test_feedback_group.c
 run_test test_fragment_specialize -std=c11 -Wall -Wextra -Werror tests/native/test_fragment_specialize.c -lm
 run_test test_shader_analysis -std=c11 -Wall -Wextra -Werror tests/native/test_shader_analysis.c -lm
@@ -89,8 +90,12 @@ if pkg-config --exists shaderc 2>/dev/null || echo '#include <shaderc/shaderc.h>
   python3 tools/build/gen_smaa_inc.py tools/hdr/72c28b6200_fs.glsl "$OUT/hdr_lut.inc"
   run_test test_hdr_shaders -std=gnu11 -I"$OUT" tests/native/test_hdr_shaders.c $SHADERC_LIBS
   run_test test_translate_cfg -std=gnu11 -w tests/native/test_translate_cfg.c runtime/nvn/maxwell/translate.c $SHADERC_LIBS -lm
+  run_test test_rt_accel -std=gnu11 -Wall -Wextra -Werror -DRT_STANDALONE_TEST tests/native/test_rt_accel.c runtime/nvn/vulkan/rt_accel.c $SHADERC_LIBS -lm
+  run_test test_rt_reflect -std=gnu11 -Wall -Wextra -Werror -DRT_STANDALONE_TEST tests/native/test_rt_reflect.c runtime/nvn/vulkan/rt_scene.c runtime/nvn/vulkan/rt_reflect.c $SHADERC_LIBS -lm
+  run_test test_rt_gi -std=gnu11 -Wall -Wextra -Werror -DRT_STANDALONE_TEST tests/native/test_rt_gi.c runtime/nvn/vulkan/rt_ddgi.c runtime/nvn/vulkan/rt_gi.c $SHADERC_LIBS -lm
+  run_test test_rt_denoise -std=gnu11 -Wall -Wextra -Werror -DRT_STANDALONE_TEST tests/native/test_rt_denoise.c runtime/nvn/vulkan/rt_denoise.c runtime/nvn/vulkan/rt_composite.c runtime/nvn/vulkan/rt_pipeline.c runtime/nvn/vulkan/rt_coverage.c $SHADERC_LIBS -lm
 else
-  echo "=== test_hdr_shaders and test_translate_cfg: SKIPPED (shaderc headers missing) ==="
+  echo "=== test_hdr_shaders, test_translate_cfg and test_rt_*: SKIPPED (shaderc headers missing) ==="
 fi
 
 if echo '#include <vk_mem_alloc.h>' | "$CC" $INC -x c -E - >/dev/null 2>&1 && pkg-config --exists sdl3 2>/dev/null; then

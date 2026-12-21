@@ -30,6 +30,7 @@
 extern "C" {
 #include "../nvn/vulkan/vk.h"
 #include "../nvn/vulkan/fsr4.h"
+#include "../nvn/vulkan/rt_pipeline.h"
 #include "../settings.h"
 #include "../upscaler_policy.h"
 #include "../hle/foliage_distance.h"
@@ -498,9 +499,6 @@ static void feed(ImGuiIO &io, float w, float h) {
 
 // [XCDE] the menu's language follows the launcher's (xcde.ini launcher_lang): T() takes the English msgid.
 static const char *T(const char *en) { return xcde_ui_text(g_settings.ui_lang, en); }
-struct TList { const char *p[8]; };
-static TList TL(const char *const *a, int n) { TList t{}; for (int i = 0; i < n && i < 8; i++) t.p[i] = T(a[i]); return t; }
-
 static const char *const k_res_ui[] = {"Match the window (recommended)", "1x - 720p (like Switch)", "1.5x - 1080p",
                                        "2x - 1440p", "3x - 2160p", "75 % of the window", "50 % of the window",
                                        "Dynamic (follows FPS target)"};
@@ -540,6 +538,13 @@ static bool overlay_choices(const char *label, int *value, const char *const *it
         ImGui::EndCombo();
     }
     return changed;
+}
+
+template <size_t N>
+static bool translated_choices(const char *label, int *value, const char *const (&items)[N]) {
+    const char *translated[N];
+    for (size_t i = 0; i < N; ++i) translated[i] = T(items[i]);
+    return overlay_choices(label, value, translated, static_cast<int>(N));
 }
 
 static void hotkey_combo(const char *label, int *scancode, int fallback, bool allow_none, int lang) {
@@ -1080,7 +1085,7 @@ static void ui(void) {
             ImGui::SeparatorText(T("Resolution and scaling"));
             int ri = 0;
             for (int i = 0; i < 8; i++) if (k_res_mode[i] == g_settings.res_mode) ri = i;
-            if (overlay_choices(T("Internal resolution"), &ri, TL(k_res_ui, 8).p, 8)) g_settings.res_mode = k_res_mode[ri];
+            if (translated_choices(T("Internal resolution"), &ri, k_res_ui)) g_settings.res_mode = k_res_mode[ri];
             if ((g_settings.res_mode >= 1 && g_settings.res_mode <= 8) || g_settings.res_mode == RES_1_5)
                 // [XCDE] GitHub #22: an Nx internal resolution keeps the window's shape only horizontally: in a wider-than-
                 // 16:9 window (16:10, 21:9, 32:9) the fixed line count must stretch to fill it, and the image goes soft.
@@ -1133,7 +1138,7 @@ static void ui(void) {
             if (g_settings.upscaler == UPSCALE_FSR3 || g_settings.upscaler == UPSCALE_DLSS || g_settings.upscaler == UPSCALE_FSR4_LITE || (g_settings.upscaler_auto && g_upscaler_auto_choice != UPSCALE_FSR1)) {
                 static const char *uq[] = {"Native (anti-aliasing only)", "Quality (67 %)", "Balanced (59 %)", "Performance (50 %)",
                                            "Ultra performance (33 %)"};
-                overlay_choices(T("Upscaling quality"), &g_settings.upscale_quality, TL(uq, 5).p, 5);
+                translated_choices(T("Upscaling quality"), &g_settings.upscale_quality, uq);
                 ImGui::SetItemTooltip("%s", T("With FSR 3.1 or FSR 4, a fixed scale sets the output resolution. Quality sets the render percentage."));
 #ifndef __linux__  // [XCDE] no frame generation on Linux (temporal_fg.inc tmp_frame_gen_wanted)
                 ImGui::BeginDisabled(g_settings.upscaler != UPSCALE_FSR3);
@@ -1163,6 +1168,28 @@ static void ui(void) {
                     ImGui::SetTooltip("%s", by_upscaler
                         ? (T("Off while FSR 3 / FSR 4 / DLSS is selected: the upscaler does the anti-aliasing."))
                         : (T("Applies at once. Smooths edges and small highlights; a little softer image.")));
+            }
+            ImGui::SeparatorText(T("Ray tracing (live)"));
+            {
+                bool rt_ok = g_vk.rt_caps.supported;
+                bool rt_changed = false;
+                ImGui::BeginDisabled(!rt_ok);
+                rt_changed |= overlay_checkbox(T("RT global illumination"), &g_settings.rt_gi);
+                rt_changed |= overlay_checkbox(T("RT reflections"), &g_settings.rt_reflections);
+                rt_changed |= overlay_checkbox(T("RT half resolution"), &g_settings.rt_half_res);
+                ImGui::EndDisabled();
+                if (!rt_ok) ImGui::TextDisabled(T("Ray tracing requires VK_KHR_ray_query and acceleration structure support."));
+                if (rt_changed && rt_ok) {
+                    const RtConfig *cur = rt_get_config();
+                    RtConfig next;
+                    if (cur) next = *cur;
+                    else rt_config_defaults(&next);
+                    next.rt_gi = g_settings.rt_gi;
+                    next.rt_reflections = g_settings.rt_reflections;
+                    next.rt_ddgi = g_settings.rt_ddgi;
+                    next.half_res = g_settings.rt_half_res;
+                    rt_set_config(&next);
+                }
             }
             ImGui::SeparatorText(T("Shadows"));
             if (monado_gfx_group(&g_settings.graphics, gfx_ui_shadows, lang)) xcde_graphics_publish(&g_settings.graphics);  // (live; the ones marked "restart" apply at the next start)
@@ -1237,7 +1264,7 @@ static void ui(void) {
             }
             static const char *audio_modes[] = {"Auto (5.1 if supported)", "Stereo (2.0)", "Surround 5.1"};
             int am = audio_out_valid(g_settings.audio_channels);
-            if (overlay_choices(T("Audio output"), &am, TL(audio_modes, AUDIO_OUT_COUNT).p, AUDIO_OUT_COUNT)) {
+            if (translated_choices(T("Audio output"), &am, audio_modes)) {
                 g_settings.audio_channels = audio_out_valid(am);
                 audio_notify_device_change();
             }
@@ -1343,10 +1370,10 @@ static void ui(void) {
             static const char *rs_ui[] = {"Normal (x1)", "Fast (x1.5)", "Very fast (x2)"};
             static const float rs_val[] = {1.0f, 1.5f, 2.0f};
             int rsi = g_settings.run_speed >= 1.75f ? 2 : g_settings.run_speed >= 1.25f ? 1 : 0;
-            if (overlay_choices(T("Run speed"), &rsi, TL(rs_ui, 3).p, 3)) g_settings.run_speed = rs_val[rsi];
+            if (translated_choices(T("Run speed"), &rsi, rs_ui)) g_settings.run_speed = rs_val[rsi];
             ImGui::SetItemTooltip("%s", T("Multiplies the controlled character's movement speed (in battle too). The game still resolves the ground and collisions."));
             int csi = g_settings.climb_speed >= 1.75f ? 2 : g_settings.climb_speed >= 1.25f ? 1 : 0;  // [XCDE] GH-402
-            if (overlay_choices(T("Climbing speed"), &csi, TL(rs_ui, 3).p, 3)) g_settings.climb_speed = rs_val[csi];
+            if (translated_choices(T("Climbing speed"), &csi, rs_ui)) g_settings.climb_speed = rs_val[csi];
             ImGui::SetItemTooltip("%s", T("Multiplies ladder-climbing speed. The run speed multiplier does not affect climbing; the game still resolves the climb and collisions."));
             ImGui::BeginDisabled(g_settings.run_speed <= 1.0f);
             overlay_checkbox(T("Default speed during combat"), &g_settings.run_speed_combat_default);
@@ -1523,21 +1550,21 @@ static void ui(void) {
             ImGui::TextWrapped("DLSS: %s", dlss_status());
             static const char *profiles[] = {"Automatic (recommended)", "Compatibility (disables optional fast paths)"};
             int profile = g_settings.gpu_profile == GPU_PROFILE_COMPATIBILITY ? 1 : 0;
-            if (overlay_choices(T("Graphics profile"), &profile, TL(profiles, 2).p, 2))
+            if (translated_choices(T("Graphics profile"), &profile, profiles))
                 g_settings.gpu_profile = profile ? GPU_PROFILE_COMPATIBILITY : GPU_PROFILE_AUTO;
             static const char *gpl_modes[] = {"Driver default", "Disabled", "Enabled when supported"};
             int gpl = g_settings.gpu_gpl == GPU_GPL_OFF ? 1 : g_settings.gpu_gpl == GPU_GPL_ON ? 2 : 0;
-            if (overlay_choices(T("Pipeline libraries"), &gpl, TL(gpl_modes, 3).p, 3))
+            if (translated_choices(T("Pipeline libraries"), &gpl, gpl_modes))
                 g_settings.gpu_gpl = gpl == 1 ? GPU_GPL_OFF : gpl == 2 ? GPU_GPL_ON : GPU_GPL_AUTO;
             // [XCDE] Occlusion culling override (oq_enabled in exec.c): automatic = on, overridable here.
             static const char *occl_modes[] = {"Automatic (on)", "Off", "On"};
             int occl = g_settings.occlusion == OCCL_OFF ? 1 : g_settings.occlusion == OCCL_ON ? 2 : 0;
-            if (overlay_choices(T("Occlusion culling (after a restart)"), &occl, TL(occl_modes, 3).p, 3))
+            if (translated_choices(T("Occlusion culling (after a restart)"), &occl, occl_modes))
                 g_settings.occlusion = occl == 1 ? OCCL_OFF : occl == 2 ? OCCL_ON : OCCL_AUTO;
             // [XCDE] Edge-aware hardware VRS on deferred lighting (VK_KHR_fragment_shading_rate, live).
             static const char *vrs_modes[] = {"Off", "Quality", "Balanced"};
             int vrs = g_settings.gpu_vrs == GPU_VRS_BALANCED ? 2 : g_settings.gpu_vrs == GPU_VRS_QUALITY ? 1 : 0;
-            if (overlay_choices(T("Variable rate shading"), &vrs, TL(vrs_modes, 3).p, 3))
+            if (translated_choices(T("Variable rate shading"), &vrs, vrs_modes))
                 g_settings.gpu_vrs = vrs == 2 ? GPU_VRS_BALANCED : vrs == 1 ? GPU_VRS_QUALITY : GPU_VRS_OFF;
             overlay_checkbox(T("Vulkan memory budget"), &g_settings.gpu_memory_budget);
             ImGui::TextDisabled(T("These changes require restarting the game."));

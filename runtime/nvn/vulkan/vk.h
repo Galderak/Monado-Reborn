@@ -12,6 +12,7 @@
 #include <vulkan/vulkan.h>
 #include "dispatch.h"
 #include "gpu_probe.h"
+#include "rt_common.h"
 #include "../../memory_policy.h"
 #if __has_include(<vma/vk_mem_alloc.h>)
 #include <vma/vk_mem_alloc.h>
@@ -68,6 +69,8 @@ typedef struct {
     bool storage_8bit;  // [XCDE] shaderInt8 + storageBuffer8BitAccess (GPU compute cluster culling)
     uint32_t vrs_tile_w, vrs_tile_h;
     PFN_vkCmdSetFragmentShadingRateKHR cmd_set_fragment_shading_rate;
+    RtDeviceCaps rt_caps;
+    RtDispatch rt_dispatch;
     // [XCDE] FSR 3 frame generation's queues (device.c create_device): present, image acquire, async compute; fam UINT32_MAX: none
     VkQueue fg_queue[3];
     uint32_t fg_fam[3], fg_idx[3];

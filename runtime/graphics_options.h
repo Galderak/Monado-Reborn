@@ -164,7 +164,12 @@ extern "C" {
 void xcde_graphics_publish(const GraphicsOptions *o);
 bool xcde_graphics_bloom_enhanced(void);
 int xcde_graphics_shadow_filter(void);
-void xcde_graphics_taa_off(bool off);  // the game's temporal AA off this frame (runtime/hle/graphics.c)
+void xcde_graphics_taa_off(bool off);     // the game's temporal AA off this frame (runtime/hle/graphics.c)
+void xcde_graphics_ssr_off(bool off);     // the game's SSR off this frame while RT reflections are active (runtime/hle/graphics.c)
+void xcde_graphics_ao_off(bool off);      // the game's TSSAO/GTAO/SSAO off this frame while RT GI/AO is active
+void xcde_graphics_shadows_off(bool off); // the game's raster shadow maps & cloud shadows off while RT shadows are active
+bool xcde_graphics_shadow_light_dir(float out_dir[3]); // live world-space shadow-caster direction from XCDE light manager
+float xcde_graphics_shadow_strength(void);             // live pre-override authored shadow strength [0..1] from render config 0x368
 void xcde_graphics_copy(uint64_t destination);
 void xcde_graphics_forget(uint64_t destination);
 void xcde_graphics_begin(uint64_t destination);

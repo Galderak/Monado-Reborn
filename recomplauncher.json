@@ -442,6 +442,36 @@
       "defaults": { "game_blur": "0" }
     },
     {
+      "id": "rt_gi", "label": "RT global illumination",
+      "group": "Graphics",
+      "help": "Trace indirect lighting and shadows on GPUs with Vulkan ray query support.",
+      "choices": [
+        { "label": "Off", "set": { "rt_gi": "0" } },
+        { "label": "On", "set": { "rt_gi": "1" } }
+      ],
+      "defaults": { "rt_gi": "0" }
+    },
+    {
+      "id": "rt_reflections", "label": "RT reflections",
+      "group": "Graphics",
+      "help": "Trace reflections on GPUs with Vulkan ray query support.",
+      "choices": [
+        { "label": "Off", "set": { "rt_reflections": "0" } },
+        { "label": "On", "set": { "rt_reflections": "1" } }
+      ],
+      "defaults": { "rt_reflections": "0" }
+    },
+    {
+      "id": "rt_half_res", "label": "RT half resolution",
+      "group": "Graphics",
+      "help": "Trace rays at half resolution to reduce GPU load when ray tracing is enabled.",
+      "choices": [
+        { "label": "Off", "set": { "rt_half_res": "0" } },
+        { "label": "On", "set": { "rt_half_res": "1" } }
+      ],
+      "defaults": { "rt_half_res": "1" }
+    },
+    {
       "id": "depth_of_field", "label": "Depth of field",
       "group": "Graphics",
       "help": "The blur the game puts on near and far things, as on the Switch.",
