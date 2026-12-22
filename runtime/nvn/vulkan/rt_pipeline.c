@@ -901,6 +901,8 @@ void rt_execute_frame(VkCommandBuffer cb, const RtGbufferInput *gb) {
         ci.albedo_linear = gb->albedo && rt_sample_is_linear(gb->albedo->format);
         memcpy(ci.sun_dir, gb->sun_dir, sizeof(ci.sun_dir));
         memcpy(ci.sun_color, gb->sun_color, sizeof(ci.sun_color));
+        memcpy(ci.air, gb->air, sizeof(ci.air));
+        memcpy(ci.fog, gb->fog, sizeof(ci.fog));
         ci.shadow_strength = gb->has_shadow_strength ? gb->shadow_strength : 1.0f;
         ci.has_shadow_strength = gb->has_shadow_strength;
         ci.env_bright = rt_compute_env_bright(gb->sun_color, sp.sky_zenith, sp.sky_horizon, sp.sky_ground, gb->has_sky_env);

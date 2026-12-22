@@ -805,19 +805,19 @@ bool rt_gi_record_shadow(RtGi *g, VkCommandBuffer cb, RtScene *scene, RtDdgi *dd
     }
 
     VkImageView vel_v = views->velocity_view != VK_NULL_HANDLE ? views->velocity_view : dummy2d;
-    VkDescriptorImageInfo in_raw_ii = { near_s, g->shadow_raw.view, VK_IMAGE_LAYOUT_GENERAL };
+    VkDescriptorImageInfo in_raw_ii = { lin_s, g->shadow_raw.view, VK_IMAGE_LAYOUT_GENERAL };
     VkDescriptorImageInfo in_prev_ii = { near_s, g->shadow_hist[prev].view, VK_IMAGE_LAYOUT_GENERAL };
     VkDescriptorImageInfo vel_ii = { near_s, vel_v, VK_IMAGE_LAYOUT_GENERAL };
     VkDescriptorImageInfo out_cur_ii = { VK_NULL_HANDLE, g->shadow_hist[cur].view, VK_IMAGE_LAYOUT_GENERAL };
     VkDescriptorImageInfo in_cur_ii = { near_s, g->shadow_hist[cur].view, VK_IMAGE_LAYOUT_GENERAL };
     VkDescriptorImageInfo dummy_ii = { near_s, dummy2d, VK_IMAGE_LAYOUT_GENERAL };
     VkDescriptorImageInfo out_a0_ii = { VK_NULL_HANDLE, g->shadow_atrous[0].view, VK_IMAGE_LAYOUT_GENERAL };
-    VkDescriptorImageInfo in_a0_ii = { near_s, g->shadow_atrous[0].view, VK_IMAGE_LAYOUT_GENERAL };
+    VkDescriptorImageInfo in_a0_ii = { lin_s, g->shadow_atrous[0].view, VK_IMAGE_LAYOUT_GENERAL };
     VkDescriptorImageInfo out_a1_ii = { VK_NULL_HANDLE, g->shadow_atrous[1].view, VK_IMAGE_LAYOUT_GENERAL };
 
     VkDescriptorImageInfo *pass_imgs[3][7] = {
         { &depth_ii, &norm_ii, &etc_ii, &in_raw_ii, &in_prev_ii, &vel_ii, &out_cur_ii },
-        { &depth_ii, &norm_ii, &etc_ii, &in_cur_ii, &dummy_ii,   &dummy_ii, &out_a0_ii },
+        { &depth_ii, &norm_ii, &etc_ii, &in_cur_ii, &in_raw_ii,  &dummy_ii, &out_a0_ii },
         { &depth_ii, &norm_ii, &etc_ii, &in_a0_ii,  &dummy_ii,   &dummy_ii, &out_a1_ii },
     };
     for (uint32_t p = 0u; p < 3u; p++) {
@@ -956,7 +956,7 @@ bool rt_gi_record(RtGi *g, VkCommandBuffer cb, RtScene *scene, RtDdgi *ddgi,
     vkUpdateDescriptorSets(g_vk.dev, 10u, writes, 0u, NULL);
 
     const float lbl[4] = { 0.40f, 0.90f, 0.45f, 1.0f };
-    RT_GP_MARK(cb, "rt: gi 1st-bounce (%ux%u)", g->trace_width, g->trace_height);
+    RT_GP_MARK(cb, "rt: gi light grid (%ux%u)", g->trace_width, g->trace_height);
     vkq_drain();
     rt_cmd_label_begin(&g->dispatch, cb, "RT: GI 1st-Bounce", lbl);
 
@@ -1027,11 +1027,13 @@ bool rt_gi_record(RtGi *g, VkCommandBuffer cb, RtScene *scene, RtDdgi *ddgi,
     VkDescriptorSet sets[4] = { set0, set1, db.set, g->light_set };
     // Keep repeated visibility queries separate from the register-heavy
     // material shader. Both passes use the same descriptors and raw GI image.
+    RT_GP_MARK(cb, "rt: gi local lights (%ux%u)", g->trace_width, g->trace_height);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g->local_pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g->layout, 0u, 4u, sets, 0u, NULL);
     vkCmdDispatch(cb, (g->trace_width + 7u) / 8u, (g->trace_height + 7u) / 8u, 1u);
 
     RT_BARRIER2(cb, &ldep);
+    RT_GP_MARK(cb, "rt: gi 1st-bounce (%ux%u)", g->trace_width, g->trace_height);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g->pipe);
     vkCmdDispatch(cb, (g->trace_width + 7u) / 8u, (g->trace_height + 7u) / 8u, 1u);
 

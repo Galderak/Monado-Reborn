@@ -510,6 +510,8 @@ static uint32_t cmp_prepare_ubo(RtComposite *c, const RtCompositeInput *in, cons
     ubo.flags[2] = in->frame_index;
     memcpy(ubo.sun_dir, in->sun_dir, sizeof(ubo.sun_dir));
     memcpy(ubo.sun_color, in->sun_color, sizeof(ubo.sun_color));
+    memcpy(ubo.air, in->air, sizeof(ubo.air));
+    memcpy(ubo.fog, in->fog, sizeof(ubo.fog));
     float shw_w = in->has_shadow_strength ? rt_clamp_f32(in->shadow_strength, 0.0f, 1.0f) : 1.0f;
     ubo.sun_color[3] = in->shadow_view != VK_NULL_HANDLE ? shw_w : 0.0f;
     ubo.params[0] = cfg ? cfg->rough_reflection_intensity : 1.0f;

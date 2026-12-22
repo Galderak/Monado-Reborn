@@ -15282,6 +15282,7 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
         g_watch_img = ((TexBackend *)st.rt.depth->backend)->image;
     static RtGbufferInput rt_pending_gb;
     static bool rt_pending_gb_valid = false;
+    static uint64_t rt_composited_frame = UINT64_MAX;
     if (__builtin_expect(rt_pending_gb_valid && rt_pending_gb.frame_index != renderer_present_count(), 0)) {
         rt_pending_gb_valid = false;
     }
@@ -15289,10 +15290,17 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
         uint64_t fsh = st.program->stages[1].code_hash;
         bool is_bloom_entry = pr->rt_bloom_signature || pr->bloom_seed || fsh == 0x1f401816221a2d5aull || fsh == 0x1658aa1a7e3e6a20ull;
         bool is_tonemap_fallback = (fsh == 0xf3cc4fa9087f7b27ull);
-        if ((is_bloom_entry || is_tonemap_fallback) &&
+        // Composite into the opaque HDR target before translucent fog, particles
+        // and glows. Keep additive deferred lights (ONE, ONE) in the input.
+        bool forward_blend = st.rt.ncolor == 1 && st.rt.color[0] &&
+            st.rt.color[0]->backend == rt_pending_gb.lighting &&
+            (st.color_state[0] & 1) && st.blend[0][5] == 1 &&
+            ((st.blend[0][1] == 5 && (st.blend[0][2] == 6 || st.blend[0][2] == 2)) ||
+             (st.blend[0][1] == 2 && (st.blend[0][2] == 6 || st.blend[0][2] == 5)));
+        if ((forward_blend || is_bloom_entry || is_tonemap_fallback) &&
             rt_pending_gb.frame_index == renderer_present_count()) {
             TexBackend *binput = NULL;
-            if (pr->fi->ntex > 0) {
+            if (!forward_blend && pr->fi->ntex > 0) {
                 NvnTexture *bsrc = shader_texture_object(1, &pr->fi->tex[0]);
                 if (bsrc && bsrc->backend) binput = (TexBackend *)bsrc->backend;
             }
@@ -15303,11 +15311,11 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
                 rt_pending_gb.lighting = binput;
             }
             rt_pending_gb_valid = false;
-            static int rt_hook_log = 0;
-            if (rt_hook_log < 3 && getenv("XCDE_RT_TIMING") && atoi(getenv("XCDE_RT_TIMING")) != 0) {
-                rt_hook_log++;
+            static int rt_hook_log[2] = {0};
+            if (rt_hook_log[forward_blend] < 3 && getenv("XCDE_RT_TIMING") && atoi(getenv("XCDE_RT_TIMING")) != 0) {
+                rt_hook_log[forward_blend]++;
                 LOG("[rt-diag] deferred execute at %s (fs=0x%llx) lit=%p fmt=%d %ux%u\n",
-                    is_bloom_entry ? "bloom_seed" : "tonemap",
+                    forward_blend ? "forward blend" : is_bloom_entry ? "bloom_seed" : "tonemap",
                     (unsigned long long)fsh, (void *)rt_pending_gb.lighting,
                     rt_pending_gb.lighting ? (int)rt_pending_gb.lighting->format : 0,
                     rt_pending_gb.lighting ? rt_pending_gb.lighting->width : 0u,
@@ -15316,6 +15324,7 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
             vk_end_pass();
             st.rt_dirty = true;
             rt_cov.post = fsh;
+            rt_composited_frame = rt_pending_gb.frame_index;
             rt_execute_frame(vk_cmd(), &rt_pending_gb);
             vk_external_state_changed();
         }
@@ -17792,10 +17801,10 @@ fast_draw_vtx:;
                     rt_read_point_lights(&gb_in, ptr[0], buffers[0].size, ptr[1], buffers[1].size,
                                          ptr[2], buffers[2].size, ptr[3], buffers[3].size);
                 }
-                // Defer RT execution until bloom_seed so characters, emissive lamps, skybox & VFX
-                // are already lit in the HDR scene buffer (u_scene_lit) and aren't overwritten.
+                // Wait for opaque lighting to finish. Bloom is the fallback for frames
+                // without a forward blend into this HDR target.
                 // Require a valid light UBO as independent evidence for unknown shaders.
-                if (rt_known_light || gb_in.sun_dir[3] > 0.0f) {
+                if (rt_composited_frame != gb_in.frame_index && (rt_known_light || gb_in.sun_dir[3] > 0.0f)) {
                     rt_cov.lighting = st.program->stages[1].code_hash;
                     rt_cov.inferred = !rt_known_light;
                     rt_cov.inputs = gb_etc && gb_alb;

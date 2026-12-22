@@ -22,7 +22,7 @@ enum {
     RT_COMP_FLAG_RT_SHADOWS = 1u << 9,
 };
 
-// GPU-side std140 uniform buffer (224 bytes, all 16-byte aligned).
+// GPU-side std140 uniform buffer (336 bytes, all 16-byte aligned).
 typedef struct {
     float inv_view_proj[16]; // 0..63
     float view[16];          // 64..127 (column-major view matrix for view->world normal transform)
@@ -32,12 +32,14 @@ typedef struct {
     float params[4];         // 176..191: x=rough_refl_multiplier, y=firefly_clamp, z=gi_strength, w=refl_strength
     float sun_dir[4];        // xyz world direction, w intensity
     float sun_color[4];      // rgb linear, w shadow mask available
+    float air[5][4];
+    float fog[8];            // CB3 height fog parameters and color/opacity cap
 } RtCompositeUBO;
 
 #if defined(__cplusplus)
-static_assert(sizeof(RtCompositeUBO) == 224, "RtCompositeUBO must match GPU 224-byte layout");
+static_assert(sizeof(RtCompositeUBO) == 336, "RtCompositeUBO must match GPU 336-byte layout");
 #else
-_Static_assert(sizeof(RtCompositeUBO) == 224, "RtCompositeUBO must match GPU 224-byte layout");
+_Static_assert(sizeof(RtCompositeUBO) == 336, "RtCompositeUBO must match GPU 336-byte layout");
 #endif
 
 typedef struct {
@@ -48,6 +50,8 @@ typedef struct {
     VkImageView shadow_view;
     float sun_dir[4];
     float sun_color[4];
+    float air[5][4];
+    float fog[8];
     float shadow_strength;         // [0..1] live weather/overcast directional shadow strength
     bool has_shadow_strength;
     float env_bright;              // live [0..1] environment brightness from CB3 sun + sky hemisphere
