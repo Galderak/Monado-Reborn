@@ -65,6 +65,9 @@ typedef struct {
     uint32_t live_qpools;
     uint32_t barrier_calls;
     uint32_t dispatch_calls;
+    bool track_atrous;
+    unsigned atrous_count;
+    int32_t write_variance[8];
     uint32_t drain_calls;
     uint32_t end_pass_calls;
     uint32_t ext_state_calls;
@@ -285,7 +288,11 @@ VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets(VkCommandBuffer cb, VkPipelin
     (void)cb; (void)bp; (void)pl; (void)fs; (void)sc; (void)s; (void)dc; (void)doff;
 }
 VKAPI_ATTR void VKAPI_CALL vkCmdPushConstants(VkCommandBuffer cb, VkPipelineLayout pl, VkShaderStageFlags sf, uint32_t off, uint32_t sz, const void *v) {
-    (void)cb; (void)pl; (void)sf; (void)off; (void)sz; (void)v;
+    (void)cb; (void)pl; (void)sf;
+    if (g_mock.track_atrous) {
+        assert(off == 0 && sz == 16 && g_mock.atrous_count < 8);
+        g_mock.write_variance[g_mock.atrous_count++] = ((const int32_t *)v)[2];
+    }
 }
 VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) {
     (void)cb; (void)x; (void)y; (void)z;
@@ -405,7 +412,7 @@ static void assert_no_leaks(void) {
 
 static void test_math_and_energy_conservation(void) {
     _Static_assert(sizeof(RtDenoiseUBO) == 336u, "RtDenoiseUBO must be 336 bytes");
-    _Static_assert(sizeof(RtCompositeUBO) == 224u, "RtCompositeUBO must be 224 bytes");
+    _Static_assert(sizeof(RtCompositeUBO) == 336u, "RtCompositeUBO must be 336 bytes");
 
     // 1. Camera cut detection
     float v0[12] = { 1,0,0,0, 0,1,0,0, 0,0,1,0 };
@@ -512,6 +519,22 @@ static void test_lifecycle_oom_and_pipeline(void) {
     assert(rt_denoise_stats(dn)->history_resets >= 2u);
     assert(rt_denoise_resize(dn, 1280u, 720u, false) == true);
     assert(rt_denoise_stats(dn)->trace_width == 1280u);
+
+    // Every intermediate filter must publish variance. Neither final pass needs it.
+    RtDenoiseInput input = {
+        .depth_view = (VkImageView)(uintptr_t)1, .normal_view = (VkImageView)(uintptr_t)2,
+        .material_etc_view = (VkImageView)(uintptr_t)3, .raw_gi_view = (VkImageView)(uintptr_t)4,
+        .raw_refl_view = (VkImageView)(uintptr_t)5, .do_gi = true, .do_refl = true,
+    };
+    RtConfig filters = cfg;
+    filters.half_res = false;
+    filters.svfg_atrous_gi = 3;
+    filters.svfg_atrous_refl = 1;
+    g_mock.track_atrous = true;
+    assert(rt_denoise_record(dn, (VkCommandBuffer)(uintptr_t)7, &input, &filters));
+    g_mock.track_atrous = false;
+    const int32_t expected[] = {1, 1, 0, 0};
+    assert(g_mock.atrous_count == 4 && !memcmp(g_mock.write_variance, expected, sizeof(expected)));
     rt_denoise_free(dn);
     assert_no_leaks();
 

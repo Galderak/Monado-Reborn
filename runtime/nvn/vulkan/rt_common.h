@@ -167,6 +167,8 @@ typedef struct {
     float shadow_strength;      // [0..1] live weather/overcast directional shadow strength
     bool has_shadow_strength;
     float sun_color[4];         // rgb = linear sun radiance, w = ambient scale
+    float air[5][4];            // CB3[23..27] view-space light, sky gradient and distance fog
+    float fog[8];               // clustered lighting CB3[28..29], zero if unavailable
     float sky_ground[3];        // live XCDE CB3[24] hemisphere base ambient
     float sky_zenith[3];        // live XCDE CB3[24]+CB3[25] sky zenith ambient
     float sky_horizon[3];       // live XCDE CB3[24]+0.5*CB3[25]+0.5*CB3[26] horizon ambient
@@ -214,6 +216,28 @@ static inline bool rt_read_directional_light(RtGbufferInput *gb, const void *cb,
             float overcast = t * t * (3.0f - 2.0f * t);
             gb->shadow_strength = 1.0f - 0.86f * overcast;
         }
+    }
+    // Exponential height fog is already present in the opaque lighting target.
+    memset(gb->fog, 0, sizeof(gb->fog));
+    if (bytes >= 30 * 16) {
+        float fog[8];
+        memcpy(fog, (const uint8_t *)cb + 28 * 16, sizeof(fog));
+        bool valid = fog[7] <= 1.0f;
+        for (int i = 0; i < 8; ++i)
+            valid = valid && isfinite(fog[i]) && fog[i] >= 0.0f && fog[i] <= 65504.0f;
+        if (valid) memcpy(gb->fog, fog, sizeof(fog));
+    }
+    // Distance fog is independent of the height layer. Its start may be negative.
+    memset(gb->air, 0, sizeof(gb->air));
+    if (bytes >= 28 * 16) {
+        float air[5][4];
+        memcpy(air, (const uint8_t *)cb + 23 * 16, sizeof(air));
+        bool valid = air[4][1] > 0 && air[4][2] > 0 && air[4][3] > 0 && air[4][3] <= 1 &&
+                     air[2][3] > 0 && air[3][3] > 0;
+        for (int i = 0; i < 5; ++i)
+            for (int j = 0; j < 4; ++j)
+                valid = valid && isfinite(air[i][j]) && fabsf(air[i][j]) <= 65504.0f;
+        if (valid) memcpy(gb->air, air, sizeof(air));
     }
     gb->has_sky_env = false;
     if (bytes >= 27 * 16) {

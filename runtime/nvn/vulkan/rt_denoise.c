@@ -554,7 +554,9 @@ static bool dn_run_channel(RtDenoise *dn, VkCommandBuffer cb, bool is_refl,
             };
         }
         vkUpdateDescriptorSets(g_vk.dev, 9u, aw, 0u, NULL);
-        int32_t pc[4] = { 1 << (p < 5u ? p : 4u), (int32_t)p, 0, 0 };
+        // Only intermediate passes feed variance into another filter. Temporal
+        // history lives in moments[cur], independent of these scratch images.
+        int32_t pc[4] = { 1 << (p < 5u ? p : 4u), (int32_t)p, p + 1u < n_atrous, 0 };
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, atrous_pipe);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, dn->pl_atrous, 0u, 1u, &aset, 0u, NULL);
         vkCmdPushConstants(cb, dn->pl_atrous, VK_SHADER_STAGE_COMPUTE_BIT, 0u, 16u, pc);
