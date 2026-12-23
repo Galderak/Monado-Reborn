@@ -136,6 +136,9 @@ if [ -z "$direct" ] && [ -z "$force_launcher" ]; then
   fi
 fi
 if [ -z "$direct" ]; then exec "$appdir/usr/bin/monado-launcher" "$@"; fi
+if [ -n "$game_opt" ] && [ -n "${RECOMPLAUNCHER:-}" ]; then
+  "$appdir/usr/bin/monado-launcher" --texture-preflight "$dump" || exit $?
+fi
 if [ -n "$game_opt" ]; then exec "$appdir/usr/bin/monado" --game "$dump" "$@"; fi
 if [ -n "$dump" ]; then exec "$appdir/usr/bin/monado" "$dump" "$@"; fi
 # [XCDE] GitHub #259: when launched directly (--play, e.g. Steam Deck Game Mode) without an argument, remember the

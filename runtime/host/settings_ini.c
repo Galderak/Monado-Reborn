@@ -11,6 +11,7 @@
 #include "../platform.h"  // [XCDE] T275: rt_logf, the timestamped diagnostics log
 #include "../input_bind.h"
 #include "../settings.h"
+#include "../ultra_options.h"
 #include "../services/voice_subtitles.h"
 #include "../quality_policy.h"
 #include "ini_writer.h"
@@ -26,15 +27,18 @@ const char *const g_language_names[N_LANGUAGES] = {"Auto", "Japanese", "English"
                                                    "Chinese", "Korean", "Dutch", "Portuguese", "Russian",
                                                    "Chinese (Simplified)", "Chinese (Traditional)"};
 int g_upscaler_auto_choice = UPSCALE_FSR1;
-Settings g_settings = {.fps = 30, .fps_overlay = true, .upscaler_auto = true, .volume = 1.0f, .bg_fps = 15, .display_index = -1, .hotkey_menu = XCDE_KEY_F1, .menu_pad_combo = true, .hotkey_party = XCDE_KEY_F2, .hotkey_screenshot = XCDE_KEY_F12, .hotkey_hud_config = XCDE_KEY_F3, .hotkey_hud = XCDE_KEY_F4, .hotkey_textswap = XCDE_KEY_F6, .textswap = false, .textswap_notify = true, .movie_audio = true, .battle_overworld_subtitles = true, .res_mode = RES_MATCH, .upscaler = UPSCALE_FSR1, .upscale_quality = UQ_QUALITY, .upscale_sharpness = -1.0f, .game_blur = false, .taa_off = true, .vsync = true, .ui_lang = XCDE_UI_EN, .gpu_index = -1, .gpu_profile = GPU_PROFILE_AUTO, .gpu_gpl = GPU_GPL_AUTO, .occlusion = OCCL_AUTO, .gpu_memory_budget = true, .input_rumble = true, .grass_lod = GRASS_DEFAULT, .environment_draw_distance = 100, .run_speed = 1.0f, .climb_speed = 1.0f, .ui_scale = 100,
+bool g_settings_first_run = false;
+Settings g_settings = {.fps = 30, .fps_overlay = true, .upscaler_auto = true, .volume = 1.0f, .bg_fps = 15, .display_index = -1, .hotkey_menu = XCDE_KEY_F1, .menu_pad_combo = true, .hotkey_party = XCDE_KEY_F2, .hotkey_screenshot = XCDE_KEY_F12, .hotkey_hud_config = XCDE_KEY_F3, .hotkey_hud = XCDE_KEY_F4, .hotkey_textswap = XCDE_KEY_F6, .textswap = false, .textswap_notify = true, .movie_audio = true, .battle_overworld_subtitles = true, .res_mode = RES_MATCH, .upscaler = UPSCALE_FSR1, .upscale_quality = UQ_QUALITY, .upscale_sharpness = -1.0f, .game_blur = false, .taa_off = true, .vsync = true, .ui_lang = XCDE_UI_EN, .gpu_index = -1, .gpu_profile = GPU_PROFILE_AUTO, .gpu_gpl = GPU_GPL_AUTO, .occlusion = OCCL_AUTO, .gpu_memory_budget = true, .input_rumble = true, .grass_lod = GRASS_DEFAULT, .environment_draw_distance = 100, .run_speed = 1.0f, .climb_speed = 1.0f, .ui_scale = 100, .damage_number_scale = 100,
     .hdr_tonemapper = 1, .hdr_saturation_percent = 100, .hdr_gamma_percent = 120,
+    .hdr_grading = HDR_GRADING_DEFAULTS,
+    .hdr_hue_percent = 50, .hdr_blowout_percent = 50,
     .hdr_peak_nits = 1000, .hdr_ui_nits = 250, .hdr_paper_white_nits = 350,
     .cheat_damage_dealt_percent = 100, .cheat_damage_received_percent = 100, .cheat_exp_percent = 100, .cheat_ap_percent = 100,
     .cheat_sp_percent = 100, .cheat_gold_percent = 100, .cheat_enemy_health_percent = 100,
     .cheat_quest_material_drops_percent = 100, .cheat_party_affinity_percent = 100,
     .cheat_collectibles_percent = 100, .cheat_materials_percent = 100, .cheat_collect_range_percent = 100,
     .cheat_affinity_coins_percent = 100, .cheat_arts_coins_percent = 100,
-    .cheat_valuables_percent = 100, .cheat_noponstones_percent = 100, .save_slots_99 = true,
+    .cheat_valuables_percent = 100, .cheat_noponstones_percent = 100, .manual_save_delete = true, .monado_autosave_minutes = 5, .monado_autosave_count = 1, .save_slots_99 = true,
     .graphics = {.value = {[GFX_SHADOW_MASK] = 1, [GFX_MOTION_BLUR] = 1}}};
 int g_window_w = 1280, g_window_h = 720;  // windowed size (settings.h)
 
@@ -76,6 +80,8 @@ static void mod_set(const char *name, bool on) {
 }
 // [XCDE] F1 Mods tab (runtime/ui/menu_vk.cpp): the same keys as the launcher's Mods tab; they apply at the next start.
 void settings_mod_set(const char *name, bool on) {
+    int index = ultra_component_index(name);
+    if (index >= 0 && getenv("RECOMPLAUNCHER")) ultra_set_components(1 << index, on);
     if (name && *name && strlen(name) < sizeof g_mods[0].name) mod_set(name, on);
 }
 void settings_mod_order_set(const char *const *names, int n) {  // (entries not named keep their order, after these)
@@ -124,6 +130,8 @@ static int recomplauncher_icon_pack(const char *name) {
 }
 bool settings_mod_enabled(const char *name) {
     if (!name) return false;
+    int index = ultra_component_index(name);
+    if (index >= 0 && getenv("RECOMPLAUNCHER")) return (ultra_mask() & (1 << index)) != 0;
     if (!strncmp(name, "icons_", 6)) {
         int pack = recomplauncher_icon_pack(name);
         if (pack >= 0) return pack != 0;
@@ -240,6 +248,7 @@ static int lang_index(const char *v) {
 }
 
 void settings_load(void) {
+    g_settings.fsr4_on_restart = false;
     g_settings.hud_screen_edges = false;
     g_settings.environment_draw_distance = 100;
     xcde_set_prop_lod_percent(g_settings.environment_draw_distance);
@@ -249,8 +258,10 @@ void settings_load(void) {
         xcde_cheats_publish(&g_settings);  // (all off)
         return;
     }
+    g_settings_first_run = false;
     FILE *f = xcde_utf8_fopen(ini_path(), "r");
-    if (!f) { g_settings.ui_lang = xcde_ui_lang_detect(); xcde_cheats_publish(&g_settings); return; }  // (first run: OS language)
+    if (!f) { g_settings_first_run = true; g_settings.ui_lang = xcde_ui_lang_detect(); xcde_cheats_publish(&g_settings); return; }  // (first run: OS language)
+    bool old_gamma = false, old_saturation = false, display_mode = false, saturation_mode = false;
     bool saw_launcher_lang = false;
     bool saw_cheats_enabled = false;  // [XCDE] master switch key present? (absent + cheats configured = pre-switch ini: see below)
     char line[1200];
@@ -306,6 +317,7 @@ void settings_load(void) {
         else if (!strcmp(k, "gpu_profile")) g_settings.gpu_profile = !strcmp(v, "compatibility") ? GPU_PROFILE_COMPATIBILITY : GPU_PROFILE_AUTO;
         else if (!strcmp(k, "gpu_gpl")) g_settings.gpu_gpl = !strcmp(v, "on") ? GPU_GPL_ON : !strcmp(v, "off") ? GPU_GPL_OFF : GPU_GPL_AUTO;
         else if (!strcmp(k, "occlusion")) g_settings.occlusion = !strcmp(v, "on") ? OCCL_ON : !strcmp(v, "off") ? OCCL_OFF : OCCL_AUTO;
+        else if (!strcmp(k, "gpu_vrs")) g_settings.gpu_vrs = (!strcmp(v, "balanced") || !strcmp(v, "2")) ? GPU_VRS_BALANCED : (!strcmp(v, "quality") || !strcmp(v, "1")) ? GPU_VRS_QUALITY : GPU_VRS_OFF;
         else if (!strcmp(k, "gpu_memory_budget")) g_settings.gpu_memory_budget = atoi(v) != 0;
         else if (!strcmp(k, "rumble")) g_settings.input_rumble = atoi(v) != 0;
         else if (!strcmp(k, "environment_draw_distance")) {
@@ -318,10 +330,16 @@ void settings_load(void) {
         else if (!strcmp(k, "game_blur")) g_settings.game_blur = atoi(v) != 0;
         else if (!strcmp(k, "taa")) g_settings.taa_off = atoi(v) == 0;  // [XCDE] taa = 0 removes the game's temporal AA only
         else if (!strcmp(k, "vsync")) g_settings.vsync = atoi(v) != 0;
+        else if (hdr_grading_load(&g_settings.hdr_grading, k, v)) {
+            display_mode |= !strcmp(k, "hdr_display_gamma");
+            saturation_mode |= !strcmp(k, "hdr_perceptual_saturation");
+        }
         else if (!strcmp(k, "hdr_enabled")) g_settings.hdr_enabled = atoi(v) != 0;
         else if (!strcmp(k, "hdr_tonemapper")) g_settings.hdr_tonemapper = atoi(v) == 1;
-        else if (!strcmp(k, "hdr_gamma_percent")) { int n = atoi(v); g_settings.hdr_gamma_percent = n < 50 ? 50 : n > 200 ? 200 : n; }
-        else if (!strcmp(k, "hdr_saturation_percent")) { int n = atoi(v); g_settings.hdr_saturation_percent = n < 0 ? 0 : n > 200 ? 200 : n; }
+        else if (!strcmp(k, "hdr_gamma_percent")) { old_gamma = true; int n = atoi(v); g_settings.hdr_gamma_percent = n < 50 ? 50 : n > 200 ? 200 : n; }
+        else if (!strcmp(k, "hdr_hue_percent")) { int n = atoi(v); g_settings.hdr_hue_percent = n < 0 ? 0 : n > 100 ? 100 : n; }
+        else if (!strcmp(k, "hdr_blowout_percent")) { int n = atoi(v); g_settings.hdr_blowout_percent = n < 0 ? 0 : n > 100 ? 100 : n; }
+        else if (!strcmp(k, "hdr_saturation_percent")) { old_saturation = true; int n = atoi(v); g_settings.hdr_saturation_percent = n < 0 ? 0 : n > 200 ? 200 : n; }
         else if (!strcmp(k, "hdr_peak_nits")) { int n = atoi(v); g_settings.hdr_peak_nits = n < 400 ? 400 : n > 4000 ? 4000 : n; }
         else if (!strcmp(k, "hdr_ui_nits")) { int n = atoi(v); g_settings.hdr_ui_nits = n < 80 ? 80 : n > 500 ? 500 : n; }
         else if (!strcmp(k, "hdr_visions_paper_white")) g_settings.hdr_visions_paper_white = atoi(v) != 0;
@@ -330,6 +348,7 @@ void settings_load(void) {
         else if (!strcmp(k, "skip_launcher")) g_settings.skip_launcher = atoi(v) != 0 || !strcmp(v, "true");
         else if (!strcmp(k, "stick_deadzone")) { int d = atoi(v); g_settings.stick_deadzone = d < 0 ? 0 : d > 30 ? 30 : d; }
         else if (!strcmp(k, "party_switch")) g_party_switch = atoi(v) != 0;  // [XCDE] party mod (runtime/hle/party.c)
+        else if (!strcmp(k, "swap_autorun_quest_log")) g_settings.swap_autorun_quest_log = atoi(v) != 0;
         else if (!strcmp(k, "dpad_left_action")) g_settings.dpad_left_action = xcde_dpad_action_parse(v);    // [XCDE] GitHub #375
         else if (!strcmp(k, "dpad_right_action")) g_settings.dpad_right_action = xcde_dpad_action_parse(v);  // [XCDE] GitHub #375
         else if (!strcmp(k, "run_speed")) {  // [XCDE] GitHub #100: player movement multiplier
@@ -357,6 +376,13 @@ void settings_load(void) {
         else if (!strcmp(k, "overflow_inventory_stash")) g_settings.overflow_inventory_stash = xcde_cheat_enabled(v);  // [XCDE] GH-379
         else if (!strcmp(k, "quickstep_slot")) g_settings.quickstep_slot = xcde_cheat_enabled(v);  // [XCDE] Quick Step slot mod
         else if (!strcmp(k, "save_slots_99")) g_settings.save_slots_99 = xcde_cheat_enabled(v);  // [XCDE] 99 manual save slots, applied at the next start
+        else if (!strcmp(k, "monado_autosave")) g_settings.monado_autosave = xcde_cheat_enabled(v);
+        else if (!strcmp(k, "manual_save_delete")) g_settings.manual_save_delete = xcde_cheat_enabled(v);
+        else if (!strcmp(k, "monado_autosave_count")) g_settings.monado_autosave_count = monado_autosave_limit(strtol(v, NULL, 10));
+        else if (!strcmp(k, "monado_autosave_minutes")) {
+            long minutes = strtol(v, NULL, 10);
+            g_settings.monado_autosave_minutes = minutes < 1 ? 1 : minutes > 60 ? 60 : (int)minutes;
+        }
         else if (!strcmp(k, "hud_scale_disabled"))
             // The old marker and reticle bits opted into scaling. Both now scale by default.
             g_settings.hud_scale_disabled = (uint32_t)strtoul(v, NULL, 10) &
@@ -364,6 +390,7 @@ void settings_load(void) {
         else if (!strcmp(k, "hud_scale_overrides"))
             g_settings.hud_scale_disabled = (uint32_t)strtoul(v, NULL, 10) & HUD_SCALE_DISABLED_MASK;
         else if (!strcmp(k, "hud_screen_edges")) g_settings.hud_screen_edges = !strcmp(v, "1");
+        else if (!strcmp(k, "damage_number_scale")) g_settings.damage_number_scale = ui_scale_percent(atoi(v));
         else if (!strcmp(k, "ui_scale")) g_settings.ui_scale = ui_scale_percent(atoi(v));  // [XCDE] GitHub #121
         else if (!strcmp(k, "volume")) g_settings.volume = (float)atof(v) / 100.0f;
         else if (!strcmp(k, "audio_channels")) g_settings.audio_channels = audio_out_parse(v);  // [XCDE]
@@ -373,6 +400,8 @@ void settings_load(void) {
         else if (!strcmp(k, "hotkey_menu")) g_settings.hotkey_menu = xcde_hotkey_parse(v, XCDE_KEY_F1, false);
         else if (!strcmp(k, "menu_pad_combo")) g_settings.menu_pad_combo = atoi(v) != 0;
         else if (!strcmp(k, "hotkey_party")) g_settings.hotkey_party = xcde_hotkey_parse(v, XCDE_KEY_F2, true);
+        else if (!strcmp(k, "hotkey_quick_save")) g_settings.hotkey_quick_save = xcde_hotkey_parse(v, XCDE_KEY_NONE, true);
+        else if (!strcmp(k, "quick_save_triggers")) g_settings.quick_save_triggers = atoi(v) != 0;
         else if (!strcmp(k, "hotkey_screenshot")) g_settings.hotkey_screenshot = xcde_hotkey_parse(v, XCDE_KEY_F12, true);
         else if (!strcmp(k, "hotkey_hud_config")) g_settings.hotkey_hud_config = xcde_hotkey_parse(v, XCDE_KEY_F3, true);
         else if (!strcmp(k, "hotkey_hud")) g_settings.hotkey_hud = xcde_hotkey_parse(v, XCDE_KEY_F4, true);
@@ -387,6 +416,7 @@ void settings_load(void) {
         else if (!strcmp(k, "text_swap")) g_settings.text_swap = atoi(v) != 0;
         else if (!strcmp(k, "textswap")) g_settings.textswap = atoi(v) != 0;
         else if (!strcmp(k, "textswap_notify")) g_settings.textswap_notify = atoi(v) != 0;
+        else if (ultra_parse(k, v)) {}
         else if (!strcmp(k, "mod_order")) mod_order_parse(v);
         else if (!strncmp(k, "mod_", 4)) mod_set(k + 4, atoi(v) != 0);
         else if (!strcmp(k, "button_icons")) {
@@ -397,12 +427,17 @@ void settings_load(void) {
         else if (!strcmp(k, "gamebuild_in_dump")) g_gamebuild_in_dump = atoi(v) != 0;
         else if (!gfx_load_key(&g_settings.graphics, k, v)) bind_settings_load(k, v);  // [XCDE] graphics options
     }
+    // Keep saved grades from before the display and saturation selectors.
+    if (old_gamma && !display_mode) g_settings.hdr_grading.display_gamma = 0;
+    if (old_saturation && !saturation_mode) g_settings.hdr_grading.perceptual = 0;
     fclose(f);
     { const char *env_lang = getenv("XCDE_UI_LANG"); int parsed = xcde_ui_lang_find(env_lang);
       if (parsed >= 0) g_settings.ui_lang = parsed;  // ($XCDE_UI_LANG overrides the file, for tests and support)
       else if (!saw_launcher_lang) g_settings.ui_lang = xcde_ui_lang_detect(); }  // (first run: follow the OS language)
     g_settings.hotkey_hud_config = xcde_hotkey_hud_config_resolve(g_settings.hotkey_hud_config, g_settings.hotkey_menu,
         g_settings.hotkey_party, g_settings.hotkey_screenshot, g_settings.hotkey_hud);
+    g_settings.hotkey_quick_save = xcde_quick_save_key(g_settings.hotkey_quick_save, g_settings.hotkey_menu,
+        g_settings.hotkey_party, g_settings.hotkey_screenshot, g_settings.hotkey_hud_config, g_settings.hotkey_hud, g_settings.hotkey_textswap);
     g_settings.text_swap = false;  // [XCDE] a restart always shows the boot language
     gfx_fold_effects_off(&g_settings.graphics, &g_settings.effects_off);  // [XCDE] old checkboxes -> the Off choices
     xcde_foliage_configure(g_settings.grass_lod);  // [XCDE] the saved grass preset
@@ -454,8 +489,9 @@ void settings_save(void) {
     fprintf(f, "resolution = %s\n", g_settings.res_mode >= 0 && g_settings.res_mode <= RES_1_5 ? res[g_settings.res_mode] : "match");
     static const char *up[] = {"bilinear", "bilinear", "fsr", "fsr3", "dlss", "fsr4lite"};
     static const char *uq[] = {"native", "quality", "balanced", "performance", "ultra"};
-    fprintf(f, "upscaler = %s\nantialias = %s\n", g_settings.upscaler_auto ? "auto" : up[g_settings.upscaler >= 0 && g_settings.upscaler <= 5 ? g_settings.upscaler : 0],
-            xcde_aa_ini_name(g_settings.antialias));
+    const char *upscaler = g_settings.fsr4_on_restart ? "fsr4lite" : g_settings.upscaler_auto ? "auto" :
+                           up[g_settings.upscaler >= 0 && g_settings.upscaler <= 5 ? g_settings.upscaler : 0];
+    fprintf(f, "upscaler = %s\nantialias = %s\n", upscaler, xcde_aa_ini_name(g_settings.antialias));
     if (g_settings.upscale_sharpness < 0.0f) fprintf(f, "upscale_sharpness = default\n");  // [XCDE]
     else fprintf(f, "upscale_sharpness = %.3f\n", g_settings.upscale_sharpness);
     fprintf(f, "upscale_quality = %s\nframe_gen = %d\n",
@@ -464,6 +500,9 @@ void settings_save(void) {
     fprintf(f, "game_blur = %d\n", g_settings.game_blur);
     fprintf(f, "taa = %d\n", !g_settings.taa_off);
     fprintf(f, "vsync = %d\n", g_settings.vsync);
+    hdr_grading_save(f, &g_settings.hdr_grading);
+    fprintf(f, "hdr_hue_percent = %d\n", g_settings.hdr_hue_percent);
+    fprintf(f, "hdr_blowout_percent = %d\n", g_settings.hdr_blowout_percent);
     fprintf(f, "hdr_enabled = %d\nhdr_tonemapper = %d\n",
             g_settings.hdr_enabled, g_settings.hdr_tonemapper);
     fprintf(f, "hdr_saturation_percent = %d\nhdr_gamma_percent = %d\n",
@@ -477,16 +516,18 @@ void settings_save(void) {
     fprintf(f, "cutscenes = %s\n", g_settings.cutscene_mode == 1 ? "30" : g_settings.cutscene_mode == 2 ? "30fg" : "same");
     fprintf(f, "cutscene_grass = %s\n", g_settings.cutscene_grass_same ? "same" : "original");
     fprintf(f, "cutscene_enemy_range = %s\n", g_settings.cutscene_enemy_range_same ? "same" : "original");
-    fprintf(f, "gpu_index = %d\ngpu_profile = %s\ngpu_gpl = %s\nocclusion = %s\ngpu_memory_budget = %d\n",
+    fprintf(f, "gpu_index = %d\ngpu_profile = %s\ngpu_gpl = %s\nocclusion = %s\ngpu_vrs = %s\ngpu_memory_budget = %d\n",
             g_settings.gpu_index, g_settings.gpu_profile == GPU_PROFILE_COMPATIBILITY ? "compatibility" : "auto",
             g_settings.gpu_gpl == GPU_GPL_ON ? "on" : g_settings.gpu_gpl == GPU_GPL_OFF ? "off" : "auto",
             g_settings.occlusion == OCCL_ON ? "on" : g_settings.occlusion == OCCL_OFF ? "off" : "auto",
+            g_settings.gpu_vrs == GPU_VRS_BALANCED ? "balanced" : g_settings.gpu_vrs == GPU_VRS_QUALITY ? "quality" : "off",
             g_settings.gpu_memory_budget);
     fprintf(f, "rumble = %d\n", g_settings.input_rumble);
     fprintf(f, "grass_lod = %s\n", grass_lod_ini[grass_lod_valid(g_settings.grass_lod)]);  // [XCDE]
     fprintf(f, "environment_draw_distance = %d\n", g_settings.environment_draw_distance);
     gfx_save(f, &g_settings.graphics);  // [XCDE]
     fprintf(f, "party_switch = %d\n", g_party_switch);
+    fprintf(f, "swap_autorun_quest_log = %d\n", g_settings.swap_autorun_quest_log);
     fprintf(f, "dpad_left_action = %s\ndpad_right_action = %s\n",
             xcde_dpad_action_ini_name(g_settings.dpad_left_action),
             xcde_dpad_action_ini_name(g_settings.dpad_right_action));  // [XCDE] GitHub #375
@@ -508,8 +549,11 @@ void settings_save(void) {
     fprintf(f, "overflow_inventory_stash = %d\n", g_settings.overflow_inventory_stash);  // [XCDE] GH-379
     fprintf(f, "quickstep_slot = %d\n", g_settings.quickstep_slot);
     fprintf(f, "save_slots_99 = %d\n", g_settings.save_slots_99);
+    fprintf(f, "monado_autosave = %d\nmonado_autosave_minutes = %d\nmonado_autosave_count = %d\nmanual_save_delete = %d\n",
+            g_settings.monado_autosave, g_settings.monado_autosave_minutes, g_settings.monado_autosave_count, g_settings.manual_save_delete);
     fprintf(f, "hud_scale_overrides = %u\n", (unsigned)g_settings.hud_scale_disabled);
     fprintf(f, "hud_screen_edges = %d\n", g_settings.hud_screen_edges);
+    fprintf(f, "damage_number_scale = %d\n", g_settings.damage_number_scale);
     fprintf(f, "ui_scale = %d\n", ui_scale_percent(g_settings.ui_scale));  // [XCDE] GitHub #121
     fprintf(f, "vulkan_api = %s\nfps_overlay = %d\n", g_settings.vulkan_api == 12 ? "1.2" : g_settings.vulkan_api == 13 ? "1.3" : g_settings.vulkan_api == 14 ? "1.4" : "auto", g_settings.fps_overlay);
     fprintf(f, "fps_overlay_style = %s\n", g_settings.fps_overlay_style == FPS_OVERLAY_SIMPLE ? "simple" : "detailed");
@@ -524,6 +568,8 @@ void settings_save(void) {
             audio_out_ini[audio_out_valid(g_settings.audio_channels)], g_settings.audio_device,
             g_settings.mute_unfocused, g_settings.bg_fps, g_settings.movie_audio, g_settings.battle_overworld_subtitles,
             g_settings.show_fps);
+    fprintf(f, "hotkey_quick_save = %s\nquick_save_triggers = %d\n",
+            xcde_hotkey_ini(g_settings.hotkey_quick_save, XCDE_KEY_NONE), g_settings.quick_save_triggers);
     fprintf(f, "hotkey_menu = %s\nmenu_pad_combo = %d\nhotkey_party = %s\nhotkey_screenshot = %s\nhotkey_hud_config = %s\nhotkey_hud = %s\nhotkey_textswap = %s\n",
             xcde_hotkey_ini(g_settings.hotkey_menu, XCDE_KEY_F1), g_settings.menu_pad_combo,
             xcde_hotkey_ini(g_settings.hotkey_party, XCDE_KEY_F2),
@@ -534,6 +580,7 @@ void settings_save(void) {
     if (g_settings.fps) fprintf(f, "fps = %d\n", g_settings.fps); else fprintf(f, "fps = unlimited\n");
     fprintf(f, "fps_limiter = %s\n", xcde_fps_limiter_ini[xcde_fps_limiter_valid(g_settings.fps_limiter)]);
     fprintf(f, "language = %s\nlanguage2 = %s\ntext_swap = %d\ntextswap = %d\ntextswap_notify = %d\n", g_settings.language > 0 && g_settings.language < N_LANGUAGES ? g_language_codes[g_settings.language] : "auto", g_settings.language2 > 0 && g_settings.language2 < N_LANGUAGES ? g_language_codes[g_settings.language2] : "auto", 0, g_settings.textswap ? 1 : 0, g_settings.textswap_notify ? 1 : 0);  // [XCDE] swap latch is session-only (never persisted on)
+    ultra_write(f);
     if (g_mod_order_n > 0) {
         fprintf(f, "mod_order = ");
         for (int i = 0; i < g_mod_order_n; i++) fprintf(f, "%s%s", i ? "," : "", g_mod_order[i]);

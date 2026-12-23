@@ -16,6 +16,8 @@
 #include "../nvn/renderer.h"
 #include "../settings.h"
 #include "../ui/i18n.h"  // [XCDE] HUD toasts in the player's UI language
+#include "expanded_saves.h"
+#include "dpad_shortcuts.h"
 #include "../input_bind.h"
 #include "textswap.h"  // [XCDE] live text-language swap toggle
 
@@ -27,6 +29,7 @@ enum {
 _Static_assert(BTN_DOWN == BIND_DOWN && BTN_ZL == BIND_ZL, "bindings follow the button bits");
 
 static _Atomic uint64_t key_buttons, pad_buttons;
+static _Atomic bool delete_down;
 static _Atomic int32_t key_lx, key_ly, key_rx, key_ry, pad_lx, pad_ly, pad_rx, pad_ry;
 static uint8_t keys_down[SDL_SCANCODE_COUNT];
 static SDL_Gamepad *pad;
@@ -119,6 +122,7 @@ static void recompute_keyboard(void) {
                      (click_alt != BIND_MOUSE_MIDDLE && held_key(click_alt));
     b &= ~(1ull << BTN_RSTICK);  // (the middle button comes through rclick_pulse; the other key as a held click)
     if (alternate) b |= 1ull << BTN_RSTICK;
+    delete_down = held_key(SDL_SCANCODE_DELETE);
     key_buttons = b;
     key_lx = (held_slot(BIND_LS_RIGHT) - held_slot(BIND_LS_LEFT)) * 32767;
     key_ly = (held_slot(BIND_LS_UP) - held_slot(BIND_LS_DOWN)) * 32767;
@@ -315,6 +319,26 @@ static bool lt_passthrough(void) {              // a lone L2 held long enough: i
 }
 static uint64_t lt_pulse(void) { return SDL_GetTicks() < lt_pulse_until || lt_passthrough() ? lt_bits : 0; }
 
+static QuickChord quick_chord;
+static _Atomic uint64_t trigger_due, trigger_bits, tap_until, tap_bits;
+
+// The HID reader polls even when SDL sends no further motion events.
+static uint64_t trigger_buttons(void) {
+    uint64_t now = SDL_GetTicks(), due = trigger_due;
+    uint64_t buttons = lt_pulse();
+    if (due && now >= due) buttons |= trigger_bits;
+    if (now < tap_until) buttons |= tap_bits;
+    return buttons;
+}
+
+static uint64_t trigger_mapping(uint32_t trigger) {
+    uint64_t bits = 0;
+    for (int i = 0; i < BIND_PAD_COUNT; ++i)
+        if ((g_bind_pad[i] == PADB_LTRIGGER && trigger == QUICK_LT) ||
+            (g_bind_pad[i] == PADB_RTRIGGER && trigger == QUICK_RT)) bits |= 1ull << i;
+    return bits;
+}
+
 // Controller buttons (and the triggers as buttons) -> Switch buttons through g_bind_pad; the sticks stay the sticks.
 static void stick_deadzone(int32_t *x, int32_t *y);  // (below)
 static void recompute_pad(void) {
@@ -327,23 +351,46 @@ static void recompute_pad(void) {
         if (SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000) host |= 1u << PADB_LTRIGGER;
         if (SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000) host |= 1u << PADB_RTRIGGER;
     }
-    {   // [XCDE] party mod (L2 + L1 / R1, as Xenoblade 3; see LT_DECIDE_MS above). L2 itself always goes to the game
-        // through lt_pulse(): as a short press after a lone tap, as a hold once a lone hold is decided.
-        extern bool g_party_switch;
-        static bool lt_was;
+    extern bool g_party_switch;
+    static bool lt_was;
+    bool party = g_party_switch && !host_test;
+    uint64_t now = SDL_GetTicks();
+    const uint32_t shoulders = (1u << SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) | (1u << SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
+    uint32_t first = quick_chord.first;
+    uint64_t deadline = quick_chord.deadline;
+    bool save = quick_chord_update(&quick_chord, host, now,
+        g_settings.quick_save_triggers && !(host & shoulders) && !g_lt_combo);
+    if (quick_chord.consumed) {
+        host &= ~QUICK_TRIGGERS;
+        // Cancel the party modifier without generating its normal release tap.
+        lt_was = false;
+        lt_down_at = 0;
+    }
+    if (first != quick_chord.first) {
+        trigger_due = 0;
+        if (first && !(party && first == QUICK_LT) && !quick_chord.consumed &&
+            !(host & first) && now < deadline && (pad || host_test)) {
+            tap_bits = trigger_mapping(first);
+            tap_until = now + 80;
+        }
+        if (quick_chord.first && !(party && quick_chord.first == QUICK_LT)) {
+            trigger_bits = trigger_mapping(quick_chord.first);
+            trigger_due = quick_chord.deadline;
+        }
+    }
+    if (trigger_due) host &= ~quick_chord.first;
+    if (save) xcde_quick_save_request();
+    {   // Party switching already buffers L2 for longer than the quick-save window.
         bool lt = host >> PADB_LTRIGGER & 1;
-        if (g_party_switch && !host_test) {
-            uint64_t now = SDL_GetTicks();
+        if (party) {
             if (lt && !lt_was) {
-                uint64_t pb = 0;
-                for (int i = 0; i < BIND_PAD_COUNT; i++) if (g_bind_pad[i] == PADB_LTRIGGER) pb |= 1ull << i;
-                lt_bits = pb;
+                lt_bits = trigger_mapping(QUICK_LT);
                 g_lt_combo = false;
                 lt_down_at = now ? now : 1;
             }
             if (lt) {
                 host &= ~(1u << PADB_LTRIGGER);
-                if (!lt_passthrough()) host &= ~((1u << SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) | (1u << SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER));
+                if (!lt_passthrough()) host &= ~shoulders;
             }
             if (lt_was && !lt) {
                 if (!g_lt_combo && now - lt_down_at < LT_DECIDE_MS) lt_pulse_until = now + 80;  // a lone tap
@@ -522,6 +569,13 @@ void input_handle_event(const SDL_Event *e) {
     }
     switch (e->type) {
     case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP:
+        // An explicitly assigned quick-save key owns the press, including F5
+        // in shader hunting mode. Existing game bindings always take priority.
+        if (g_settings.hotkey_quick_save && (int)e->key.scancode == g_settings.hotkey_quick_save &&
+            !input_key_bound(g_settings.hotkey_quick_save)) {
+            if (e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat) xcde_quick_save_request();
+            break;
+        }
         if (e->type == SDL_EVENT_KEY_DOWN && e->key.scancode == SDL_SCANCODE_F9 && !e->key.repeat) {
             g_debug_frame_request = 1;
             g_hdr_raw_frame_request = 1;
@@ -626,7 +680,7 @@ void input_handle_event(const SDL_Event *e) {
         // Not once a lone L2 hold went to the game (lt_passthrough): then L1 / R1 are the game's.
         if (e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && pad &&
             (e->gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER || e->gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) &&
-            SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000 && !lt_passthrough()) {
+            lt_down_at && !quick_chord.consumed && !lt_passthrough()) {
             extern void party_switch_request(int step);
             party_switch_request(e->gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER ? -1 : 1);
             g_lt_combo = true;
@@ -834,7 +888,24 @@ static uint64_t wheel_buttons(void) {
     return b;
 }
 
-uint64_t input_buttons_now(void) { return (key_buttons | pad_buttons | lt_pulse() | wheel_buttons() | rclick_pulse()) | script_buttons; }
+// Del is local to the save list. A normal keyboard binding for Y must
+// never delete a save when the footer asks for the Delete key.
+bool input_save_delete_down(void) {
+    return delete_down || ((pad_buttons | script_buttons) & (1ull << BIND_Y));
+}
+
+// Use the configured D-pad and horizontal left-stick bindings, including
+// keyboard and scripted input. A diagonal vertical move takes priority.
+int input_save_history_direction(void) {
+    uint64_t buttons = key_buttons | pad_buttons | script_buttons;
+    int x = key_lx + pad_lx + script_lx, y = key_ly + pad_ly + script_ly;
+    if ((buttons & ((1ull << BIND_UP) | (1ull << BIND_DOWN))) || abs(y) > 16000) return 0;
+    bool left = (buttons & (1ull << BIND_LEFT)) || x < -16000;
+    bool right = (buttons & (1ull << BIND_RIGHT)) || x > 16000;
+    return right - left;
+}
+
+uint64_t input_buttons_now(void) { return (key_buttons | pad_buttons | trigger_buttons() | wheel_buttons() | rclick_pulse()) | script_buttons; }
 
 static int32_t clamp_axis(int32_t v) { return v > 32767 ? 32767 : v < -32767 ? -32767 : v; }
 
@@ -862,7 +933,7 @@ static void fill_state(Cpu *c) {
         g_watch_hi = c->x[1] - 8 - 0x98 + hi;
         LOG("[input] watching controller object %llx\n", c->x[1] - 8);
     }
-    uint64_t b = key_buttons | pad_buttons | lt_pulse() | wheel_buttons() | rclick_pulse() | script_buttons;
+    uint64_t b = key_buttons | pad_buttons | trigger_buttons() | wheel_buttons() | rclick_pulse() | script_buttons;
     {   // injected Plus: held for ~10 presented frames (the game polls several times per frame)
         extern uint64_t renderer_present_count(void);
         static uint64_t until;
@@ -891,9 +962,12 @@ static void fill_state(Cpu *c) {
         b |= xcde_boot_save_buttons(presented);  // logos / Press Any Button
     }
     {   // [XCDE] GitHub #375: customizable Left/Right D-pad bindings during exploration (before battle art macros)
-        extern void xcde_dpad_shortcut_edge(uint64_t buttons, uint64_t frame);
+        static bool vertical_held, swap_vertical;
         extern uint64_t renderer_present_count(void);
-        xcde_dpad_shortcut_edge(b, renderer_present_count());
+        uint64_t frame = renderer_present_count();
+        xcde_dpad_shortcut_edge(b, frame);
+        b = input_swap_field_dpad(b, g_settings.swap_autorun_quest_log && xcde_dpad_exploring(frame),
+                                  &vertical_held, &swap_vertical);
     }
     if (getenv("XCDE_MOUSE_TEST")) rx = clamp_axis(rx + mrx), ry = clamp_axis(ry + mry);  // (tests: the mouse on top of a replay)
     {   // (tests: XCDE_RX_RAW=<frame>:<value>:<frames>,... - the right stick's x set to <value>, unclamped)

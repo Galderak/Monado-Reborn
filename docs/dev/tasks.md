@@ -2158,3 +2158,5 @@ Detalle: `docs/PERFORMANCE_UI.md`. Evidencia: `docs/evidence/2026-11-04-performa
 - [x] Place party captions in independent native notification panes with shared fitting for wrapped lines.
 - [x] Match the local catalog and font to the configured game text language.
 - [x] T-VOICE-LOCALES — Match both dubs in all nine game languages and verify independent English fallback for missing captions.
+
+- [ ] T286 [Linux and Windows] Optional texture upscaling with Zstandard storage in Mods → tools/texture_pack and tools/launcher. Requires a local Switch 1 dump. Complete when the pinned worker downloads on request, generates and enables upscaled-textures, resumes safely, and passes the release review in ADR 0015.

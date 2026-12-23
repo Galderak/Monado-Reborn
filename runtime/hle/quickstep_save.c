@@ -3,6 +3,7 @@
 #include "../hle.h"
 #include "../settings.h"
 #include "quickstep_save.h"
+#include "expanded_saves.h"
 #include "overflow_stash.h"  // [XCDE] GH-379
 #include "achievements.h"
 #include <errno.h>
@@ -172,7 +173,7 @@ static bool identity(const char *name,uint32_t *story,uint32_t *file,uint32_t *a
     if(name[prefix]<'0'||name[prefix]>'9'||name[prefix+1]<'0'||name[prefix+1]>'9')return false;
     *file=(unsigned)(name[prefix]-'0')*10+(unsigned)(name[prefix+1]-'0');
     *automatic=n==prefix+7;
-    return *file<99 && (!*automatic || (!*file && name[prefix+2]=='a'))
+    return *file<99 && (!*automatic || (*file<=MONADO_AUTOSAVE_MAX && name[prefix+2]=='a'))
         && !strcmp(name+prefix+2+*automatic,".sav");
 }
 static const char *relative(const char *root,const char *path) {
@@ -457,6 +458,8 @@ int quickstep_save_flush(const char *root) {
             }
         } else {
             uint8_t *contents=payload_read(root,entry.write.name);
+            // A temporary read error must keep the staged metadata for Retry.
+            if(!contents&&errno!=ENOENT&&errno!=EINVAL)return -1;
             bool stale=!contents;
             if(!stale) {
                 uint8_t hash[32];quickstep_save_hash(contents,QUICKSTEP_SAVE_BYTES,hash);free(contents);
@@ -498,7 +501,7 @@ int quickstep_save_flush(const char *root) {
     }
     return 0;
 }
-void quickstep_save_committed(const char *root) {
+void quickstep_save_clear_pending(const char *root) {
     pthread_mutex_lock(&lock);for(unsigned i=0;i<PENDING;++i)
         if(pending[i].used&&!strcmp(pending[i].root,root))memset(&pending[i],0,sizeof pending[i]);
     pthread_mutex_unlock(&lock);
@@ -600,7 +603,7 @@ void quickstep_save_serialized(Cpu *c) {
     item.age=++age;captures[slot]=item;pthread_mutex_unlock(&lock);
 }
 void quickstep_save_intent(uint32_t value,uint16_t file,bool automatic) {
-    if(value>1||file>=99||(automatic&&file)) {
+    if(value>1||file>=99||(automatic&&file>MONADO_AUTOSAVE_MAX)) {
         pthread_mutex_lock(&lock);has_intent=false;pthread_mutex_unlock(&lock);return;
     }
     char name[32];snprintf(name,sizeof name,"%s%02u%s.sav",value?"bfsmeria":"bfsgame",file,automatic?"a":"");
@@ -621,7 +624,7 @@ void quickstep_save_read_intent(Cpu *c) {
     // Reserve before the native story helper can yield. A newer read of this
     // task, or a load/newgame/reset, invalidates this exact pending publication.
     read_intents[slot]=(ReadIntent){.address=address,.age=token};pthread_mutex_unlock(&lock);
-    if(range(task,0x150)&&range(address,QUICKSTEP_SAVE_BYTES)&&file<99&&(!automatic||!file)) {
+    if(range(task,0x150)&&range(address,QUICKSTEP_SAVE_BYTES)&&file<99&&(!automatic||file<=MONADO_AUTOSAVE_MAX)) {
         ReadIntent item={.address=address,.story=story(c,LD64(task+8))};
         snprintf(item.name,sizeof item.name,"%s%02u%s.sav",item.story?"bfsmeria":"bfsgame",file,automatic?"a":"");
         pthread_mutex_lock(&lock);
@@ -632,27 +635,8 @@ void quickstep_save_read_intent(Cpu *c) {
     }
     *c=saved;rt_set_fpcr(fpcr);rt_set_fpsr(fpsr);
 }
-void quickstep_save_continue_intent(Cpu *c) {
-    Cpu saved=*c;uint64_t fpcr=rt_get_fpcr(),fpsr=rt_get_fpsr();uint64_t owner=c->x[19];
-    pthread_mutex_lock(&lock);uint64_t epoch=lifecycle;has_intent=false;pthread_mutex_unlock(&lock);
-    if(range(owner,0xb0)) {
-        uint64_t holder=LD64(owner+0x10),context=range(holder,0x30)?LD64(holder+0x28):0;
-        if(range(context,0x18de4)) {
-            uint32_t index=LD32(context+0x18de0);
-            if(index<100) {
-                uint32_t value=story(c,LD64(owner+0xa8));
-                pthread_mutex_lock(&lock);
-                if(lifecycle==epoch) {
-                    snprintf(intent,sizeof intent,"%s%02u%s.sav",value?"bfsmeria":"bfsgame",index?index-1:0,index?"":"a");
-                    intent_story=value;has_intent=true;
-                }
-                pthread_mutex_unlock(&lock);
-            }
-        }
-    }
-    *c=saved;rt_set_fpcr(fpcr);rt_set_fpsr(fpsr);
-}
 void quickstep_save_loading(void) {
+    xcde_save_timer_reset();
     uint64_t fpcr=rt_get_fpcr(),fpsr=rt_get_fpsr();
     pthread_mutex_lock(&transition);
     pthread_mutex_lock(&lock);++lifecycle;have_load=false;load_selected=has_intent;
@@ -721,6 +705,7 @@ void quickstep_save_loaded(Cpu *c) {
         pthread_mutex_lock(&lock);bool same=epoch==lifecycle;pthread_mutex_unlock(&lock);
         if(!same){pthread_mutex_unlock(&transition);restore_log("stale-finalization",NULL,0);*c=saved;rt_set_fpcr(fpcr);rt_set_fpsr(fpsr);return;}
         if(snapshot.story!=actual){restore_log("story-mismatch",NULL,snapshot.count);memset(&snapshot,0,sizeof snapshot);snapshot.story=actual;}
+        xcde_save_playing(context);
         quickstep_slot_adopt(playing,actual,&snapshot);
         xcde_overflow_stash_on_load(stash_root,stash_name,actual,playing);
         pthread_mutex_unlock(&transition);
@@ -740,6 +725,7 @@ void quickstep_save_new_game(uint64_t playing,uint32_t value) {
     pthread_mutex_lock(&transition);new_game_locked(playing,value);pthread_mutex_unlock(&transition);
 }
 void quickstep_save_newgame_begin(Cpu *c) {
+    xcde_save_timer_reset();
     Cpu saved=*c;uint64_t fpcr=rt_get_fpcr(),fpsr=rt_get_fpsr();
     pthread_mutex_lock(&transition);
     pthread_mutex_lock(&lock);++lifecycle;has_intent=have_load=load_selected=false;intent[0]=0;
@@ -756,7 +742,7 @@ void quickstep_save_newgame_end(Cpu *c) {
     pthread_mutex_lock(&lock);bool same=epoch==lifecycle;pthread_mutex_unlock(&lock);
     if(same)new_game_locked(playing,value);
     pthread_mutex_unlock(&transition);
-    if(same)quickstep_slot_tick(c,context);
+    if(same){xcde_save_playing(context);quickstep_slot_tick(c,context);}
     else restore_log("stale-newgame",NULL,0);
     *c=saved;rt_set_fpcr(fpcr);rt_set_fpsr(fpsr);
 }

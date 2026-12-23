@@ -41,6 +41,13 @@ int main(void) {
     assert(p.tier == 0 && p.pipe_budget == 6400 && p.vcache_bytes == 0 && !p.low_ram_boot);
     p = plan(2000, 0, 0, false);
     assert(p.pipe_budget == 2000);
+    // opt-in low_memory tightens pools even on a large machine (keeps a modest 256 MiB vcache on discrete GPUs)
+    XcdeMemHw lm = {.ram_total_mb = 31990, .ram_avail_mb = 24000, .vram_mb = 16368, .integrated = false, .low_memory = true};
+    p = xcde_memory_plan(&lm);
+    assert(p.heap_windows && p.heap_merge_pct == 75 && p.pipe_budget == 4000 && p.lib_budget == 3000);
+    assert(p.whole_batch == 256 && !p.prelink && p.vcache_bytes == (256ull << 20) && p.ring_chunks == 6);
+    lm.integrated = true;
+    assert(xcde_memory_plan(&lm).vcache_bytes == 0);
 
     // pressure: budget percentages and free RAM, the worse one wins
     assert(xcde_mem_pressure(80, 100, 0) == XCDE_MEM_OK);

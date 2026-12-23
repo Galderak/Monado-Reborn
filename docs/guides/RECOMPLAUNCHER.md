@@ -10,7 +10,7 @@ variables and output formats. This page lists them so a change to one of those p
 | Part | Where | Notes |
 |---|---|---|
 | Easy Setup: the player's copy (folder or unencrypted `.nup`, build id checked) | `recomplauncher.json` `inputs` | No XCI/NSP: Monado never reads keys (Constitution art. II). |
-| Play: `--game <copy>` with `MONADO_DATA_ROOT={install}` | `start` | Windows `build/xcde.exe`; Linux the unpacked AppImage's `AppRun`, or `AppRun` from the tarball. |
+| Play: `--game <copy>` with `MONADO_DATA_ROOT={install}` | `start` | Windows `build/xcde_launcher.exe` starts and waits for `build/xcde.exe`; Linux the unpacked AppImage's `AppRun`, or `AppRun` from the tarball. |
 | Setup step: builds the game code, optionally precompiles the shaders | `prepare`, `tools/gamebuild/gamebuild.py` | Prints `progress <0..1> <text>` and `progress 1 Already built`, and `wrong-input game <reason>` for a copy it can't use (exit 2). |
 | Settings on the game's page | `config`, `settings`, `groups` | Edits `xcde.ini`. Grouped like Monado's own launcher; the Cheats and Troubleshooting groups and the finer graphics and HDR options sit behind Show Advanced Options. |
 | Quality preset | `settings` `gpu_preset` | Each preset choice writes every key that preset sets (`xcde_quality_apply`), so the row shows a preset only while all of them still match, else Custom (its first choice: the launcher falls back to the first). The unit test regenerates them from `quality_policy.h` and fails on drift. |
@@ -34,6 +34,28 @@ curl -sSL -o /tmp/rl-schema.json https://recomplauncher.com/schema/recomplaunche
 python3 -c "import json, jsonschema; jsonschema.Draft7Validator(json.load(open('/tmp/rl-schema.json'))).validate(json.load(open('recomplauncher.json')))"
 ```
 
+## Ultra Textures
+
+On the game's settings page, **Ultra Textures** defaults to **Off**. **Essential**
+includes main characters, character materials, interface and fonts. **Complete**
+adds world, NPCs, enemies, props and weapons. Choose **Custom** and **Show
+Advanced Options** to select any combination. Interface language follows the
+game by default. Choose a specific language or all languages to override it.
+Shared textures are included with every interface language.
+
+Play checks the selected components against the worker version, game path
+and interface language. With everything ready or enhancement off, Play goes
+straight to the game. Otherwise, choose Generate to approve the worker download
+and generation, or skip for this session. The unified worker reads extracted
+copies and uncompressed `.nup` files directly. Keep the window open until the
+job finishes or pause to save progress.
+
+Enable **Manage on next Play** to open the same window once for repairs,
+retries or removal. Off leaves generated files in `mods/` for reuse.
+The settings live in `xcde.ini`. Generation runs on Play because the launcher
+applies settings after the preparation step. Builds pinned to the older worker
+require an update before generation is available through RecompLauncher.
+
 ## Achievements (Recomp Achievements)
 
 The game already has its own list of 200 achievements: `MNU_playaward` in `romfs/bdat/bdat_menu_award.bdat`. Monado
@@ -47,6 +69,11 @@ How it works:
 - The game completes every achievement in one native function, `f_70000b5c50` (id, set, notify). Its only caller,
   the award checker `f_700007af60`, returns early when the award is already done. `games/xcde/patches.py` (`RL-ACH`)
   hooks the "set" path, so each completion is sent once, as the code event `award_<row id>` (1..200).
+- Achievement 201, **A World Without Gods** (50 points, `win`), uses the separate event `main_story_clear`.
+  The main game's `gameClear` script binding requests a clear save through `f_70005204f0`. The hook at
+  `0x700052052c` checks bit 0 of w19 before the save prompt. Ordinary saves have that bit clear.
+  Future Connected takes its own branch before the hook. Loading a cleared save does not earn this achievement.
+  Monado v21.0.0 and earlier lack this event. Rebuild the runtime and game code together for testing.
 - The bridge sends `save_loaded` when the game decodes a loaded save (`quickstep_save_adopt`), so unlocks right after
   a load are not Ranked. Turning on any cheat (`xcde_cheats_any_active`) sends `casual` once, and so does an input
   replay (`XCDE_INPUT_REPLAY`). From then on, that session's unlocks count as Casual. Run speed is not a cheat here: if

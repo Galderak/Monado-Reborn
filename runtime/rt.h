@@ -99,6 +99,7 @@ extern volatile int g_rt_unwind;   // set while guest threads are being stopped 
 void rt_unwind_point(void);        // guest threads: unwind to thread_main if a reboot is stopping them
 
 // ---- ui (runtime/nvn/metal.m)
+bool ui_retry_save(const char *path, int error);
 int ui_run(void);  // window loop; returns the reboot kind requested (the window stays open)
 
 // ---- helpers

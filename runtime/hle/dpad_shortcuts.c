@@ -204,13 +204,34 @@ void xcde_dpad_shortcut_edge(uint64_t buttons, uint64_t frame) {
     atomic_store_explicit(&g_pending_action, action, memory_order_release);
 }
 
+// #454: publish only the field state, never guest pointers, to the HID poll.
+// Expire it when the field dispatcher stops running (menus and scene changes).
+static _Atomic uint64_t exploration_frame = UINT64_MAX;
+
+bool xcde_dpad_exploring(uint64_t frame) {
+    uint64_t last = atomic_load_explicit(&exploration_frame, memory_order_relaxed);
+    return last != UINT64_MAX && frame >= last && frame - last <= 2;
+}
+
+static bool field_controls_active(Cpu *c, uint64_t root) {
+    if (!range_ok(c->sp, 1) || c->sp < GUEST_LO + 0x100) return false;
+    uint64_t scratch = (c->sp - 0x80) & ~15ull;
+    ST64(scratch, root);
+    uint64_t flags = call_guest5(c, FN_ROOT_TO_FLAGS, scratch, 0, 0, 0, 0);
+    return range_ok(flags, 0x160) && !(LD8(flags + 0x152ull) & 2) &&
+           (LD8(flags + 0x154ull) & 1) && !(call_guest5(c, FN_FLAGS_LOCKED, flags, 1ull, 0, 0, 0) & 1);
+}
+
 void xcde_dpad_field_tick(Cpu *c) {
     int action = atomic_exchange_explicit(&g_pending_action, XCDE_DPAD_ACTION_NONE, memory_order_acq_rel);
-    if (action == XCDE_DPAD_ACTION_NONE) return;
+    bool swap = g_settings.swap_autorun_quest_log;
+    if (!swap && action == XCDE_DPAD_ACTION_NONE) return;
 
     uint64_t now = renderer_present_count();
     uint64_t pressed_at = atomic_load_explicit(&g_pending_frame, memory_order_relaxed);
-    if (now > pressed_at && (now - pressed_at) > DPAD_PENDING_TTL_FRAMES) return;
+    if (now > pressed_at && (now - pressed_at) > DPAD_PENDING_TTL_FRAMES)
+        action = XCDE_DPAD_ACTION_NONE;
+    if (swap) atomic_store_explicit(&exploration_frame, UINT64_MAX, memory_order_relaxed);
 
     uint64_t field_ctrl = c->x[0];
     if (!range_ok(field_ctrl, 0x530)) return;
@@ -219,6 +240,10 @@ void xcde_dpad_field_tick(Cpu *c) {
     uint64_t root = call_guest5(c, FN_FIELD_ROOT, field_ctrl, 0, 0, 0, 0);
     if (!range_ok(root, 8)) return;
     if (combat_init_open(c, root) || quest_tracker_open(c, root)) return;  // [XCDE] GitHub #432
+
+    if (swap && field_controls_active(c, root))
+        atomic_store_explicit(&exploration_frame, now, memory_order_relaxed);
+    if (action == XCDE_DPAD_ACTION_NONE) return;
 
     switch (action) {
     case XCDE_DPAD_ACTION_SYSTEM_MENU:
@@ -247,14 +272,7 @@ void xcde_dpad_field_tick(Cpu *c) {
     case XCDE_DPAD_ACTION_PARTY_PREV:
     case XCDE_DPAD_ACTION_PARTY_NEXT: {
         // Only switch during field exploration (not in combat, where D-pad Left/Right moves the Arts cursor).
-        if (!range_ok(c->sp, 1) || c->sp < GUEST_LO + 0x100) break;
-        uint64_t scratch = (c->sp - 0x80) & ~15ull;
-        ST64(scratch, root);
-        uint64_t flags = call_guest5(c, FN_ROOT_TO_FLAGS, scratch, 0, 0, 0, 0);
-        if (!range_ok(flags, 0x160)) break;
-        if (((LD8(flags + 0x152ull) >> 1) & 1) != 0) break;  // in combat
-        if ((LD8(flags + 0x154ull) & 1) == 0) break;          // field inactive
-        if ((call_guest5(c, FN_FLAGS_LOCKED, flags, 1ull, 0, 0, 0) & 1) != 0) break;
+        if (!field_controls_active(c, root)) break;
         party_switch_request_direct(action == XCDE_DPAD_ACTION_PARTY_PREV ? -1 : 1);
         break;
     }

@@ -5,10 +5,11 @@
 #include "../hle.h"
 #include "expanded_save_scan.h"
 #include "expanded_saves.h"
+#include "quickstep_save.h"
 #include <string.h>
 
 enum {
-    MANUAL_LAST = 98, EXTRA_FIRST = 3, SCAN_OWNERS = 8,
+    TIMED = 2, SCAN_OWNERS = 8,
     SAVE_BYTES = 0x153f30,
     CONTINUE_TASK = 0xa0, CONTINUE_DATA = 0x154140,
     CONTINUE_VALID = 0x6a3e00, CONTINUE_SIZE = 0x6a3e04,
@@ -21,6 +22,8 @@ typedef enum { SCAN_CONTINUE = 1, SCAN_PRESENCE = 2 } ScanKind;
 typedef struct {
     uint64_t owner, generation, best_time;
     uint16_t next_file, winner_file;
+    AutosaveHistory history;
+    unsigned position;
     uint8_t kind, story, best_physical;
     bool waiting, complete, found, winner_auto, restart;
 } Scan;
@@ -52,7 +55,7 @@ static bool snapshot(uint64_t owner, ScanKind kind, Scan *result) {
 }
 
 static Scan create(uint64_t owner, ScanKind kind) {
-    Scan result = { .owner = owner, .kind = kind, .next_file = EXTRA_FIRST };
+    Scan result = { .owner = owner, .kind = kind, .next_file = TIMED };
     bool inserted = false;
     pthread_mutex_lock(&scan_lock);
     for (unsigned i = 0; i < SCAN_OWNERS; ++i)
@@ -131,29 +134,44 @@ static uint64_t story_state(Cpu *c, uint64_t task) {
     return state;
 }
 
-static void queue(Cpu *c, uint64_t task, uint16_t file, uint8_t story) {
+// Cursor 2 covers the visible history before the optional manual range
+// 03..98. Snapshot the IDs once per story, including when F1 changes mid-scan.
+static void begin_history(Scan *scan) {
+    scan->history = xcde_save_history(scan->story);
+    scan->position = 0;
+    scan->next_file = scan->history.count ? TIMED : TIMED + 1;
+}
+
+static void advance(Scan *scan) {
+    if (scan->next_file != TIMED || ++scan->position == scan->history.count)
+        ++scan->next_file;
+}
+
+static uint16_t scan_file(const Scan *scan) {
+    return scan->next_file == TIMED ? scan->history.ids[scan->position] : scan->next_file;
+}
+
+static void queue(Cpu *c, uint64_t task, const Scan *scan) {
+    uint8_t story = scan->story;
     uint64_t state = story_state(c, task), old = LD64(state + 0x150);
     ST64(state + 0x150, (old & ~8ull) | (story ? 8ull : 0ull));
     // The normal native call formats/captures its filename before queuing IO,
     // exactly as the existing Future Connected availability scan does.
-    call(c, 0x7000087040ull, task, file, 0, 0);
+    call(c, 0x7000087040ull, task, scan_file(scan), scan->next_file == TIMED, 0);
     uint64_t now = LD64(state + 0x150);
     ST64(state + 0x150, (now & ~8ull) | (old & 8ull));
 }
 
 void xcde_expanded_scan_continue_begin(uint64_t sequence) {
-    if (!xcde_expanded_saves_enabled()) return;  // The native four-slot scan runs alone.
     owner_check(sequence, CONTINUE_SIZE);
     forget(sequence, SCAN_CONTINUE);
 }
 
 void xcde_expanded_scan_continue_drop(uint64_t sequence) {
-    if (!xcde_expanded_saves_enabled()) return;
     if (sequence) forget(sequence, SCAN_CONTINUE);
 }
 
 bool xcde_expanded_scan_continue_wait(Cpu *c) {
-    if (!xcde_expanded_saves_enabled()) return false;  // Let the native wait/selection run.
     uint64_t owner = c->x[19];
     owner_check(owner, CONTINUE_SIZE);
     if (LD8(owner + 0x98)) return false; // Native child/confirmation still busy.
@@ -163,6 +181,7 @@ bool xcde_expanded_scan_continue_wait(Cpu *c) {
         state = create(owner, SCAN_CONTINUE);
         state.story = (LD64(story_state(c, task) + 0x150) >> 3) & 1;
         if (!current(&state)) return true;
+        begin_history(&state);
         // Match the native chooser's strict unsigned timestamp comparison,
         // including its treatment of zero timestamps and stable ties.
         for (unsigned i = 0; i < 4; ++i) {
@@ -191,27 +210,28 @@ bool xcde_expanded_scan_continue_wait(Cpu *c) {
                 call(c, 0x700039a100ull, dest, source, 0, 0);
                 if (!current(&state)) return true;
                 ST8(owner + CONTINUE_VALID + state.best_physical, 1);
-                state.best_time = stamp; state.winner_file = state.next_file;
-                state.winner_auto = false; state.found = true;
+                state.best_time = stamp;
+                state.winner_auto = state.next_file == TIMED;
+                state.winner_file = scan_file(&state);
+                state.found = true;
             }
         }
         if (!current(&state)) return true;
         state.waiting = false;
-        ++state.next_file;
+        advance(&state);
     }
-    if (state.next_file > MANUAL_LAST) {
+    if (state.next_file >= xcde_save_manual_count()) {
         state.complete = true;
         return !publish(&state);
     }
     // Publish ownership before the native queue helper can yield to a reset.
     state.waiting = true;
     if (!publish(&state)) return true;
-    queue(c, task, state.next_file, state.story);
+    queue(c, task, &state);
     return true;
 }
 
 void xcde_expanded_scan_continue_selected(Cpu *c) {
-    if (!xcde_expanded_saves_enabled()) return;  // The native winner was already stored by the original instruction.
     uint64_t owner = c->x[19];
     Scan state;
     if (!snapshot(owner, SCAN_CONTINUE, &state) || !state.complete || !state.found)
@@ -223,17 +243,18 @@ void xcde_expanded_scan_continue_selected(Cpu *c) {
     if (context != c->x[9] || !guest_range(context, 0x18de4)
             || (uint32_t)c->x[8] != state.best_physical)
         FATAL("[expanded-saves] native Continue winner changed during scan\n");
-    ST32(context + 0x18de0, state.winner_auto ? 0 : state.winner_file + 1);
+    // The logical row is shared. Quick Step and the stash need the physical ID.
+    ST32(context + 0x18de0, state.winner_auto ? (state.winner_file != 0) : state.winner_file + 2);
+    quickstep_save_intent(state.story, state.winner_file, state.winner_auto);
     xcde_expanded_saves_remember(state.story, state.winner_file, state.winner_auto);
 }
 
 void xcde_expanded_scan_presence_drop(uint64_t checker) {
-    if (!xcde_expanded_saves_enabled()) return;
     if (checker) forget(checker, SCAN_PRESENCE);
 }
 
 void xcde_expanded_scan_presence_reset(uint64_t checker) {
-    if (!xcde_expanded_saves_enabled() || !checker) return;
+    if (!checker) return;
     pthread_mutex_lock(&scan_lock);
     for (unsigned i = 0; i < SCAN_OWNERS; ++i)
         if (scans[i].owner == checker && scans[i].kind == SCAN_PRESENCE) {
@@ -247,11 +268,6 @@ void xcde_expanded_scan_presence_reset(uint64_t checker) {
 
 void xcde_expanded_scan_presence(Cpu *c) {
     uint64_t owner = c->x[0];
-    if (!xcde_expanded_saves_enabled()) {
-        // This hook replaced the native BL: run that same title availability check.
-        (void)call(c, 0x70003c2880ull, owner, 0, 0, 0);
-        return;
-    }
     owner_check(owner, CHECK_SIZE);
     uint64_t task = owner + CHECK_TASK;
     Scan state;
@@ -270,6 +286,7 @@ void xcde_expanded_scan_presence(Cpu *c) {
         if ((int32_t)LD32(owner + CHECK_PENDING) != -1)
             FATAL("[expanded-saves] native title scan completed with pending IO\n");
         state = create(owner, SCAN_PRESENCE);
+        begin_history(&state);
         ST32(owner + CHECK_FLAGS, flags & ~2u);
     }
     if (state.waiting) {
@@ -300,13 +317,13 @@ void xcde_expanded_scan_presence(Cpu *c) {
         }
         if (!current(&state)) return;
         state.waiting = false;
-        ++state.next_file;
+        advance(&state);
     }
-    if (state.next_file > MANUAL_LAST && !state.story) {
+    if (state.next_file >= xcde_save_manual_count() && !state.story) {
         state.story = 1;
-        state.next_file = EXTRA_FIRST;
+        begin_history(&state);
     }
-    if (state.next_file > MANUAL_LAST) {
+    if (state.next_file >= xcde_save_manual_count()) {
         state.complete = true;
         if (publish(&state)) ST32(owner + CHECK_FLAGS, LD32(owner + CHECK_FLAGS) | 2u);
         return;
@@ -314,7 +331,7 @@ void xcde_expanded_scan_presence(Cpu *c) {
     // A reset during the native queue call must drain, rather than replace, IO.
     state.waiting = true;
     if (!publish(&state)) return;
-    queue(c, task, state.next_file, state.story);
+    queue(c, task, &state);
 }
 
 RT_ON_RESET(expanded_save_scan_reset) {

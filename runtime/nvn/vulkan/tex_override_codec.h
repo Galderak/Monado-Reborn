@@ -80,6 +80,9 @@ static inline bool tex_override_parse_filename(const char *name, uint64_t *out_h
     if (!dot) return false;
     bool is_dds = false;
     if (tex_override_strieq(dot, ".dds")) is_dds = true;
+#if defined(__linux__) || defined(_WIN32)
+    else if (dot - name >= 20 && tex_override_strieq(dot - 4, ".dds.zst")) is_dds = true;
+#endif
     else if (tex_override_strieq(dot, ".png")) is_dds = false;
     else return false;
     *out_hash = h;

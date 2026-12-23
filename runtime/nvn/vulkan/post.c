@@ -97,12 +97,12 @@ static VkPipeline post_pipeline(const char *fs, VkFormat fmt) {
     for (size_t i = 0; i < count; i++)
         if (cache[i].p && cache[i].fmt == fmt && !strcmp(cache[i].fs, fs)) return cache[i].p;
     if (!post_layout) {
-        VkDescriptorSetLayoutBinding b[5];
-        for (uint32_t i = 0; i < 5; i++)
+        VkDescriptorSetLayoutBinding b[7];
+        for (uint32_t i = 0; i < 7; i++)
             b[i] = (VkDescriptorSetLayoutBinding){i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
         VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                                               .flags = g_vk.cmd_push_descriptor_set ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0,
-                                              .bindingCount = 5, .pBindings = b};
+                                              .bindingCount = 7, .pBindings = b};
         VK_CHECK(vkCreateDescriptorSetLayout(g_vk.dev, &li, NULL, &post_set_layout));
         VkPushConstantRange r = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32};
         VkPipelineLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
@@ -178,8 +178,28 @@ static TexBackend *post_image(int i, uint32_t w, uint32_t h) {
     return post_image_format(i, w, h, VK_FORMAT_R8G8B8A8_UNORM);
 }
 
+static VkFormat post_pq_output_format(void) {
+    static int rgb10a2 = -1;
+    if (rgb10a2 < 0) {
+        VkFormatProperties props;
+        vkGetPhysicalDeviceFormatProperties(g_vk.phys, VK_FORMAT_A2B10G10R10_UNORM_PACK32, &props);
+        const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        rgb10a2 = (props.optimalTilingFeatures & need) == need;
+    }
+    if (rgb10a2 && g_vk.sc_format == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
+        return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    return VK_FORMAT_R16G16B16A16_SFLOAT;
+}
+
 static TexBackend *post_pq_image(int i, uint32_t w, uint32_t h, bool pq) {
     return post_image_format(i, w, h, pq ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM);
+}
+
+// Output-resolution PQ post buffers (alpha is always 1.0): use 32-bit RGB10A2 when presenting to a 10-bit HDR10 swapchain
+// to halve 4K VRAM bandwidth while matching display bit depth.
+static TexBackend *post_pq_out_image(int i, uint32_t w, uint32_t h, bool pq) {
+    return post_image_format(i, w, h, pq ? post_pq_output_format() : VK_FORMAT_R8G8B8A8_UNORM);
 }
 
 static VkImageView post_view(TexBackend *d) {
@@ -230,8 +250,8 @@ static void post_barrier(VkCommandBuffer cb) {
 
 static void post_bind_samplers(VkCommandBuffer cb, VkPipelineLayout layout, VkDescriptorSetLayout set_layout,
                                const VkImageView *srcs, int n) {
-    VkDescriptorImageInfo ii[5];
-    VkWriteDescriptorSet w[5];
+    VkDescriptorImageInfo ii[7];
+    VkWriteDescriptorSet w[7];
     for (int i = 0; i < n; i++) {
         ii[i] = (VkDescriptorImageInfo){vk_default_sampler(true), srcs[i], VK_IMAGE_LAYOUT_GENERAL};
         w[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = (uint32_t)i,
@@ -278,7 +298,35 @@ static bool hdr_ui_base_valid;
 static uint64_t hdr_ui_base_frame = UINT64_MAX;
 static uint32_t hdr_ui_base_w, hdr_ui_base_h;
 static VkImage hdr_ui_base_source_image;
-void vk_hdr_ui_capture_scene(VkCommandBuffer cb, TexBackend *src) {
+static void hdr_pre_transfer_barrier(VkCommandBuffer cb) {
+    VkMemoryBarrier2 mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+        .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+    };
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+    vkCmdPipelineBarrier2(cb, &di);
+}
+
+static void hdr_post_transfer_barrier(VkCommandBuffer cb) {
+    VkMemoryBarrier2 mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT |
+                         VK_ACCESS_2_TRANSFER_WRITE_BIT,
+    };
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+    vkCmdPipelineBarrier2(cb, &di);
+}
+
+static void hdr_ui_capture_scene_impl(VkCommandBuffer cb, TexBackend *src, bool pre_barrier) {
     hdr_ui_base_valid = false;
     if (!g_vk.hdr_output || !src || !src->image ||
         src->samples != 1 || src->layers != 1 ||
@@ -286,12 +334,12 @@ void vk_hdr_ui_capture_scene(VkCommandBuffer cb, TexBackend *src) {
     TexBackend *base = post_image(7, src->width, src->height);
     vk_tex_transition(cb, src, VK_IMAGE_LAYOUT_GENERAL);
     vk_tex_transition(cb, base, VK_IMAGE_LAYOUT_GENERAL);
-    vk_full_barrier(cb);
+    if (pre_barrier) hdr_pre_transfer_barrier(cb);
     VkImageCopy copy = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                         .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                         .extent = {src->width, src->height, 1}};
     vkCmdCopyImage(cb, src->image, VK_IMAGE_LAYOUT_GENERAL, base->image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
-    vk_full_barrier(cb);
+    hdr_post_transfer_barrier(cb);
     hdr_ui_base_frame = renderer_present_count();
     hdr_ui_base_w = src->width;
     hdr_ui_base_h = src->height;
@@ -303,6 +351,10 @@ void vk_hdr_ui_capture_scene(VkCommandBuffer cb, TexBackend *src) {
         LOG("[hdr-ui] captured pre-UI PQ baseline (%ux%u, target %p, UI setting %d nits)\n",
             src->width, src->height, (void *)src->image, last_ui_nits);
     }
+}
+
+void vk_hdr_ui_capture_scene(VkCommandBuffer cb, TexBackend *src) {
+    hdr_ui_capture_scene_impl(cb, src, true);
 }
 
 static TexBackend *hdr_precise_scene;
@@ -343,7 +395,7 @@ bool vk_hdr_precision_supported(void) {
 static void hdr_blit_scene(VkCommandBuffer cb, TexBackend *src, TexBackend *dst) {
     vk_tex_transition(cb, src, VK_IMAGE_LAYOUT_GENERAL);
     vk_tex_transition(cb, dst, VK_IMAGE_LAYOUT_GENERAL);
-    vk_full_barrier(cb);
+    hdr_pre_transfer_barrier(cb);
     VkImageBlit blit = {
         .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
         .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
@@ -352,7 +404,7 @@ static void hdr_blit_scene(VkCommandBuffer cb, TexBackend *src, TexBackend *dst)
     };
     vkCmdBlitImage(cb, src->image, VK_IMAGE_LAYOUT_GENERAL, dst->image, VK_IMAGE_LAYOUT_GENERAL,
                    1, &blit, VK_FILTER_NEAREST);
-    vk_full_barrier(cb);
+    hdr_post_transfer_barrier(cb);
 }
 
 TexBackend *vk_hdr_precision_begin(VkCommandBuffer cb, TexBackend *guest, bool preserve) {
@@ -366,7 +418,8 @@ TexBackend *vk_hdr_precision_begin(VkCommandBuffer cb, TexBackend *guest, bool p
 void vk_hdr_precision_end(VkCommandBuffer cb, TexBackend *precise, TexBackend *guest) {
     // Keep guest samplers and later guest blending on the original image.
     hdr_blit_scene(cb, precise, guest);
-    vk_hdr_ui_capture_scene(cb, guest);
+    // hdr_blit_scene already emitted hdr_post_transfer_barrier (covering TRANSFER_WRITE -> TRANSFER_READ).
+    hdr_ui_capture_scene_impl(cb, guest, false);
     hdr_precise_scene = precise;
     hdr_precise_guest_image = guest->image;
     hdr_precise_frame = renderer_present_count();
@@ -384,11 +437,23 @@ static bool hdr_precision_matches(const TexBackend *guest) {
            hdr_ui_base_h == guest->height;
 }
 
-static TexBackend *hdr_restore_precision(VkCommandBuffer cb, TexBackend *guest) {
-    if (!hdr_precision_matches(guest)) return guest;
+static void present_suspend(bool *suspended) {
+    if (*suspended) return;
     extern void vk_frame_suspend(void);
-    extern void vk_frame_resume(void);
     vk_frame_suspend();
+    *suspended = true;
+}
+
+static void present_resume(bool *suspended) {
+    if (!*suspended) return;
+    extern void vk_frame_resume(void);
+    vk_frame_resume();
+    *suspended = false;
+}
+
+static TexBackend *hdr_restore_precision(VkCommandBuffer cb, TexBackend *guest, bool *suspended) {
+    if (!hdr_precision_matches(guest)) return guest;
+    present_suspend(suspended);
     TexBackend *base = post_image(7, guest->width, guest->height);
     TexBackend *out = post_pq_image(12, guest->width, guest->height, true);
     vk_tex_transition(cb, guest, VK_IMAGE_LAYOUT_GENERAL);
@@ -396,11 +461,10 @@ static TexBackend *hdr_restore_precision(VkCommandBuffer cb, TexBackend *guest) 
     const float pc[8] = {0};
     post_pass(cb, "hdr_restore.frag", views, 3, out, pc, false);
     post_barrier(cb);
-    vk_frame_resume();
     return out;
 }
 
-static TexBackend *hdr_ui_composite(VkCommandBuffer cb, TexBackend *final_image, TexBackend *scene) {
+static TexBackend *hdr_ui_composite(VkCommandBuffer cb, TexBackend *final_image, TexBackend *scene, bool *suspended) {
     if (!hdr_ui_base_valid || hdr_ui_base_frame != renderer_present_count() || !final_image) {
         hdr_ui_base_valid = false;
         return NULL;
@@ -420,9 +484,7 @@ static TexBackend *hdr_ui_composite(VkCommandBuffer cb, TexBackend *final_image,
     if (g_settings.hdr_ui_nits == 203 && g_settings.hdr_gamma_percent == 100) { hdr_ui_base_valid = false; return NULL; }
     // The swapchain rendering instance is active here. The compositor needs
     // its own rendering instance, just like the other offscreen post passes.
-    extern void vk_frame_suspend(void);
-    extern void vk_frame_resume(void);
-    vk_frame_suspend();
+    present_suspend(suspended);
     TexBackend *base = post_image(7, final_image->width, final_image->height);
     TexBackend *out = post_pq_image(8, final_image->width, final_image->height, vk_hdr_precision_supported());
     vk_tex_transition(cb, final_image, VK_IMAGE_LAYOUT_GENERAL);
@@ -432,7 +494,6 @@ static TexBackend *hdr_ui_composite(VkCommandBuffer cb, TexBackend *final_image,
     float pc[8] = {(float)g_settings.hdr_ui_nits, g_settings.hdr_gamma_percent / 100.0f};
     post_pass(cb, "hdr_ui.frag", srcs, 3, out, pc, false);
     post_barrier(cb);  // scene_test presents this result directly, without post_process's trailing barrier
-    vk_frame_resume();
     hdr_ui_base_valid = false;
     static int last_ui_nits = -1;
     if (last_ui_nits != g_settings.hdr_ui_nits) {
@@ -543,11 +604,11 @@ bool vk_hdr_layer_ready(TexBackend *src) {
 
 static void hdr_clear_layer(VkCommandBuffer cb, TexBackend *layer) {
     vk_tex_transition(cb, layer, VK_IMAGE_LAYOUT_GENERAL);
-    vk_full_barrier(cb);
+    hdr_pre_transfer_barrier(cb);
     VkClearColorValue transparent = {0};
     VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     vkCmdClearColorImage(cb, layer->image, VK_IMAGE_LAYOUT_GENERAL, &transparent, 1, &range);
-    vk_full_barrier(cb);
+    hdr_post_transfer_barrier(cb);
 }
 
 static TexBackend *hdr_chance_layer(TexBackend *scene) {
@@ -567,10 +628,14 @@ TexBackend *vk_hdr_chance_begin(VkCommandBuffer cb, TexBackend *scene) {
 }
 
 bool vk_hdr_float_hud_supported(void) {
-    if (!vk_hdr_precision_supported()) return false;
-    VkFormatProperties fp16;
-    vkGetPhysicalDeviceFormatProperties(g_vk.phys, VK_FORMAT_R16G16B16A16_SFLOAT, &fp16);
-    return (fp16.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0;
+    static int supported = -1;
+    if (supported < 0) {
+        if (!vk_hdr_precision_supported()) { supported = 0; return false; }
+        VkFormatProperties fp16;
+        vkGetPhysicalDeviceFormatProperties(g_vk.phys, VK_FORMAT_R16G16B16A16_SFLOAT, &fp16);
+        supported = (fp16.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0;
+    }
+    return supported != 0;
 }
 
 void vk_hdr_layer_begin(VkCommandBuffer cb, TexBackend *src, bool tip) {
@@ -652,7 +717,8 @@ void vk_hdr_resolve_system_field(VkCommandBuffer cb, TexBackend *scene,
     hdr_system_faded_amount = blur_opacity;
 }
 
-static TexBackend *hdr_tip_composite(VkCommandBuffer cb, TexBackend *guest, TexBackend *scene, bool pq_background) {
+static TexBackend *hdr_tip_composite(VkCommandBuffer cb, TexBackend *guest, TexBackend *scene, bool pq_background,
+                                     bool restore_precision, bool *suspended) {
     TexBackend *layer = vk_hdr_hud_layer(guest);
     if (!layer || !g_vk.hdr_output) return NULL;
     uint64_t frame = renderer_present_count();
@@ -685,21 +751,22 @@ static TexBackend *hdr_tip_composite(VkCommandBuffer cb, TexBackend *guest, TexB
         hdr_field_hud_slot = hdr_hud_slot;
         hdr_field_hud_frame = frame;
     }
-    extern void vk_frame_suspend(void);
-    extern void vk_frame_resume(void);
-    vk_frame_suspend();
+    present_suspend(suspended);
     TexBackend *out = post_pq_image(8, scene->width, scene->height, vk_hdr_precision_supported());
     vk_tex_transition(cb, scene, VK_IMAGE_LAYOUT_GENERAL);
     TexBackend *glow = hdr_chance_layer(guest);
     if (field && mask) vk_tex_transition(cb, mask, VK_IMAGE_LAYOUT_GENERAL);
-    VkImageView srcs[5] = {post_view(scene), post_view(layer), post_view(glow ? glow : layer),
-                          post_view(field ? field : layer), post_view(field && mask ? mask : layer)};
+    TexBackend *base = restore_precision ? post_image(7, guest->width, guest->height) : layer;
+    TexBackend *precise = restore_precision ? hdr_precise_scene : layer;
+    VkImageView srcs[7] = {post_view(scene), post_view(layer), post_view(glow ? glow : layer),
+                           post_view(field ? field : layer), post_view(field && mask ? mask : layer),
+                           post_view(base), post_view(precise)};
     float pc[8] = {(float)g_settings.hdr_ui_nits, glow ? 1.0f : 0.0f,
                    pq_background ? 0.0f : (float)g_settings.hdr_paper_white_nits,
-                   g_settings.hdr_gamma_percent / 100.0f, field_weight, field ? 1.0f : 0.0f, resolved_field ? 1.0f : 0.0f};
-    post_pass(cb, "hdr_tip.frag", srcs, 5, out, pc, false);
+                   g_settings.hdr_gamma_percent / 100.0f, field_weight, field ? 1.0f : 0.0f,
+                   resolved_field ? 1.0f : 0.0f, restore_precision ? 1.0f : 0.0f};
+    post_pass(cb, "hdr_tip.frag", srcs, 7, out, pc, false);
     post_barrier(cb);
-    vk_frame_resume();
     return out;
 }
 
@@ -707,9 +774,11 @@ static TexBackend *hdr_tip_composite(VkCommandBuffer cb, TexBackend *guest, TexB
 // reconstruction size. The present draw scales its crop into the viewport.
 static VkImageView fg_scene;  // [XCDE] this frame's upscaled scene before the HUD composite (frame generation's HUD-less copy)
 float vk_frame_clear[4];       // (device.c: the window image's clear colour this frame)
-static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, double oh_d, bool fixed_fsr, bool pq) {
+static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, double oh_d, bool fixed_fsr, bool pq,
+                                bool *suspended, bool *pre_dithered) {
     VkImageView v = raw_view(b);
     fg_scene = VK_NULL_HANDLE;
+    if (pre_dithered) *pre_dithered = false;
     bool smaa = g_settings.antialias == AA_SMAA;
     uint32_t ow = (uint32_t)lround(ow_d), oh = (uint32_t)lround(oh_d);
     if (ow > 16384) ow = 16384;
@@ -725,8 +794,6 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
     // SMAA at the render resolution under FSR 1), so a tester can A/B without rebuilding.
     static int smaa_after = -1;
     if (smaa_after < 0) { const char *e = getenv("XCDE_SMAA_AFTER_UPSCALE"); smaa_after = e ? atoi(e) != 0 : 1; }
-    extern void vk_frame_suspend(void);
-    extern void vk_frame_resume(void);
     if (tmp_on) {  // [XCDE] FSR 3 / DLSS (temporal.c); without this frame's camera: FSR 1 as the upscaler
         const TmpCamera *tmp_cam = NULL;
         uint64_t tmp_frame = ~0ull;
@@ -735,7 +802,7 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
         bool tmp_dm1 = true;
         vk_tmp_frame_state(&tmp_cam, &tmp_frame, &tmp_depth, &tmp_jit, &tmp_dm1);
         bool cam = tmp_cam->ok && tmp_frame == renderer_present_count() && tmp_depth;
-        vk_frame_suspend();
+        present_suspend(suspended);
         vk_tex_transition(cb, b, VK_IMAGE_LAYOUT_GENERAL);
         if (cam && tmp_depth) vk_tex_transition(cb, tmp_depth, VK_IMAGE_LAYOUT_GENERAL);
         VkImageView t = tmp_upscale(cb, b, v, cam ? tmp_depth : NULL, cam ? tmp_cam : NULL, tmp_jit, tmp_dm1, ow, oh, pq);
@@ -744,27 +811,32 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
         bool fuse_srgb = false;
         bool need_srgb = t && (pq || tmp_uses_linear_fp16());
         fuse_srgb = need_srgb && scene && !tmp_fg_hudless_target();
+        bool pq_out = pq && vk_hdr_precision_supported();
+        bool pq_dither_out = pq_out && post_pq_output_format() == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && !(smaa && smaa_after);
         if (need_srgb && !fuse_srgb) {  // [XCDE] linear -> sRGB
             vk_gp_mark(cb, "post: tmp_srgb %ux%u", ow, oh);
-            TexBackend *encoded = post_pq_image(6, ow, oh, pq && vk_hdr_precision_supported());
-            float pe[8] = {1.0f / ow, 1.0f / oh, pq ? 1.0f : 0.0f};
+            TexBackend *encoded = post_pq_out_image(6, ow, oh, pq_out);
+            bool dither = pq_dither_out && !scene;
+            float pe[8] = {1.0f / ow, 1.0f / oh, pq ? (dither ? 2.0f : 1.0f) : 0.0f};
             post_pass(cb, "tmp_srgb.frag", &t, 1, encoded, pe, false);
             t = post_view(encoded);
+            if (dither && pre_dithered) *pre_dithered = true;
         }
         if (scene) {  // [XCDE] T213: the upscaled scene + what the HUD passes added (render size, bilinear)
             vk_gp_mark(cb, "post: tmp_hud %ux%u", ow, oh);
             fg_scene = t;
-            TexBackend *hud = post_pq_image(5, ow, oh, pq && vk_hdr_precision_supported());
+            TexBackend *hud = post_pq_out_image(5, ow, oh, pq_out);
             // [XCDE] GitHub #103: b.x = XCDE_TMP_HUD_OLD (tmp_hud.frag: the composite before #103)
             static int hud_old = -1;
             if (hud_old < 0) { const char *e = getenv("XCDE_TMP_HUD_OLD"); hud_old = e && *e && *e != '0'; }
-            float ph[8] = {1.0f / ow, 1.0f / oh, 1.0f / b->width, 1.0f / b->height, (float)hud_old, fuse_srgb ? (pq ? 2.0f : 1.0f) : 0.0f};
+            float ph[8] = {1.0f / ow, 1.0f / oh, 1.0f / b->width, 1.0f / b->height, (float)hud_old,
+                           fuse_srgb ? (pq ? 2.0f : 1.0f) : 0.0f, pq_dither_out ? 1.0f : 0.0f};
             VkImageView hi[3] = {t, v, scene};
             post_pass(cb, "tmp_hud.frag", hi, 3, hud, ph, false);
             t = post_view(hud);
+            if (pq_dither_out && pre_dithered) *pre_dithered = true;
         }
         if ((need_srgb && !fuse_srgb) || scene) post_barrier(cb);
-        vk_frame_resume();
         // [XCDE] v12 #29: the SMAA runs AFTER the upscaler (with FSR 3 / DLSS the early return made the SMAA block dead
         // code: toggling it changed nothing). The upscaled view is kept and the SMAA blends it at the output size.
         // fg_scene was taken before the HUD composite and is untouched: frame generation keeps drawing the scaled
@@ -783,27 +855,26 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
     bool down = !tmp_on && !fsr && (b->width > ow + 1 || b->height > oh + 1);
     if (!smaa && !fsr && !down) {
         if (b->cur_layout != VK_IMAGE_LAYOUT_GENERAL) {
-            vk_frame_suspend();
+            present_suspend(suspended);
             vk_tex_transition(cb, b, VK_IMAGE_LAYOUT_GENERAL);
-            vk_frame_resume();
         }
         return v;
     }
-    vk_frame_suspend();
+    present_suspend(suspended);
     vk_tex_transition(cb, b, VK_IMAGE_LAYOUT_GENERAL);
     if (down) {  // [XCDE] SSAA / supersampled downsample: separable Lanczos-2 with anti-ringing
         uint32_t cw = b->width, ch = b->height;
         bool hpq = pq && vk_hdr_precision_supported();
         vk_gp_mark(cb, "post: ssaa_down %ux%u -> %ux%u", cw, ch, ow, oh);
         if (cw > ow + 1) {
-            TexBackend *h = post_pq_image(3, ow, ch, hpq);
+            TexBackend *h = post_pq_out_image(3, ow, ch, hpq);
             float ph[8] = {1.0f, 0.0f, (float)cw / (float)ow, 0.0f, (float)cw, (float)ch, (float)ow, (float)ch};
             post_pass(cb, "ssaa_down.frag", &v, 1, h, ph, false);
             v = post_view(h);
             cw = ow;
         }
         if (ch > oh + 1) {
-            TexBackend *vd = post_pq_image(4, cw, oh, hpq);
+            TexBackend *vd = post_pq_out_image(4, cw, oh, hpq);
             float pv[8] = {0.0f, 1.0f, (float)ch / (float)oh, 0.0f, (float)cw, (float)ch, (float)cw, (float)oh};
             post_pass(cb, "ssaa_down.frag", &v, 1, vd, pv, false);
             v = post_view(vd);
@@ -814,7 +885,7 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
     if (fsr) {
         vk_gp_mark(cb, "post: fsr1_easu %ux%u -> %ux%u", b->width, b->height, ow, oh);
         float iw = (float)b->width, ih = (float)b->height;
-        TexBackend *e = post_pq_image(3, ow, oh, pq && vk_hdr_precision_supported()), *r = post_pq_image(4, ow, oh, pq && vk_hdr_precision_supported());
+        TexBackend *e = post_pq_out_image(3, ow, oh, pq && vk_hdr_precision_supported()), *r = post_pq_out_image(4, ow, oh, pq && vk_hdr_precision_supported());
         float pe[8] = {iw / ow, ih / oh, 0.5f * iw / ow - 0.5f, 0.5f * ih / oh - 0.5f, iw, ih};
         VkImageView ei[3] = {v};
         post_pass(cb, "easu.frag", ei, 1, e, pe, false);
@@ -838,7 +909,7 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
         float w = (float)sw, h = (float)sh;
         float m[8] = {1.0f / w, 1.0f / h, w, h};
         TexBackend *edges = post_image(0, sw, sh), *weights = post_image(1, sw, sh);
-        TexBackend *out = post_pq_image(2, sw, sh, pq && vk_hdr_precision_supported());
+        TexBackend *out = post_pq_out_image(2, sw, sh, pq && vk_hdr_precision_supported());
         VkImageView in[3] = {v};
         post_pass(cb, "smaa_edge.frag", in, 1, edges, m, true);
         VkImageView wi[3] = {post_view(edges), smaa_lut(0), smaa_lut(1)};
@@ -848,7 +919,6 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
         v = post_view(out);
     }
     post_barrier(cb);
-    vk_frame_resume();
     {
         static uint32_t piw, pih, pow_, poh;
         static int psm = -1, pfs = -1, pdn = -1, pup = -1;
@@ -943,13 +1013,14 @@ void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, floa
     bool split_frontend = false;
     bool frontend = g_vk.hdr_output && !scene_test && !movie &&
                     hdr_frontend_frame == renderer_present_count() && hdr_frontend_image == b->image;
+    bool frame_suspended = false;
     if (scene_test && !movie) {
-        TexBackend *scene = hdr_restore_precision(cb, b);
-        TexBackend *ui_adjusted = hdr_tip_composite(cb, b, scene, true);
-        if (!ui_adjusted) ui_adjusted = hdr_ui_composite(cb, b, scene);
-        b = ui_adjusted ? ui_adjusted : scene;
+        bool restore = hdr_precision_matches(b);
+        TexBackend *ui_adjusted = hdr_tip_composite(cb, b, b, true, restore, &frame_suspended);
+        if (!ui_adjusted) ui_adjusted = hdr_ui_composite(cb, b, restore ? hdr_precise_scene : b, &frame_suspended);
+        b = ui_adjusted ? ui_adjusted : restore ? hdr_restore_precision(cb, b, &frame_suspended) : b;
     } else if (g_vk.hdr_output && !movie && vk_hdr_frontend_backdrop(b)) {
-        TexBackend *composite = hdr_tip_composite(cb, b, b, false);
+        TexBackend *composite = hdr_tip_composite(cb, b, b, false, false, &frame_suspended);
         if (composite) {
             b = composite;
             scene_test = split_frontend = true;
@@ -977,17 +1048,17 @@ void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, floa
 
     double ow = fsr_w ? fsr_w : (pv[6] > 0 ? vw / pv[6] : vw);
     double oh = fsr_h ? fsr_h : (pv[7] > 0 ? vh / pv[7] : vh);
-    VkImageView src = post_process(cb, b, ow, oh, fsr_w != 0, scene_test);
+    bool pre_dithered = false;
+    VkImageView src = post_process(cb, b, ow, oh, fsr_w != 0, scene_test, &frame_suspended, &pre_dithered);
+    if (scene_test && pre_dithered) sdr_map[1] = 0.0f;
     vk_gp_mark(cb, "post: present %ux%u", g_vk.sc_extent.width, g_vk.sc_extent.height);
     VkPipeline p = present_pipeline(g_vk.sc_format, g_vk.hdr_output, scene_test);
     {   // [XCDE] FSR 3 frame generation: the same frame without the HUD, drawn the same way (temporal_fg.inc). Without a
         // HUD-less scene this frame (menus, no snapshot) the full image: no HUD is told apart, as before.
         extern VkImageView tmp_fg_hudless_target(void);
-        extern void vk_frame_suspend(void);
-        extern void vk_frame_resume(void);
         VkImageView hl = tmp_fg_hudless_target();
         if (hl) {
-            vk_frame_suspend();
+            present_suspend(&frame_suspended);
             VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = hl, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
                                             .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
                                             .clearValue.color.float32 = {vk_frame_clear[0], vk_frame_clear[1], vk_frame_clear[2], vk_frame_clear[3]}};
@@ -1006,9 +1077,9 @@ void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, floa
             vkCmdDraw(cb, 3, 1, 0, 0);
             vkCmdEndRendering(cb);
             post_barrier(cb);
-            vk_frame_resume();
         }
     }
+    present_resume(&frame_suspended);
     rp_scene_pq = scene_test;
     memcpy(rp_sdr_map, sdr_map, sizeof rp_sdr_map);
     rp_src = src;

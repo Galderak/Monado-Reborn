@@ -65,6 +65,13 @@ static inline bool xcde_gpu_probe(VkPhysicalDevice pd, VkSurfaceKHR surface, uin
     }
     free(q);
     if (out->qfam == UINT32_MAX) GPU_REJECT("No graphics+compute+present queue");
+    VkPhysicalDeviceMemoryProperties memory;
+    vkGetPhysicalDeviceMemoryProperties(pd, &memory);
+    for (uint32_t i = 0; i < memory.memoryHeapCount; ++i) {
+        VkMemoryHeap heap = memory.memoryHeaps[i];
+        if ((heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && (heap.size >> 20) > out->info.vram_mb)
+            out->info.vram_mb = (uint32_t)(heap.size >> 20);
+    }
     out->info.usable = true;
     snprintf(out->info.reason, sizeof out->info.reason, "%s", legacy ? "Vulkan 1.2 + KHR" : "Vulkan 1.3 core");
     return true;

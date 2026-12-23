@@ -29,6 +29,7 @@
 
 extern "C" {
 #include "../nvn/vulkan/vk.h"
+#include "../nvn/vulkan/fsr4.h"
 #include "../settings.h"
 #include "../display_pick.h"  // [XCDE] Display / Monitor by name
 #include "../upscaler_policy.h"
@@ -42,6 +43,7 @@ extern "C" {
 #include "../services/voice_subtitles.h"
 #include "../hle/textswap.h"  // [XCDE] live text-language swap
 float vk_subtitle_portrait_opacity(void);
+int xcde_save_history_row(void);
 const char *vk_subtitle_plate_caption(unsigned row);
 float vk_subtitle_hud_scale(void);
 int party_subtitle_speaker_slot(const char *caption);
@@ -605,9 +607,11 @@ static void hotkey_combo(const char *label, int *scancode, int fallback, bool al
         for (int i = allow_none ? 0 : 1; i < XCDE_HOTKEY_COUNT; i++) {
             const char *txt = i == 0 ? (T("None")) : xcde_hotkey_choices[i].label;
             bool sel = (*scancode == xcde_hotkey_choices[i].scancode);
-            const int *const all[] = {&g_settings.hotkey_menu, &g_settings.hotkey_party, &g_settings.hotkey_screenshot,
+            const int *const all[] = {&g_settings.hotkey_menu, &g_settings.hotkey_party, &g_settings.hotkey_screenshot, &g_settings.hotkey_quick_save,
                                       &g_settings.hotkey_hud_config, &g_settings.hotkey_hud, &g_settings.hotkey_textswap};
-            ImGui::BeginDisabled(xcde_hotkey_taken(xcde_hotkey_choices[i].scancode, scancode, all, 6));
+            const int key = xcde_hotkey_choices[i].scancode;
+            ImGui::BeginDisabled(xcde_hotkey_taken(key, scancode, all, IM_ARRAYSIZE(all)) ||
+                (scancode == &g_settings.hotkey_quick_save && (input_key_bound(key) || (key >= XCDE_KEY_F9 && key <= XCDE_KEY_F12))));
             if (ImGui::Selectable(txt, sel)) *scancode = xcde_hotkey_choices[i].scancode;
             ImGui::EndDisabled();
             if (sel) ImGui::SetItemDefaultFocus();
@@ -1098,13 +1102,35 @@ static void ui(void) {
                 const char *tone_mappers[] = {"Neutwo", "PsychoV35"};
                 overlay_choices(T("HDR tone mapper"),
                              &g_settings.hdr_tonemapper, tone_mappers, IM_ARRAYSIZE(tone_mappers));
+                HdrGrading &grade = g_settings.hdr_grading;
+                const char *display_modes[] = {T("Custom"), "sRGB", "2.2", "BT.1886"};
+                overlay_choices(T("Scene gamma"), &grade.display_gamma, display_modes, IM_ARRAYSIZE(display_modes));
                 float gamma = g_settings.hdr_gamma_percent / 100.0f;
-                if (overlay_slider(T("HDR gamma"), &gamma, 0.50f, 2.00f,
+                if (overlay_slider(grade.display_gamma ? T("UI gamma") : T("HDR gamma"), &gamma, 0.50f, 2.00f,
                                        "%.2f", ImGuiSliderFlags_AlwaysClamp))
                     g_settings.hdr_gamma_percent = (int)lroundf(gamma * 100.0f);
-                ImGui::SetItemTooltip("%s", T("Above 1.00 darkens HDR scene and UI midtones. Black and reference whites are preserved."));
+                if (!grade.display_gamma) ImGui::SetItemTooltip("%s", T("Above 1.00 darkens HDR scene and UI midtones. Black and reference whites are preserved."));
+                overlay_slider(T("Highlight hue correction"),
+                                 &g_settings.hdr_hue_percent, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+                ImGui::SetItemTooltip("%s", T("Shifts bright colors toward their SDR hue. Compare 0% and 100% on orange flames or blue glows. White stays white."));
+                overlay_slider(T("Highlight desaturation"),
+                                 &g_settings.hdr_blowout_percent, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+                ImGui::SetItemTooltip("%s", T("Fades bright colors toward white where the SDR image loses color."));
+                const char *saturation_modes[] = {"RGB", "OKLab"};
+                overlay_choices(T("Saturation mode"), &grade.perceptual, saturation_modes, IM_ARRAYSIZE(saturation_modes));
                 overlay_slider(T("HDR saturation"),
                                  &g_settings.hdr_saturation_percent, 0, 200, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+                auto grade_slider = [](const char *name, int &value, int low, int high) {
+                    overlay_slider(name, &value, low, high, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+                };
+                grade_slider(T("Highlight saturation"), grade.highlight_saturation, 0, 200);
+                grade_slider(T("Exposure"), grade.exposure, 0, 200);
+                grade_slider(T("Highlights"), grade.highlights, 25, 175);
+                grade_slider(T("Shadow brightness"), grade.shadows, 25, 175);
+                grade_slider(T("Contrast"), grade.contrast, 50, 150);
+                grade_slider(T("Glare compensation"), grade.flare, 0, 100);
+                grade_slider(T("LUT strength"), grade.lut, 0, 100);
+                grade_slider(T("Bloom intensity"), grade.bloom, 0, 100);
                 if (overlay_slider(T("Maximum brightness"),
                                      &g_settings.hdr_peak_nits, 400, 4000, "%d nits", 0)) {
                     if (g_settings.hdr_peak_nits < g_settings.hdr_paper_white_nits)
@@ -1138,22 +1164,32 @@ static void ui(void) {
             char auto_preview[96];  // [XCDE] runtime/upscaler_policy.h: what Automatic picked on this GPU
             snprintf(auto_preview, sizeof auto_preview, T("Automatic (%s)"),
                      xcde_upscaler_name(g_upscaler_auto_choice));
-            const char *preview = g_settings.upscaler_auto ? auto_preview : T(ups[ui_]);
+            const char *preview = g_settings.fsr4_on_restart ? T("FSR 4 Lite (restart)") :
+                                  g_settings.upscaler_auto ? auto_preview : T(ups[ui_]);
             if (overlay_field_combo(T("Upscaling / anti-aliasing"), preview)) {
-                if (ImGui::Selectable(T("Automatic (restart)"), g_settings.upscaler_auto)) {
+                if (ImGui::Selectable(T("Automatic (restart)"), !g_settings.fsr4_on_restart && g_settings.upscaler_auto)) {
+                    g_settings.fsr4_on_restart = false;
                     g_settings.upscaler_auto = true;
                     g_settings.upscaler = g_upscaler_auto_choice;
                 }
                 for (int i = 0; i < nups; ++i) {
-                    bool unavailable = i == 3 && !dlss_available();
+                    bool restart = upv[i] == UPSCALE_FSR4_LITE && g_vk.fsr4_deferred;
+                    bool unavailable = (upv[i] == UPSCALE_DLSS && !dlss_available()) ||
+                                       (upv[i] == UPSCALE_FSR4_LITE && !restart && !fsr4_available());
                     ImGui::BeginDisabled(unavailable);
-                    if (ImGui::Selectable(T(ups[i]), !g_settings.upscaler_auto && ui_ == i)) { g_settings.upscaler_auto = false; g_settings.upscaler = upv[i]; }
+                    bool selected = g_settings.fsr4_on_restart ? restart : !g_settings.upscaler_auto && ui_ == i;
+                    if (ImGui::Selectable(restart ? T("FSR 4 Lite (restart)") : T(ups[i]), selected)) {
+                        g_settings.fsr4_on_restart = restart;
+                        if (!restart) { g_settings.upscaler_auto = false; g_settings.upscaler = upv[i]; }
+                    }
                     ImGui::EndDisabled();
                     if (unavailable && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_ForTooltip))
-                        ImGui::SetTooltip("%s", dlss_status());
+                        ImGui::SetTooltip("%s", i == 3 ? dlss_status() : T("Unavailable on the selected GPU / driver."));
                 }
                 ImGui::EndCombo();
             }
+            if (g_settings.fsr4_on_restart)
+                ImGui::TextWrapped("%s", T("Save settings and restart to try FSR 4 Lite. The current upscaler stays active until then."));
             if (g_settings.upscaler == UPSCALE_FSR1 || g_settings.upscaler == UPSCALE_FSR3 || g_settings.upscaler == UPSCALE_FSR4_LITE) {  // [XCDE] RCAS strength, live
                 float sharp = xcde_sharpness(&g_settings);
                 if (overlay_slider(T("Sharpening (RCAS)"), &sharp, 0.0f, 1.0f, "%.2f", 0))
@@ -1298,6 +1334,7 @@ static void ui(void) {
                     g_settings.ui_scale = ui_scale_percent(hs);
                 overlay_preview_zone = false;
                 ImGui::SetItemTooltip("%s", T("Shrinks the field and battle HUD towards its corners (minimap, party, arts palette, hints).\nMenus keep the game's own size. Applies at once."));
+                overlay_slider(T("Damage numbers"), &g_settings.damage_number_scale, UI_SCALE_MIN, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp);
                 if (overlay_button(T("Configure HUD scaling")))
                     hud_preview_begin();
                 overlay_preview_zone = true;
@@ -1321,6 +1358,7 @@ static void ui(void) {
             overlay_slider(T("Stick deadzone (%)"), &g_settings.stick_deadzone, 0, 30, "%d", 0);
             ImGui::SeparatorText(T("Exploration D-pad Shortcuts"));
             {
+                overlay_checkbox(T("Swap Auto-Run and Quest Log"), &g_settings.swap_autorun_quest_log);
                 const char *dp_labels[XCDE_DPAD_ACTION_COUNT];
                 for (int i = 0; i < XCDE_DPAD_ACTION_COUNT; i++) dp_labels[i] = xcde_ui_text(lang, xcde_dpad_action_label(i));
                 g_settings.dpad_left_action = xcde_dpad_action_valid(g_settings.dpad_left_action);
@@ -1344,6 +1382,8 @@ static void ui(void) {
             hotkey_combo(T("Overlay menu key"), &g_settings.hotkey_menu, XCDE_KEY_F1, false, lang);
             overlay_checkbox(T("Open overlay with Start + Select"), &g_settings.menu_pad_combo);
             hotkey_combo(T("Party switch key"), &g_settings.hotkey_party, XCDE_KEY_F2, true, lang);
+            hotkey_combo(T("Quick save key"), &g_settings.hotkey_quick_save, XCDE_KEY_NONE, true, lang);
+            overlay_checkbox(T("Quick save with L2 + R2"), &g_settings.quick_save_triggers);
             hotkey_combo(T("Screenshot key"), &g_settings.hotkey_screenshot, XCDE_KEY_F12, true, lang);
             hotkey_combo(T("HUD Scaling menu key"), &g_settings.hotkey_hud_config, XCDE_KEY_F3, true, lang);
             hotkey_combo(T("Hide HUD"), &g_settings.hotkey_hud, XCDE_KEY_F4, true, lang);
@@ -1389,6 +1429,19 @@ static void ui(void) {
         }
         if (show_section(5)) {
             const int lang = g_settings.ui_lang;
+            ImGui::SeparatorText(T("Save"));
+            bool timed = g_settings.monado_autosave, deletion = g_settings.manual_save_delete;
+            int minutes = g_settings.monado_autosave_minutes;
+            if (overlay_checkbox(T("Monado autosave"), &timed))
+                __atomic_store_n(&g_settings.monado_autosave, timed, __ATOMIC_RELAXED);
+            if (timed && overlay_slider(T("Autosave interval"), &minutes, 1, 60, "%d min", ImGuiSliderFlags_AlwaysClamp))
+                __atomic_store_n(&g_settings.monado_autosave_minutes, minutes, __ATOMIC_RELAXED);
+            int count = g_settings.monado_autosave_count;
+            if ((timed || g_settings.hotkey_quick_save || g_settings.quick_save_triggers) &&
+                overlay_slider(T("Autosaves to keep"), &count, 1, int(MONADO_AUTOSAVE_MAX), "%d", ImGuiSliderFlags_AlwaysClamp))
+                __atomic_store_n(&g_settings.monado_autosave_count, count, __ATOMIC_RELAXED);
+            if (overlay_checkbox(T("Allow manual save deletion"), &deletion))
+                __atomic_store_n(&g_settings.manual_save_delete, deletion, __ATOMIC_RELAXED);
             ImGui::SeparatorText(T("Exploration"));
             if (monado_qol_controls(&g_settings, lang)) xcde_cheats_publish(&g_settings);  // [XCDE] Quality of life: own toggles, not gated by the cheats master switch
             // [XCDE] GH-379: Overflow Inventory Stash viewer & management
@@ -1551,6 +1604,11 @@ static void ui(void) {
             int occl = g_settings.occlusion == OCCL_OFF ? 1 : g_settings.occlusion == OCCL_ON ? 2 : 0;
             if (overlay_choices(T("Occlusion culling (after a restart)"), &occl, TL(occl_modes, 3).p, 3))
                 g_settings.occlusion = occl == 1 ? OCCL_OFF : occl == 2 ? OCCL_ON : OCCL_AUTO;
+            // [XCDE] Edge-aware hardware VRS on deferred lighting (VK_KHR_fragment_shading_rate, live).
+            static const char *vrs_modes[] = {"Off", "Quality", "Balanced"};
+            int vrs = g_settings.gpu_vrs == GPU_VRS_BALANCED ? 2 : g_settings.gpu_vrs == GPU_VRS_QUALITY ? 1 : 0;
+            if (overlay_choices(T("Variable rate shading"), &vrs, TL(vrs_modes, 3).p, 3))
+                g_settings.gpu_vrs = vrs == 2 ? GPU_VRS_BALANCED : vrs == 1 ? GPU_VRS_QUALITY : GPU_VRS_OFF;
             overlay_checkbox(T("Vulkan memory budget"), &g_settings.gpu_memory_budget);
             ImGui::TextDisabled(T("These changes require restarting the game."));
             if (!skinned) ImGui::EndTabItem();
@@ -2072,6 +2130,26 @@ static void draw_voice_subtitles(const char *const *text, const float *opacity, 
     }
 }
 
+static void draw_save_history_arrows(ImVec2 logical, int row, uint64_t now) {
+    const OverlaySprite &sprite = overlay_art[SaveHistoryArrow];
+    if (!sprite.width || !sprite.height) return;
+    // common_cursor_arrow's sel_loop spans frames 16..31 at 24 Hz, moving
+    // ten pixels outward and back. Mirror the same texture on the left.
+    // Sample between keys on every present. The last and first keys both
+    // sit at rest, so hold the inner position across the loop boundary.
+    const float frame = float(fmod(double(now) * 24.0 / 1e9, 16.0));
+    const float travel = frame <= 8.f ? frame / 8.f : fmaxf(0.f, (15.f - frame) / 7.f);
+    const float gap = 14.f + 10.f * travel;
+    const float cx = logical.x * .5f - 3.f;
+    const float cy = logical.y * .5f - 208.5f + row * 142.f;
+    const float x = 446.f + gap;
+    ImDrawList *draw = ImGui::GetBackgroundDrawList();
+    draw->AddImage(ImGui::GetIO().Fonts->TexID, ImVec2(cx - x - 48, cy - 16), ImVec2(cx - x, cy + 16),
+                   ImVec2(sprite.max.x, sprite.min.y), ImVec2(sprite.min.x, sprite.max.y),
+                   IM_COL32_A_MASK | overlay_sprite_rgb);
+    overlay_image(draw, SaveHistoryArrow, cx + x, cy - 16, 48, 32);
+}
+
 extern "C" void menu_render(void *cmd, uint32_t w, uint32_t h) {
     static ImGuiContext *ctx;
     static float font_h;
@@ -2117,7 +2195,8 @@ extern "C" void menu_render(void *cmd, uint32_t w, uint32_t h) {
         voice_opacity[voice_count++] = voice_opacity[i];
     }
     const bool show_voice = voice_count > 0;
-    if (!open_ && !show_counter && hint_done && !show_toast && !show_voice) { perf_overlay_draw(false, 1, w, h, w, h); return; }  // (stops its GPU timing / sampling)
+    const int history_row = open_ ? -1 : xcde_save_history_row();
+    if (!open_ && !show_counter && hint_done && !show_toast && !show_voice && history_row < 0) { perf_overlay_draw(false, 1, w, h, w, h); return; }  // (stops its GPU timing / sampling)
     if (!ctx) {
         ctx = ImGui::CreateContext();
         ImGui::SetCurrentContext(ctx);
@@ -2222,6 +2301,7 @@ extern "C" void menu_render(void *cmd, uint32_t w, uint32_t h) {
     perf_overlay_draw(counter_visible, font_h / 16.0f, logical.x, logical.y, w, h);  // [XCDE] GitHub #39: simple / detailed (perf_overlay.h)
     if (!hint_done && !open_ && !show_toast) launch_hint(font_h / 16.0f, now);
     if (show_toast) draw_toast(font_h / 16.0f, now);
+    if (history_row >= 0) draw_save_history_arrows(logical, history_row, now);
     if (show_voice) draw_voice_subtitles(voice_text, voice_opacity, voice_count, logical);
     ImGui::Render();
     ImDrawData *draw_data = ImGui::GetDrawData();

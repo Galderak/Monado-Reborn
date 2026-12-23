@@ -47,9 +47,11 @@ class AppRunModes(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_apprun(self, *args):
+    def run_apprun(self, *args, recomplauncher=False):
         env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': self.tmp.name,
                'MONADO_DATA_ROOT': str(self.appdir)}
+        if recomplauncher:
+            env['RECOMPLAUNCHER'] = '1'
         done = subprocess.run(['sh', str(self.appdir / 'AppRun'), *args], env=env, text=True, capture_output=True)
         return done.returncode, done.stdout.splitlines()
 
@@ -57,6 +59,12 @@ class AppRunModes(unittest.TestCase):
         code, lines = self.run_apprun('--game', str(self.dump))
         self.assertEqual(code, 0)
         self.assertEqual(lines[:3], ['monado', 'arg --game', f'arg {self.dump.resolve()}'])
+
+    def test_recomplauncher_checks_textures_before_play(self):
+        code, lines = self.run_apprun('--game', str(self.dump), '--extra', recomplauncher=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(lines[:3], ['monado-launcher', 'arg --texture-preflight', f'arg {self.dump.resolve()}'])
+        self.assertEqual(lines[5:9], ['monado', 'arg --game', f'arg {self.dump.resolve()}', 'arg --extra'])
 
     def test_game_runs_in_the_data_folder(self):
         _, lines = self.run_apprun('--game', str(self.dump))

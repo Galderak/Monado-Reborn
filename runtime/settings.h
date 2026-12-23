@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include <string.h>
 #include "grass_lod.h"
+#include "hdr_grading.h"
+#include "autosave_history.h"
 #include "graphics_options.h"
 #include "fps_limiter.h"
 #include "audio_options.h"  // [XCDE] audio output channel mode (auto / stereo / 5.1)
@@ -61,6 +63,7 @@ enum { LANG_AUTO = 0, N_LANGUAGES = 14 };
 enum { GPU_PROFILE_AUTO = 0, GPU_PROFILE_COMPATIBILITY = 1 };
 enum { GPU_GPL_AUTO = -1, GPU_GPL_OFF = 0, GPU_GPL_ON = 1 };
 enum { OCCL_AUTO = -1, OCCL_OFF = 0, OCCL_ON = 1 };  // [XCDE] occlusion-culling override (see oq_enabled, exec.c)
+enum { GPU_VRS_OFF = 0, GPU_VRS_QUALITY = 1, GPU_VRS_BALANCED = 2 };  // [XCDE] optional edge-aware VRS on deferred lighting
 extern const char *const g_language_codes[N_LANGUAGES];  // what the game is told: "ja", "en-US", "es", ...
 extern const char *const g_language_names[N_LANGUAGES];  // for the menu ("Auto", "Japanese", ..., "Spanish")
 enum { FPS_OVERLAY_DETAILED = 0, FPS_OVERLAY_SIMPLE = 1 };  // [XCDE] GitHub #39
@@ -81,10 +84,13 @@ typedef struct {
     int hotkey_menu;     // [XCDE] overlay menu key (default XCDE_KEY_F1)
     bool menu_pad_combo; // [XCDE] Start + Select opens the overlay menu (default true)
     int hotkey_party;    // [XCDE] party switch key (default XCDE_KEY_F2)
+    int hotkey_quick_save;
+    bool quick_save_triggers;
     int hotkey_screenshot; // [XCDE] screenshot key (default XCDE_KEY_F12)
     int hotkey_hud_config; // [XCDE] HUD Scaling menu key (default XCDE_KEY_F3)
     int hotkey_hud;      // [XCDE] toggle field HUD visibility key (default XCDE_KEY_F4)
     int hotkey_textswap; // [XCDE] live text-language swap key (default XCDE_KEY_F6; runtime/hle/textswap.c)
+    bool swap_autorun_quest_log;
     int dpad_left_action;  // [XCDE] GitHub #375: XCDE_DPAD_ACTION_* for D-pad Left during exploration
     int dpad_right_action; // [XCDE] GitHub #375: XCDE_DPAD_ACTION_* for D-pad Right during exploration
     bool hide_hud;       // [XCDE] live runtime toggle (not saved): hide field/battle HUD for screenshots
@@ -96,6 +102,7 @@ typedef struct {
     int fps_overlay_style; // GitHub #39: FPS_OVERLAY_DETAILED (default) or FPS_OVERLAY_SIMPLE (xcde.ini fps_overlay_style)
     int fps_overlay_scale; // GitHub #147: overlay size in % (0 = 100; runtime/perf_overlay_opts.h)
     int fps_overlay_pos;   // GitHub #147: PERF_POS_* corner (xcde.ini fps_overlay_position)
+    bool fsr4_on_restart; // save the requested mode without disabling the active upscaler
     bool upscaler_auto;   // T257: by GPU (runtime/upscaler_policy.h): DLSS on RTX, FSR 4 on RDNA 2-4 / Arc, FSR 3 on iGPUs and low end
     int vulkan_api;       // T256: 0 automatic, 12/13/14 requested backend route (restart)
     int fps;  // [XCDE] frame rate target: 30 (the game's own), 60, 120, 144..., custom 15..1000, 0 = unlimited (runtime/hle/framepace.c)
@@ -104,7 +111,8 @@ typedef struct {
     float climb_speed;   // [XCDE] GitHub #402: ladder-climbing speed multiplier (1.0, 1.5, 2.0): runtime/hle/party.c
     bool run_speed_combat_default; // [XCDE] GitHub #365: keep default 1x movement speed during combat
     uint32_t hud_scale_disabled; // HUD scaling overrides relative to each group’s default.
-    bool hud_screen_edges; // Move side HUD groups to the screen edges on ultrawide (default: centered).
+    bool hud_screen_edges; // Move edge HUD groups to the screen edges on non-16:9 displays (default: centered).
+    int damage_number_scale;  // Percent of floating combat text size
     int ui_scale;        // [XCDE] GitHub #121: HUD size in % of the game's (50..100; xcde.ini ui_scale): runtime/ui_scale.h
     int language;        // LANG_AUTO or an index into g_language_codes: the game's text language
     int language2;       // LANG_AUTO or an index into g_language_codes: live-swap target (runtime/hle/textswap.c)
@@ -134,6 +142,7 @@ typedef struct {
     int gpu_profile;     // GPU_PROFILE_*; compatibility disables optional pipeline-library, host-import and frame-generation paths
     int gpu_gpl;         // GPU_GPL_*; explicit graphics-pipeline-library override, restart required
     int occlusion;       // OCCL_*; occlusion-culling override (restart): auto = on, GitHub #14
+    int gpu_vrs;         // GPU_VRS_*; optional edge-aware VRS on deferred lighting (live, 1080p+, requires VK_KHR_fragment_shading_rate)
     int grass_lod;       // [XCDE] GRASS_*: grass draw distance, applied on the next guest foliage pass (no restart)
     int environment_draw_distance;  // Percent. Published separately for the guest renderer.
     GraphicsOptions graphics;  // [XCDE] T-GRAPHICS-SCALABILITY: 0 = original everywhere; most apply live
@@ -147,7 +156,10 @@ typedef struct {
     int hdr_paper_white_nits;
     bool hdr_visions_paper_white;
     int hdr_saturation_percent;
+    int hdr_hue_percent;
+    int hdr_blowout_percent;
     int hdr_gamma_percent;
+    HdrGrading hdr_grading;
     // [XCDE] Optional gameplay cheats (ported from Monado II; runtime/cheats_options.h): each off by default, live from F1.
     bool cheats_enabled;  // [XCDE] master switch for every cheat below (xcde.ini cheats_enabled, off by default): off = no cheat is active, no F1 Cheats tab, launcher greys them out; the configured values are kept
     bool cheat_damage_dealt, cheat_damage_received, cheat_exp, cheat_ap, cheat_sp, cheat_gold, cheat_enemy_health, cheat_party_affinity;
@@ -173,11 +185,14 @@ typedef struct {
     bool suppress_loot_notifications; // [XCDE] GH-368: silently collect enemy chest drops without blocking popup (falls back when bag full)
     bool overflow_inventory_stash; // [XCDE] GH-379: store overflow crystals, gems, and equipment in a per-save stash with auto-refill
     bool quickstep_slot; // [XCDE] dedicated character-owned Quick Step gem slot (Monado II port, runtime/hle/quickstep_*.c), opt-in
-    bool save_slots_99;  // [XCDE] 99 manual save slots (Monado II port, runtime/hle/expanded_saves.c): false = the native three + autosave
+    bool monado_autosave, manual_save_delete;
+    int monado_autosave_minutes, monado_autosave_count;
+    bool save_slots_99;  // [XCDE] 99 manual save slots (Monado II port, runtime/hle/expanded_saves.c): false = three manual slots, both autosaves remain
     bool skip_launcher;  // [XCDE] Launch the game directly instead of the launcher (xcde.ini skip_launcher)
 } Settings;
 
 extern Settings g_settings;
+extern bool g_settings_first_run;  // [XCDE] true when xcde.ini did not exist at boot (first launch)
 // [XCDE] What "Automatic" resolved to on this GPU (runtime/upscaler_policy.h, set once the Vulkan device exists;
 // UPSCALE_FSR1 before). Re-reading xcde.ini (upscaler = auto) restores it instead of dropping back to FSR 1.
 extern int g_upscaler_auto_choice;

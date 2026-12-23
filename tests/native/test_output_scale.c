@@ -146,5 +146,12 @@ int main(void) {
         assert(f >= cases[c].lo - 1e-9 && f <= cases[c].hi + 1e-9);
         assert(late_s < 6.0);  // failed upward probes are rare and brief
     }
+    // Dynamic resolution with a temporal upscaler also snaps odd window aspects (e.g. 2354x1301 -> 1303x720) to the 8-pixel grid.
+    g_settings.res_mode = RES_DYNAMIC; g_settings.upscaler = UPSCALE_FSR3;
+    g_settings.dynamic_min_height = 540; g_settings.dynamic_max_height = 720;
+    output_scale(2354, 1301, true, 1.0, 4.0, &o);
+    assert(lround(1280 * o.sx) % 8 == 0 && lround(720 * o.sy) % 8 == 0);
+    g_settings.dynamic_min_height = 0; g_settings.dynamic_max_height = 0;
+
     puts("output scale: absolute limits, CPU bottleneck, profile switching, 1.5x, 48:9, fixed FSR targets, the 8-pixel grid and dynamic resolution passed"); return 0;
 }

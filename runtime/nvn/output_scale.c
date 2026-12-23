@@ -164,7 +164,8 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
     // the output and aspect stay the same. XCDE_BALANCED_GRID=0: unsnapped sizes.
     static int snap = -1;
     if (snap < 0) { const char *e = getenv("XCDE_BALANCED_GRID"); snap = !(e && *e == '0'); }
-    if (snap && apply_quality && g_settings.upscale_quality != UQ_NATIVE) {
+    bool dynamic_temporal = !ssaa && forced <= 0 && mode == RES_DYNAMIC && (fsr || g_settings.upscaler == UPSCALE_DLSS);
+    if (snap && ((apply_quality && g_settings.upscale_quality != UQ_NATIVE) || dynamic_temporal)) {
         double rw = fmax(8.0, round(g_base_w * sx / 8.0) * 8.0), rh = fmax(8.0, round(g_base_h * sy / 8.0) * 8.0);
         sx = rw / g_base_w; sy = rh / g_base_h;
     }

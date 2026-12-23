@@ -1,4 +1,5 @@
 import pathlib
+import re
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -24,13 +25,33 @@ class OptionsOverlayContracts(unittest.TestCase):
         self.assertIn("0x70002986c0: (0xd10103ff, _prefix('xcde_title_exit_move', True),", patches)
         self.assertIn("goto L_70003c49ac;", patches)
         title = read("runtime/hle/title_exit.c")
-        self.assertIn('"Monado Options"', title)
+        self.assertIn("xcde_exit_strings()", title)
+        self.assertIn("xcde_exit_strings()", system)
+        self.assertIn('"Monado Options"', read("runtime/hle/desktop_exit_caption.c"))
         self.assertIn("menu_open_request();", title)
         self.assertIn("xcde_title_exit_build_menu(", title)
         self.assertIn("void xcde_title_exit_select(Cpu *c)", title)
         self.assertIn("bool xcde_title_exit_move(Cpu *c)", title)
         self.assertIn('extern "C" void menu_open_request(void)', read("runtime/ui/menu_vk.cpp"))
         self.assertIn("void menu_open_request(void) {}", read("runtime/host/stubs.c"))
+
+    def test_russian_font_menu_glyphs(self):
+        # Latin slots from the reporter's mapping in issue #481.
+        glyphs = str.maketrans("CEINOPÀÁÇÚádhijklmnopqrstuvwxyz",
+                               "ВДЗМНОтухыяьабвгдеёжзийклмнопрс")
+        source = read("runtime/hle/desktop_exit_caption.c")
+        block = source.split("DesktopExitStrings russian_mod = {", 1)[1].split("};", 1)[0]
+        labels = {key: value.translate(glyphs) for key, value in
+                  re.findall(r'\.(\w+) = "([^"]+)"', block)}
+        self.assertEqual(labels, {
+            "row": "Выйти из игры",
+            "options_row": "Настройки Монадо",
+            "title": "Выйти из игры?",
+            "body": "Выйти из игры? Несохранённые данные будут потеряны.",
+            "help": "Выйти из игры. Несохранённые данные будут потеряны.",
+            "options_help": "Открыть настройки Монадо.",
+            "confirm": "Выйти",
+        })
 
     def test_visual_settings_preview_the_scene(self):
         menu = read("runtime/ui/menu_vk.cpp")

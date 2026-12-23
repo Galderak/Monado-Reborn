@@ -20,9 +20,9 @@ int xcde_graphics_shadow_filter(void) {
 // the fields our previous overlay actually changed, before native camera setup.
 // A new native copy supersedes that saved state. This makes On/Off -> Original
 // reversible while preserving camera restrictions and authored/mod values.
-// (0x111 is the game's temporal AA flag; 0x394..0x39c, 0x36c..0x374, 0x378..0x380 are shadow cascade splits)
+// (0x111 is the game's temporal AA flag; 0x394..0x39c are shadow cascade ortho half-extents)
 static const unsigned overlay_offsets[]={0x3ad,0x17c,0x19c,0x492,0x3c,0xec,0x520,0x204,0x53d,0x368,0x47c,0x2b0,0x2b4,0x111,
-    0x394,0x398,0x39c,0x36c,0x370,0x374,0x378,0x37c,0x380};
+    0x394,0x398,0x39c};
 enum { OVERLAY_FIELDS = sizeof overlay_offsets/sizeof *overlay_offsets };
 static unsigned overlay_width(unsigned field) { return field<9 || field==13 ? 1 : 4; }
 _Static_assert(OVERLAY_FIELDS<=32,"overlay field mask");

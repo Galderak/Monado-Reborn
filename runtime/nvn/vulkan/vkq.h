@@ -28,7 +28,9 @@ extern "C" {
 extern "C" {
 #endif
 void vkq_drain(void);   // wait until the record thread has replayed everything queued so far (no-op when off)
-int vkq_enabled(void);
+extern int vkq_state;
+int vkq_enabled_init(void);
+static inline int vkq_enabled(void) { return __builtin_expect(vkq_state >= 0, 1) ? vkq_state : vkq_enabled_init(); }
 
 VkResult q_vkBeginCommandBuffer(VkCommandBuffer, const VkCommandBufferBeginInfo *);
 VkResult q_vkEndCommandBuffer(VkCommandBuffer);

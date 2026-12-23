@@ -15,6 +15,9 @@ Content hashes identify programs across captures. Texture sizes, viewport geomet
 | Route Warning stripes | `81502cc47d5be13e` / `22d2d0ca8e135fe4` | Four-index draws with two 232×40 textures. At 1280×720 the viewports are (0, 680, 232, 40) and (1048, 680, 232, 40). See `pass_6726_203.png`. The Minimap tile uses the same program with a 144×144 viewport near the upper right. |
 | Route Warning side glow | `667acba11fccef3f` / `2f27feadc02db328` | Corner sprites with 232×64 or 200×112 textures near the Warning stripes in frame 6726. |
 | Route Warning label | Layout glyph VS / `8cb487e7c14cf9bb` | Text near a bottom corner after the Warning stripes in the same frame. See frame 6726 in `hdr_v2_hud.log`. |
+| Load history arrows | Native cursor texture | Texture 0 in `menu/image/common_cursor_arrow.wilay` is a 48×32 green right arrow. Its `sel_loop` animation moves outward and back over frames 16–31 at 24 Hz. [draw_save_history_arrows](../../runtime/ui/menu_vk.cpp) interpolates the motion on each present and mirrors the texture at the left edge of the selected card. |
+| Load card thumbnail | Dynamic image widget | `MainBase_mc/thumbnail_mc/rect_img_Thumbnail_mc` receives the thumbnail at guest `0x7000283220`. The widget's controller at +0x58 (vtable `0x7000b66f58`) sets its pending flag at +0x28 in `0x700057da00`. Guest `0x70005802f0` clears it when switching textures. See [history_card_ready](../../runtime/hle/expanded_saves.c). |
+| Save and Load footer prompts | Native layout and button atlas | The right-aligned commands use `under_mc/announce_01_mc` and its siblings. Guest function `0x70002660e0` measures each label and places it to the left of the previous command. Guides 70 and 71 use cell 6 for A and cell 5 for Y in the 512×256 `menu/image/icon_button.wilay` atlas. The keyboard variant uses spare cell 31 for Del. On the Monado autosave row, guide 71 uses cell 27 for the horizontal D-pad or mapped keyboard arrows next to Switch autosave when multiple saves exist. See `xcde_save_footer_items` in [expanded_saves.c](../../runtime/hle/expanded_saves.c) and `atlas_draw` in [kbicons.c](../../runtime/services/kbicons.c). |
 | Cutscene pause footer and prompts | Context-dependent | A full-width bar, its top rule and the right-aligned Unpause Event and Skip Event prompts retain the native layout. See the footer bounds in the HUD scaling test. |
 | NPC speech bubble | `f39db69c7fec4b72` / `e3e86ad310e794ea` | Window panel tiles with an 88×56 or 88×72 texture begin the bubble. The tail, nameplate and glyphs follow within its bounds. See `pass_5703_223.png` and `ui-f9-20261129-224724.log` around lines 47108–47182. Gem Man in `pass_43974_223.png` also uses 88×8 and 8×72 slices, a 40×56 tail, 24×48 nameplate tiles and instanced body/name glyphs. See capture log lines 61997–62053. In `pass_57524_226.png`, the four-glyph Shop draw was grouped with the command legend because it overlapped the right-side layout bounds. The name now follows the speech bubble before the right-side classifiers run. See capture log lines 85438–85454. The 24×16 indicator between the tail and text in `pass_3703_225.png` used native scale and broke the sequence. Compare `pass_3833_225.png` at 100%. See log lines 45318–45347. In `pass_24659_228.png`, the 32×32 projected speaker triangle immediately precedes the bubble tiles. The native tail is the scaling pivot. See log lines 261608–261651. In `pass_5074_221.png`, the bubble begins directly with the corner tile. The renderer reads the current tail from the command list before scaling the panel, including bubbles with no interaction prompt. In `pass_42053_221.png`, the bubble crosses the scaled guest viewport boundary at host x≈1955 on a 2256-wide target. Scaled speech draws use the widened UI clip path so the window edge clips the bubble. See the attached frame 42053 log, lines 16973–17037. A 672×384 projected shop marker appears between the nine panel tiles and the tail in `pass_38904_224.png` and `pass_40525_227.png`. The lookahead skips the atlas draw to read the tail. The attached badge uses the bubble transform when drawn after the nine panel tiles and before the tail, as in `pass_12790_218.png` (`last_game.log`, lines 57106–57149). The standalone tent in `pass_10720_219.png` uses the World Markers group (line 41145). See capture log lines 37888–37953 and 64044–64109. In the December 1 speech trace, the panel grows every four rendered frames at about 120 FPS (frames 5817–5845). Two node-zero tracks move together across seven openings: track 0 with 17 keys in range 0–16 and track 13 with eight keys in range 0–10. The focused trace at 17:10:54.072–17:10:54.276 ties the changing panel width to track 0, including the settle after key 4. The layout evaluator interpolates the opening transform at fractional game-frame times above 30 FPS before composing the node with its parent. |
 | World interaction prompt | `667acba11fccef3f` / `2f27feadc02db328` | Six-index sprite with a 224×48 action background. Glyphs and button icon follow, with 32×32 dimmed selector dots around them. In `pass_43974_223.png` and `pass_44524_223.png`, the dots kept native scale while the Talk plate, label and icon used 50%. The dots now share the prompt anchor through the fade. See capture log lines 62575–62598 and 75423–75446. See `pass_2454_220.png` and the same log at lines 30182–30209. The battle Revive variant uses a 456×72 sprite for both the plate and its enlarged glow. Its label and B icon follow, after the native 32×32 selector dots. See `pass_59896_202.png` and `ui-f9-20261130-174454.log`, lines 12905–12947. |
@@ -247,3 +250,74 @@ Find these dimensions in the LAFT texture headers of
 `romfs/menu/font/standard_kr.wifnt`, `standard_cn.wifnt` and
 `standard_tw.wifnt` in a local dump. Wrap metrics and fallback overlay
 glyph loading use the catalog's corresponding standard font.
+
+### Target icon texture sheets
+
+Look up each entry in the private pack index to obtain its texture override hash of swizzled mip 0. The evidence comes from the local Switch 1 archive and the upscaled-textures pack, with vanilla and HD previews under `build/texture-audit/pairs/<key>.png`.
+
+| Sheet | Pack entry | Layout and evidence |
+|---|---|---|
+| Target icons | `entry 10055` | `menu/image/icon_target.wilay`, pack entry 10055. Seven columns and four rows of markers. The new-game replay loaded the 448×256 override in `build/texture-audit/high.log` line 473. |
+| Large target icons | `entry 10056` | `menu/image/icon_target_large.wilay`, offset 0x1000, entry 10056. The 280×160 source has four rows. The `atlas first rows` recipe in `tools/texture_pack/reconstruction.py` pastes 560×320 into a 560×480 image, leaving 160 transparent rows. Confirm the sampling coordinates in a draw before treating this as a display bug. |
+
+**Controlled Vulkan comparison.** The local diagnostic in `build/probe/sample.comp` samples both images at mip 0 with identical normalized coordinates and linear filtering. The large icon sheet is pair 8 in `build/probe/flags.log` line 309. In the 1024×585 view, 27.8% of vanilla pixels in the lower third have alpha above 50/255, versus zero in HD. The regular sheet is pair 2079 in `build/probe/others.log` line 4545. The paired PNG names in `build/probe/captures/` use the texture keys above. These tests establish the image layout only. They do not measure where the original game places sprite UVs.
+
+### Main menu selection ring
+
+The round marker to the right of **Change Equipment** uses texture override `entry 10050` from `menu/image/common_window_menu.wilay` (pack entries 10050 and 10053). The replay of `tests/routes/menu_all.txt` at frame 2700 binds this key in both runs. See `build/scenes/focus/{vanilla,hd}/bindings.txt` and the adjacent `002700.png` screenshots. The diagnostic permits only this override on that frame. At 2560×1440 the 1,258 pixels changing by over 10/255 in any RGB channel are confined to x=616–663 and y=194–241. Within that rectangle, pixels with blue above 110 span 48×48 in vanilla and 41×41 in HD. The HD marker sits about two pixels to the upper left.
+
+### Battle HUD lower shadow
+
+Texture `entry 10407` (entry 10407, `menu/image/mnu026_cont01.wilay`) affects the lower HUD background in the Jungle Quadwing encounter. See `build/scenes/field.txt` and `build/scenes/focus-field/{vanilla,hd}/002250.png` with the single-key schedule in `build/scenes/field.schedule`. All 171,127 pixels changing by more than 10/255 in any RGB channel fall in the bottom 160 rows at 2560×1440. The warning bars retain their vertical bounds at x=100 and x=2470 on frames 2250 and 2310 (red >195 and red minus blue >95, y=1364–1407). The background shading changes under the bars and arts description.
+
+### Riki arm material in the Sacred Altar event
+
+The combined Riki outfit in `chr/pc/pc068700.wimdo` has ten mesh records. Record 5 (zero-based) uses material 5, `riki_ude`. The two Switch 1 packages `pc062700.wismt` and `pc068700.wismt` have identical decompressed data in all 24 streams. Their arm color stream starts at byte 1451888. The local pack differentiates them as keys `entry 9872` (9872) and `entry 9881` (9881).
+
+The field warp to ma0701 followed by event vs07110100 plays Riki's entrance. See `build/scenes/warp27.txt`, `arms.py` and `focus-riki{27,87}/{vanilla,hd}/002948.png`. Both sides of each diagnostic use the same isolated arm mesh in Riki's arm slot. The two original renders match exactly at frames 2948 and 3764. At 2948 the arm has silver-green trim and pink lights. Entry 9872 changes these to burgundy and yellow, affecting 59,640 pixels by more than 10/255 in any RGB channel. Entry 9881 changes them to gold and cyan, affecting 81,164 pixels. This is forced outfit evidence. The unmodified cutscene requested the default outfit.
+
+### Time Attack opening banner
+
+Pack `entry 10792` (10792, `menu/image/mnu068_cont02.wilay`) supplies the teal effect behind TIME ATTACK. Warp to ma5001 using the trial_portal destination, speak to the Nopon Archsage and select the first challenge. See `build/scenes/challenge.txt`, `build/scenes/fight.txt`, and `focus-trial/{vanilla,hd}/002820.png`. Enabling just this key replaces the central glow with four displaced ring effects around the title. All 326,382 pixels changing by over 10/255 in any RGB channel are in rows 427–900.
+
+### Time Attack victory effects
+
+Three additional keys from `menu/image/mnu068_cont02.wilay` are active in the opening of the SUCCESS animation. See `build/scenes/focus-finish/{vanilla,hd}/`, the frame-specific bindings and `success.png`. Each frame enables just one override. At 3944, `entry 10799` (10799) affects the full-width flash, with dark horizontal shading near the damage number. At 3945, `entry 10800` (10800) splits the central glow into offset horizontal bands above and below it. At 3946, `entry 10801` (10801) adds four bright streaks around SUCCESS. The paired run uses `build/scenes/win.txt` and `quick.ini` on both sides.
+
+### Reserve party selection corners
+
+The reserve character's yellow hold frame uses `mnu032_cursor2.wilay` while swapping party members. In the party replay in `build/scenes/party.txt`, key `entry 10592` (10592) changes the lower-left corner at frame 3045 and `entry 10593` (10593) changes the upper-right at 3047. The old fit displaces both joins. Before correction, 1,376 and 1,373 pixels respectively changed by more than 10 levels per RGB channel maximum. Full-source scaling brings both counts to zero. See `build/scenes/party-3045.png` and `party-3047.png`.
+
+### Future Connected flashback images
+
+The event script's NPC index corresponds to FLD_npclist.resource and then KP_list.model in bdat_common. In vs20160100, NPCs 1039, 1040 and 1049 select models oj910001, oj910002 and oj910006. See `focus-event311` frames 5994, 6254 and 6521 in the original diagnostic gallery. In vs20230100, NPC 1161 selects oj910016 (key `entry 9737`). The left figure fades into the background at frame 5840 with the old exposure fit. The game's own sepia treatment is present on both sides. The neutral source colors are required even when the game applies its own grading.
+
+### Source-preserving correction replay
+
+In this checkout, `build/scenes/scene-changes.csv` records full-frame RGB comparisons from isolated replays. The trigger is a difference greater than 10 levels in any channel. The menu ring spans 48 by 48 pixels at (616,194) again. At frame 2948 the arm variants each change 39 pixels after correction. The Time Attack opening changes 451 pixels instead of 326,382. The victory rerun uses the original finish schedule to avoid timing differences in a dialogue overlay. Vanilla matches the first capture at the comparison threshold. The corrected victory effects at 3944, 3945 and 3946 affect 4, 19 and 157 pixels respectively.
+
+### Main Menu transition masks
+
+The Main Menu header uses the 488×80 BC7 masks in `menu/image/mnu030_msk01.wilay` (texture `entry 6293`, entry 6293) and `menu/image/mnu030_msk02.wilay` (texture `entry 6294`, entry 6294). Both were bound during the Arts menu transitions. The two-mask replay at frames 2725 and 3904 reproduced a checkerboard over the title and circular symbol. Excluding the pair removed it. A 3× straight-channel linear grid preserved the mask values at the original texel centers. See local `build/pairs/upgrade.txt`, `arts/hd/bindings.txt`, `mask/c.png` and `linear/c.png`. On frame 3904 the count of pixels differing from vanilla by more than 10 in any color channel in the top-left 740×120 region dropped from 25,321 to 337. This test isolates the pair together.
+
+### Forced UI draw comparisons
+
+The local diagnostic replay under `build/forced` substitutes one draw's texture for one frame. Vanilla uses the decoded Switch 1 level zero in an RGBA DDS, corrected uses the installed DDS, and a separate solid marker replay identifies the region. All runs use copied saves. These host texture keys identify assets, not shader programs. The slot substitutions do not establish original layout usage.
+
+| Tested entry and texture key | Temporary live slot | Evidence in build/forced |
+|---|---|---|
+| 10633 | 9980, left Arts detail corner | arts frame 3041 |
+| 10634 | 9974, right Arts detail corner | arts frame 3042 |
+| 10755 | 10615, Arts selection ring | arts frame 3087, percent glyph |
+| 10165 | 10180, upper enemy HUD bar | enemy frame 3412 |
+| 10056 | 10055, minimap arrow | enemy frame 4651, first tile only |
+
+See `assign.json` for the slot keys and `measured.csv` for the regions above 15 levels of marker difference in at least one channel.
+
+### Native controls for the forced UI comparisons
+
+In the regular Arts replay, frames 3040 and 3050 in `build/pairs/arts/{vanilla,hd}/bindings.txt` use the 40×48 common item detail corners 9980 and 9974 and selection ring 10615. The forced 24×48 title corners 10633 and 10634 do not fit those slots. The percentage sign 10755 was introduced by the test. The regular battle replay at frame 3412 uses 10180 in the short gauge above the enemy banner, where the test placed 10165. The minimap uses 10055. Treat the forced substitutions as diagnostics only. The matched control runs in `build/forced/native` use an empty mods directory and the complete installed pack. The five substituted entries remain unresolved for original placement.
+
+### Enemy nameplate mask
+
+Entry 5930, texture `entry 5930`, is the 544×80 BC7 sprite from `menu/image/mnu021_msk01.wilay`. It clips the enemy nameplate above the HP bar. On battle frame 3412, a 57×100 patch starting at (740,80) on the 2560×1440 frame showed a checkerboard. The previous mask alone reproduced 750 pixels above 10 levels of RGB difference from the empty-mod control. Resizing all four channels independently onto a 3× linear grid reduced that count to zero. See `build/forced/bar/{before,linear}/3412.png`, `build/forced/native/enemy/original/3412.png` and `build/forced/checkbar.py`.

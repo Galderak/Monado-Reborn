@@ -17,8 +17,8 @@ load a save (`load_*`, `save_a`, `menu_*`, `battle_*`) expect `DRIVE_SAVE=<folde
 
 New test runs load their save in code, not through title and save-list presses (which land on the wrong slot when the
 boot is slower or faster): `DRIVE_SAVE=<folder> DRIVE_SLOT=<n> scripts/drive_env.sh <route> <shots> <secs> <name>`
-(`XCDE_BOOT_SAVE=<n>`: 0 = autosave, 1.. = manual saves as the Load Game list shows them; `XCDE_BOOT_STORY=1` for the
-Future Connected list). An empty slot ends the run with a FATAL. How it works: `runtime/hle/boot_save.c`,
+(`XCDE_BOOT_SAVE=<n>`: 0 = the game's autosave, 1.. = manual saves, 1 = file 00; the list's second row, the Monado
+autosave, has no number; `XCDE_BOOT_STORY=1` for the Future Connected list). An empty slot ends the run with a FATAL. How it works: `runtime/hle/boot_save.c`,
 `docs/dev/boot-save-notes.md`.
 
 With the switch, **route frames, `XCDE_SHOTS` frames and `XCDE_EXIT_AFTER_SHOTS` count from the confirmed load** (route
