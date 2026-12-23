@@ -2,6 +2,7 @@
 progress lines, and source contracts for the Big Picture fullscreen and the launcher's update check (no game data)."""
 import contextlib
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -301,6 +302,16 @@ class ShaderPrecompile(unittest.TestCase):
 
 
 class SourceContracts(unittest.TestCase):
+    def test_ray_tracing_graphics_settings(self):
+        manifest = json.loads((ROOT / 'recomplauncher.json').read_text(encoding='utf-8'))
+        settings = {row['id']: row for row in manifest['settings']}
+        for key, default in [('rt_gi', '0'), ('rt_reflections', '0'), ('rt_half_res', '1')]:
+            row = settings[key]
+            self.assertEqual(row['group'], 'Graphics')
+            self.assertEqual(row['defaults'], {key: default})
+            self.assertEqual({c['label']: c['set'] for c in row['choices']},
+                             {'Off': {key: '0'}, 'On': {key: '1'}})
+
     def test_big_picture_opens_fullscreen(self):
         device = (ROOT / 'runtime/nvn/vulkan/device.c').read_text(encoding='utf-8')
         self.assertIn('getenv("RECOMPLAUNCHER_MODE")', device)

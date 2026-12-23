@@ -1209,6 +1209,8 @@ static void debug_tour(Cpu *c, uint64_t frame) {
         }
     }
     if (!nline) return;
+    // RT sweeps use explicit menu input to load the intended main or extra-story save.
+    if (!cur && frame < until && getenv("XCDE_TOUR_DEFER_INPUT")) return;
     // an event or a video running (GitHub #17's detector, cutscene_playing: the framepace cutscene state, the event
     // manager's event slots from +0xd8 - +0x100 its state, 4 while it plays, found comparing the manager idle and
     // inside vs01040100 - and a video decoder alive (FMV events such as vs01000000 leave +0xd8 at 0); each signal
