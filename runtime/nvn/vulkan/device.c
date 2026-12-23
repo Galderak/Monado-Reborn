@@ -9,6 +9,12 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 #include "../../paths.h"
 #include "../../settings.h"
@@ -18,10 +24,16 @@
 #include "../../ui/menu.h"
 #include "vk.h"
 #include "temporal.h"
+#include "fsr4.h"
+#include "rt_pipeline.h"
+#include "rt_coverage.h"
 #include "../../render_policy.h"
 #include "../../native_intervals.h"
 #include "gpu_probe.h"
 #include "../../upscaler_policy.h"
+#include "../../quality_policy.h"
+#include "../../prop_lod.h"
+#include "../../hle/foliage_distance.h"
 #include "../../cache_validation.h"
 #include "../../host/atomic_file.h"
 #include "../output_scale.h"
@@ -29,6 +41,7 @@
 #include "../../env_cache.h"  // (last: cached getenv)
 
 VkG g_vk;
+bool vk_shader_stats;
 XcdeGpu *g_vk_adapters;
 uint32_t g_vk_adapter_count;
 static SDL_Window *window;
@@ -76,17 +89,41 @@ static bool instance_has_ext(const char *name) {
 
 // LARECOMP_VK_VALIDATION=1: Khronos validation layer (MSYS2 package vulkan-validation-layers)
 static void create_instance(void) {
+#ifdef _WIN32
+    // [XCDE] GH-472: RTSS (especially older 7.3.5 builds) injects hooks / an implicit Vulkan layer that can crash
+    // inside nvoglv64.dll during startup or --precompile. Surface it in the log for immediate diagnosis.
+    {
+        const char *rtss = GetModuleHandleW(L"RTSSVkLayer64.dll") ? "RTSSVkLayer64.dll"
+                         : GetModuleHandleW(L"RTSSHooks64.dll")   ? "RTSSHooks64.dll"
+                                                                   : NULL;
+        if (rtss) {
+            LOG("[vk] warning: RivaTuner Statistics Server (RTSS) detected (%s); older RTSS versions can crash "
+                "Vulkan drivers at startup — update RTSS or exclude xcde.exe if issues occur\n", rtss);
+        }
+    }
+#endif
     Uint32 n_sdl = 0;
     const char *const *sdl_ext = SDL_Vulkan_GetInstanceExtensions(&n_sdl);
     const char *ext[32];
     uint32_t n_ext = 0;
     for (Uint32 i = 0; i < n_sdl && n_ext < 28; i++) ext[n_ext++] = sdl_ext[i];
     bool validate = getenv("LARECOMP_VK_VALIDATION") != NULL;
-    if (validate && n_ext < 32) ext[n_ext++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+    bool want_rt_labels = validate || rt_parse_bool_env(getenv("XCDE_RT_LABELS"), false);
+    g_vk.rt_caps.debug_labels = false;
+    if (want_rt_labels && n_ext < 32 && instance_has_ext(VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) {
+        bool already = false;
+        for (uint32_t i = 0; i < n_ext; i++)
+            already |= !strcmp(ext[i], VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+        if (!already) ext[n_ext++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+        g_vk.rt_caps.debug_labels = true;
+    } else if (validate && n_ext < 32) {
+        ext[n_ext++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+    }
+    bool precompiling = getenv("XCDE_PRECOMPILING") != NULL;
     const char *hdr = getenv("XCDE_HDR_OUTPUT");
     if (hdr) g_settings.hdr_enabled = atoi(hdr) != 0;
-    g_vk.hdr_requested = g_settings.hdr_enabled && !getenv("XCDE_PRECOMPILING");
-    if (instance_has_ext(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME) && n_ext < 32) {
+    g_vk.hdr_requested = g_settings.hdr_enabled && !precompiling;
+    if (!precompiling && instance_has_ext(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME) && n_ext < 32) {
         bool already_enabled = false;
         for (uint32_t i = 0; i < n_ext; i++)
             already_enabled |= !strcmp(ext[i], VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
@@ -128,6 +165,7 @@ static void create_instance(void) {
         ci.enabledExtensionCount = retry_n;
         ci.ppEnabledExtensionNames = retry_ext;
         validate = false;
+        g_vk.rt_caps.debug_labels = false;
         r = vkCreateInstance(&ci, NULL, &g_vk.inst);
     }
     if (r != VK_SUCCESS) FATAL("vkCreateInstance: %d (is a Vulkan 1.2+ driver installed?)\n", r);
@@ -183,9 +221,17 @@ static void pick_device(void) {
     vkGetPhysicalDeviceProperties(g_vk.phys, &g_vk.props);
     vkGetPhysicalDeviceMemoryProperties(g_vk.phys, &g_vk.memory_props);
     g_vk.driver_props = (VkPhysicalDeviceDriverProperties){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceSubgroupProperties sub_props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+                                                    .pNext = &g_vk.driver_props};
+    VkPhysicalDeviceSubgroupSizeControlProperties ssc_props = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES,
+        .pNext = &sub_props};
     VkPhysicalDeviceProperties2 props2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-                                          .pNext = &g_vk.driver_props};
+                                          .pNext = g_vk.api_version >= VK_API_VERSION_1_3 ? (void *)&ssc_props : (void *)&sub_props};
     vkGetPhysicalDeviceProperties2(g_vk.phys, &props2);
+    g_vk.min_subgroup_size = (g_vk.api_version >= VK_API_VERSION_1_3 && ssc_props.minSubgroupSize)
+                                 ? ssc_props.minSubgroupSize
+                                 : sub_props.subgroupSize;
 
     VkPhysicalDeviceMemoryProperties mp;
     vkGetPhysicalDeviceMemoryProperties(g_vk.phys, &mp);
@@ -211,8 +257,9 @@ static void pick_device(void) {
 }
 
 bool vk_amd_igpu_vendor_driver(void) {
-    return g_vk.props.vendorID == 0x1002 && g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU &&
-           g_vk.driver_props.driverID != VK_DRIVER_ID_MESA_RADV;
+    return xcde_amd_igpu_needs_vega_fix(g_vk.props.vendorID, g_vk.props.deviceType,
+                                        g_vk.driver_props.driverID == VK_DRIVER_ID_MESA_RADV,
+                                        g_vk.min_subgroup_size);
 }
 
 // [XCDE] The "Automatic" upscaler (runtime/upscaler_policy.h), once the device exists. A pick whose component does not
@@ -221,12 +268,8 @@ bool vk_amd_igpu_vendor_driver(void) {
 // then shows the policy's pick, and the restart it asks for checks it.
 static int auto_upscaler(bool verify) {
     extern bool dlss_available(void);
-#if defined(__linux__) || defined(_WIN32)
-    extern bool fsr4_device_ok, fsr4_fp8_ok;
-    extern bool fsr4_available(void);
-#else
+#if !defined(__linux__) && !defined(_WIN32)
     const bool fsr4_device_ok = false, fsr4_fp8_ok = false;
-#define fsr4_available() false
 #endif
     VkDeviceSize vram = 0;
     for (uint32_t i = 0; i < g_vk.memory_props.memoryHeapCount; i++)
@@ -296,7 +339,7 @@ static void sc_proxies(void) {
     PROXY(sc_create, "vkCreateSwapchainKHR"); PROXY(sc_destroy, "vkDestroySwapchainKHR");
     PROXY(sc_images, "vkGetSwapchainImagesKHR"); PROXY(sc_acquire, "vkAcquireNextImageKHR");
     PROXY(sc_present, "vkQueuePresentKHR"); PROXY(sc_wait_idle, "vkDeviceWaitIdle");
-    PROXY(sc_set_hdr_metadata, "vkSetHdrMetadataEXT");
+    if (g_vk.hdr_metadata) PROXY(sc_set_hdr_metadata, "vkSetHdrMetadataEXT");
 #undef PROXY
 }
 
@@ -376,8 +419,26 @@ static void create_device(void) {
             (int)gp.graphicsPipelineLibraryFastLinking);
     }
     if (legacy) gpl = false; // conservative 1.2 path: no optional 1.3 feature chains
+    // Whole pipelines give executable statistics for the actual linked stages.
+    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR stats = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
+    const char *stats_env = getenv("XCDE_SHADER_STATS");
+    vk_shader_stats = false;
+    if (stats_env && atoi(stats_env)) {
+        if (has_ext(ep, ne, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME)) {
+            VkPhysicalDeviceFeatures2 q = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &stats};
+            vkGetPhysicalDeviceFeatures2(g_vk.phys, &q);
+            if (stats.pipelineExecutableInfo) {
+                ext[n_ext++] = VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME;
+                vk_shader_stats = true;
+                gpl = false;
+            }
+        }
+        LOG("[vk] shader statistics: %s\n", vk_shader_stats ? "enabled (whole pipelines)" : "unsupported");
+    }
     if (gpl) { ext[n_ext++] = VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME; ext[n_ext++] = VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME; }
     g_vk.gpl = gpl;
+    bool precompiling = getenv("XCDE_PRECOMPILING") != NULL;
     bool push_ext = false;
 #if defined(__linux__) || defined(_WIN32)
     // [XCDE] Push descriptors (exec.c) + FSR 4.1.2 Vulkan device extensions
@@ -391,10 +452,22 @@ static void create_device(void) {
         vkGetPhysicalDeviceProperties2(g_vk.phys, &pq);
         g_vk.max_push_descriptors = pdp.maxPushDescriptors;
     }
+    // [XCDE] GH-472: only enable FSR 4 extensions and their pNext feature structs when FSR 4 can actually be used
+    // (never during --precompile, never on NVIDIA or integrated GPUs unless FSR 4 was explicitly selected).
+    // FP8 extensions (cooperative_matrix / shader_float8) are only used on discrete AMD RDNA 4. Passing unused
+    // newer Vulkan feature structs into vkCreateDevice can trigger crashes in older injected layers like RTSS 7.3.5.
+    bool fsr4_wanted = !legacy && !precompiling &&
+                       (g_settings.upscaler == UPSCALE_FSR4_LITE ||
+                        (g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && g_vk.props.vendorID != 0x10de));
+    g_vk.fsr4_deferred = !legacy && !precompiling && !fsr4_wanted &&
+        (has_ext(ep, ne, VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME) ||
+         has_ext(ep, ne, VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME));
+    bool fsr4_fp8_wanted = fsr4_wanted && g_vk.props.vendorID == 0x1002 &&
+                           g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
     VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR fsr4_deriv = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR};
     bool fsr4_deriv_ext = false;
-    if (!legacy) {
+    if (fsr4_wanted) {
         const char *deriv_name = has_ext(ep, ne, VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME)
             ? VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME
             : has_ext(ep, ne, VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME)
@@ -412,7 +485,7 @@ static void create_device(void) {
 #ifdef VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR fsr4_coop = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
-    if (!legacy && has_ext(ep, ne, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
+    if (fsr4_fp8_wanted && has_ext(ep, ne, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 q = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &fsr4_coop};
         vkGetPhysicalDeviceFeatures2(g_vk.phys, &q);
         if (fsr4_coop.cooperativeMatrix) {
@@ -424,7 +497,7 @@ static void create_device(void) {
 #ifdef VK_EXT_SHADER_FLOAT8_EXTENSION_NAME
     VkPhysicalDeviceShaderFloat8FeaturesEXT fsr4_fp8_feat = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT};
-    if (!legacy && has_ext(ep, ne, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME)) {
+    if (fsr4_fp8_wanted && has_ext(ep, ne, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 q = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &fsr4_fp8_feat};
         vkGetPhysicalDeviceFeatures2(g_vk.phys, &q);
         if (fsr4_fp8_feat.shaderFloat8 && fsr4_fp8_feat.shaderFloat8CooperativeMatrix) {
@@ -434,8 +507,10 @@ static void create_device(void) {
     }
 #endif
 #endif
-    bool hdr_meta_ext = has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME);
-    if (hdr_meta_ext && n_ext < 64) ext[n_ext++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
+    // F1 can switch an SDR swapchain to HDR without recreating the device.
+    // Enable optional display metadata up front for gameplay only.
+    bool hdr_meta_ext = !precompiling && n_ext < 64 && has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME);
+    if (hdr_meta_ext) ext[n_ext++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
     bool eds3_ext = false;
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_have = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
@@ -518,23 +593,99 @@ static void create_device(void) {
         g_vk.feedback_local_read = local_read.dynamicRenderingLocalRead == VK_TRUE;
         if (g_vk.feedback_local_read) ext[n_ext++] = VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME;
     }
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR vrs_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
+    bool vrs_ext = false;
+    if (has_ext(ep, ne, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 vq = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &vrs_feat};
+        vkGetPhysicalDeviceFeatures2(g_vk.phys, &vq);
+        VkPhysicalDeviceFragmentShadingRatePropertiesKHR vp = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR};
+        VkPhysicalDeviceProperties2 vpq = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &vp};
+        vkGetPhysicalDeviceProperties2(g_vk.phys, &vpq);
+        if (vrs_feat.attachmentFragmentShadingRate == VK_TRUE &&
+            vrs_feat.pipelineFragmentShadingRate == VK_TRUE &&
+            vp.minFragmentShadingRateAttachmentTexelSize.width > 0 &&
+            vp.minFragmentShadingRateAttachmentTexelSize.height > 0 &&
+            vp.maxFragmentSize.width >= 2 && vp.maxFragmentSize.height >= 2) {
+            vrs_ext = true;
+            g_vk.vrs_tile_w = vp.minFragmentShadingRateAttachmentTexelSize.width;
+            g_vk.vrs_tile_h = vp.minFragmentShadingRateAttachmentTexelSize.height;
+            ext[n_ext++] = VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME;
+        }
+    }
+    bool rt_ok = false;
+    bool rt_debug_labels = g_vk.rt_caps.debug_labels;
+    g_vk.rt_caps = (RtDeviceCaps){.debug_labels = rt_debug_labels};
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR rt_as_have = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+    VkPhysicalDeviceRayQueryFeaturesKHR rt_rq_have = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,
+        .pNext = &rt_as_have};
+    if (!precompiling && !legacy && n_ext + 3 <= 64 &&
+        have.features.shaderInt64 &&
+        has_ext(ep, ne, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) &&
+        has_ext(ep, ne, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
+        has_ext(ep, ne, VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
+        h12.bufferDeviceAddress && h12.descriptorIndexing &&
+        h12.runtimeDescriptorArray && h12.descriptorBindingPartiallyBound &&
+        h12.descriptorBindingVariableDescriptorCount &&
+        h12.shaderSampledImageArrayNonUniformIndexing && h12.scalarBlockLayout) {
+        VkPhysicalDeviceFeatures2 rq = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &rt_rq_have};
+        vkGetPhysicalDeviceFeatures2(g_vk.phys, &rq);
+        if (rt_as_have.accelerationStructure == VK_TRUE && rt_rq_have.rayQuery == VK_TRUE) {
+            VkPhysicalDeviceAccelerationStructurePropertiesKHR as_props = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
+            VkPhysicalDeviceDescriptorIndexingProperties di_props = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES,
+                .pNext = &as_props};
+            VkPhysicalDeviceProperties2 rpq = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &di_props};
+            vkGetPhysicalDeviceProperties2(g_vk.phys, &rpq);
+            ext[n_ext++] = VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME;
+            ext[n_ext++] = VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME;
+            ext[n_ext++] = VK_KHR_RAY_QUERY_EXTENSION_NAME;
+            g_vk.rt_caps.supported = true;
+            g_vk.rt_caps.buffer_device_address = true;
+            g_vk.rt_caps.descriptor_indexing = true;
+            g_vk.rt_caps.scalar_block_layout = true;
+            g_vk.rt_caps.min_scratch_alignment = as_props.minAccelerationStructureScratchOffsetAlignment;
+            uint32_t max_sampled = g_vk.props.limits.maxPerStageDescriptorSampledImages;
+            uint32_t max_uab = di_props.maxPerStageDescriptorUpdateAfterBindSampledImages;
+            g_vk.rt_caps.max_bindless_textures = (max_sampled > 0u && max_sampled < max_uab) ? max_sampled : max_uab;
+            g_vk.rt_caps.max_primitive_count = as_props.maxPrimitiveCount;
+            g_vk.rt_caps.max_instance_count = as_props.maxInstanceCount;
+            rt_ok = true;
+        }
+    }
+    VkPhysicalDeviceRayQueryFeaturesKHR rt_rq_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,
+        .rayQuery = VK_TRUE};
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR rt_as_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
+        .accelerationStructure = VK_TRUE,
+        .pNext = &rt_rq_en};
     free(ep);
     LOG("[vk] dynamic rendering local read: %s\n", g_vk.feedback_local_read ? "on" : "not available");
-    local_read.pNext = NULL;
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR vrs_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR,
+        .pipelineFragmentShadingRate = VK_TRUE,
+        .attachmentFragmentShadingRate = VK_TRUE};
+    local_read.pNext = vrs_ext ? (void *)&vrs_en : NULL;
+    void *lr_tail = g_vk.feedback_local_read ? (void *)&local_read : (vrs_ext ? (void *)&vrs_en : NULL);
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_en = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT,
         .extendedDynamicState3PolygonMode = VK_TRUE,
         .extendedDynamicState3ColorBlendEnable = VK_TRUE,
         .extendedDynamicState3ColorBlendEquation = VK_TRUE,
         .extendedDynamicState3ColorWriteMask = VK_TRUE,
-        .pNext = g_vk.feedback_local_read ? (void *)&local_read : NULL};
+        .pNext = lr_tail};
     // [XCDE] v12: attachment feedback loop layout enable (chained only when the device has the extension + feature:
     // chaining a feature struct without support fails vkCreateDevice and the game would not boot)
     VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT afl = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT,
         .attachmentFeedbackLoopLayout = g_vk.feedback_loop ? VK_TRUE : VK_FALSE,
-        .pNext = eds3_ext ? (void *)&eds3_en : (g_vk.feedback_local_read ? (void *)&local_read : NULL)};
-    void *tail_feat = g_vk.feedback_loop ? (void *)&afl : (eds3_ext ? (void *)&eds3_en : NULL);
+        .pNext = eds3_ext ? (void *)&eds3_en : lr_tail};
+    void *tail_feat = g_vk.feedback_loop ? (void *)&afl : (eds3_ext ? (void *)&eds3_en : lr_tail);
     VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT div = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT,
         .vertexAttributeInstanceRateDivisor = g_vk.divisor ? VK_TRUE : VK_FALSE,
@@ -582,6 +733,7 @@ static void create_device(void) {
                                             .variablePointers = h11.variablePointers,
                                             .pNext = gpl ? (void *)&gplf : (void *)&f12};
     g_vk.draw_material_indexing = f11.shaderDrawParameters && f12.shaderSampledImageArrayNonUniformIndexing;
+    g_vk.storage_8bit = f12.shaderInt8 && f12.storageBuffer8BitAccess;
     VkPhysicalDeviceFaultFeaturesEXT ff = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT,
                                            .deviceFault = fault ? VK_TRUE : VK_FALSE, .pNext = &f11};
     LOG("[vk] optional features: int8=%u 8bit-buffer=%u scalar-layout=%u float16=%u storage16=%u "
@@ -592,6 +744,17 @@ static void create_device(void) {
     if (g_vk.robust2) { r2.pNext = fault ? (void *)&ff : (void *)&f11; }
     VkPhysicalDeviceFeatures2 f = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
                                    .pNext = g_vk.robust2 ? (void *)&r2 : fault ? (void *)&ff : (void *)&f11};
+    if (rt_ok) {
+        f12.bufferDeviceAddress = VK_TRUE;
+        f12.descriptorIndexing = VK_TRUE;
+        f12.runtimeDescriptorArray = VK_TRUE;
+        f12.descriptorBindingPartiallyBound = VK_TRUE;
+        f12.descriptorBindingVariableDescriptorCount = VK_TRUE;
+        f12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+        f12.scalarBlockLayout = VK_TRUE;
+        rt_rq_en.pNext = f.pNext;
+        f.pNext = &rt_as_en;
+    }
     LOG("[vk] robustBufferAccess2: %s\n", g_vk.robust2 ? "on" : "not available");
     VkPhysicalDeviceFeatures *b = &f.features, *h = &have.features;
     b->independentBlend = h->independentBlend;
@@ -749,9 +912,20 @@ static void create_device(void) {
                                                            .queueCount = used[i], .pQueuePriorities = prio};
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f, .queueCreateInfoCount = nqi,
                              .pQueueCreateInfos = qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
+    if (vk_shader_stats) { stats.pNext = f.pNext; f.pNext = &stats; }
     VK_CHECK(vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.dev));
     if (!xcde_vk_dispatch_load(&g_vk.dispatch, g_vk.dev, g_vk.api_version, vkGetDeviceProcAddr))
         FATAL("[vk] required core/KHR dispatch entry points missing\n");
+    rt_dispatch_load(&g_vk.rt_dispatch, g_vk.inst, g_vk.dev, g_vk.rt_caps.supported, g_vk.rt_caps.debug_labels);
+    if (g_vk.rt_caps.supported && !rt_dispatch_as_ready(&g_vk.rt_dispatch)) {
+        g_vk.rt_caps.supported = false;
+    }
+    if (g_vk.rt_caps.supported) {
+        LOG("[rt] ray query: enabled (scratch align %u, max bindless %u)\n",
+            g_vk.rt_caps.min_scratch_alignment, g_vk.rt_caps.max_bindless_textures);
+    } else {
+        LOG("[rt] ray query: unavailable\n");
+    }
     if (push_ext) {
         g_vk.cmd_push_descriptor_set = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(g_vk.dev, "vkCmdPushDescriptorSetKHR");
         g_vk.push_descriptor = g_vk.cmd_push_descriptor_set != NULL && g_vk.max_push_descriptors >= 8;
@@ -770,6 +944,11 @@ static void create_device(void) {
                     g_vk.cmd_set_color_blend_equation && g_vk.cmd_set_color_write_mask;
         LOG("[vk] extended dynamic state 3: %s\n", g_vk.eds3 ? "on" : "off");
     }
+    if (vrs_ext) {
+        g_vk.cmd_set_fragment_shading_rate = (PFN_vkCmdSetFragmentShadingRateKHR)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetFragmentShadingRateKHR");
+        g_vk.vrs = g_vk.cmd_set_fragment_shading_rate != NULL;
+        LOG("[vk] fragment shading rate (VRS): %s (%ux%u tiles)\n", g_vk.vrs ? "on" : "off", g_vk.vrs_tile_w, g_vk.vrs_tile_h);
+    }
     vkGetDeviceQueue(g_vk.dev, g_vk.qfam, 0, &g_vk.queue);
     for (int k = 0; k < 3; k++)
         if (g_vk.fg_fam[k] != UINT32_MAX) vkGetDeviceQueue(g_vk.dev, g_vk.fg_fam[k], g_vk.fg_idx[k], &g_vk.fg_queue[k]);
@@ -780,7 +959,8 @@ static void create_device(void) {
 
     VmaAllocatorCreateInfo ai = {.physicalDevice = g_vk.phys, .device = g_vk.dev, .instance = g_vk.inst,
                                  .vulkanApiVersion = g_vk.api_version > VK_API_VERSION_1_3 ? VK_API_VERSION_1_3 : g_vk.api_version,
-                                 .flags = budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0};
+                                 .flags = (budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0) |
+                                          (g_vk.rt_caps.buffer_device_address ? VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT : 0)};
     // [XCDE] memory plan test hook: XCDE_VRAM_LIMIT_MB=<n> caps the device-local heaps VMA may use, to exercise the
     // out-of-VRAM fallbacks (system memory spill, cache trims) on a large card. Not a setting.
     VkDeviceSize heap_limit[VK_MAX_MEMORY_HEAPS];
@@ -792,6 +972,27 @@ static void create_device(void) {
         LOG("[mem] test: device-local heaps limited to %llu MB (XCDE_VRAM_LIMIT_MB)\n", (unsigned long long)(cap >> 20));
     }
     VK_CHECK(vmaCreateAllocator(&ai, &g_vk.vma));
+    if (g_settings_first_run && !getenv("LARECOMP_HIDDEN") && !getenv("XCDE_DETERMINISTIC") && !getenv("XCDE_INPUT_REPLAY")) {
+        g_settings_first_run = false;
+        uint64_t ram_total = 0, ram_avail = 0, ram_commit = 0;
+        plat_mem_status(&ram_total, &ram_avail, &ram_commit);
+        uint32_t ram_mb = ram_total ? (uint32_t)(ram_total >> 20) : (uint32_t)SDL_GetSystemRAM();
+        VkDeviceSize vram = 0;
+        for (uint32_t i = 0; i < g_vk.memory_props.memoryHeapCount; i++)
+            if ((g_vk.memory_props.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
+                g_vk.memory_props.memoryHeaps[i].size > vram)
+                vram = g_vk.memory_props.memoryHeaps[i].size;
+        bool integrated = g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        int pick = xcde_quality_default_for_hw(integrated, ram_mb, (uint32_t)(vram >> 20));
+        if (pick != QUALITY_BALANCED) {
+            xcde_quality_apply(&g_settings, pick);
+            xcde_set_prop_lod_percent(g_settings.environment_draw_distance);
+            xcde_foliage_configure(g_settings.grass_lod);
+            LOG("[vk] first run: selected '%s' quality preset (%s, %u MiB RAM, %u MiB VRAM)\n",
+                xcde_quality_name(pick), integrated ? "integrated GPU" : "discrete GPU",
+                ram_mb, (unsigned)(vram >> 20));
+        }
+    }
     vk_mem_plan_init();  // [XCDE] size the RAM / VRAM pools for this machine (runtime/memory_policy.h)
 
     VkSemaphoreTypeCreateInfo st = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
@@ -1108,7 +1309,7 @@ static void create_swapchain(void) {
                                    PFN_vkAcquireNextImageKHR *acquire, PFN_vkQueuePresentKHR *present,
                                    PFN_vkSetHdrMetadataEXT *set_hdr_metadata);
         tmp_fg_install(&g_vk.swapchain, &ci, &sc_create, &sc_destroy, &sc_images, &sc_acquire, &sc_present,
-                       &sc_set_hdr_metadata);
+                       g_vk.hdr_metadata ? &sc_set_hdr_metadata : NULL);
     }
     g_vk.sc_format = sf.format;
     g_vk.sc_color_space = sf.colorSpace;
@@ -1157,6 +1358,7 @@ static void recreate_swapchain(void) {
     tmp_fg_wait_presents();  // [XCDE] GitHub #265: drain FSR 3 FG async presents before device idle / swapchain destroy
     sc_wait_idle(g_vk.dev);
     create_swapchain();
+    rt_on_resize(g_vk.sc_extent.width, g_vk.sc_extent.height);
 }
 
 // ================================================================== frames (start screen and game)
@@ -1861,6 +2063,10 @@ void backend_present(NvnTexture *t) {
     // [XCDE] XCDE_GRAPHICS_LIVE: route frames like XCDE_SHOTS (from the confirmed load under XCDE_BOOT_SAVE, T284)
     { extern void xcde_graphics_debug_frame(uint64_t); xcde_graphics_debug_frame(diag_route_frame(total_frames + 1)); }
     const char *xshot = diag_shot_path(total_frames + 1);
+    const RtConfig *rt_cfg = rt_get_config();
+    const char *rt_shot = rt_coverage_present(total_frames + 1, rt_active(), rt_cfg->rt_gi,
+                                              rt_cfg->rt_reflections, rt_cfg->rt_ddgi);
+    if (!xshot) xshot = rt_shot;
     int pair_mode = vk_hdr_input_pair_mode();
     char pair_shot[128];
     if (pair_mode >= 0) {
@@ -2068,7 +2274,14 @@ void backend_present(NvnTexture *t) {
     {   // [XCDE] the game's temporal AA, live: off for xcde.ini taa = 0 and while a temporal upscaler does the AA
         extern bool tmp_jitter_active(void);
         extern void xcde_graphics_taa_off(bool off);
+        extern void xcde_graphics_ssr_off(bool off);
+        extern void xcde_graphics_ao_off(bool off);
+        extern void xcde_graphics_shadows_off(bool off);
+        bool rt_gi_on = rt_active() && rt_get_config()->rt_gi;
         xcde_graphics_taa_off(g_settings.taa_off || tmp_jitter_active());
+        xcde_graphics_ssr_off(rt_active() && rt_get_config()->rt_reflections);
+        xcde_graphics_ao_off(rt_gi_on);
+        xcde_graphics_shadows_off(rt_gi_on);
     }
     static long shot_every = -1;
     if (shot_every < 0) { const char *e = getenv("LARECOMP_SCREENSHOT_EVERY"); shot_every = e ? atol(e) : 0; }
@@ -2104,6 +2317,7 @@ void backend_present(NvnTexture *t) {
         extern bool g_gpuprof_frame;
         extern void vk_gpuprof_report(uint64_t frame);
         if (g_gpuprof_frame) { g_gpuprof_frame = false; vk_gpuprof_report(total_frames - 1); }
+        vk_ceiling_begin(false);
         extern volatile int g_gpuprof_request;  // F12 hotkey (hle/input.c): profile the next frame
         if (g_gpuprof_request) {
             g_gpuprof_request = 0;
@@ -2113,7 +2327,7 @@ void backend_present(NvnTexture *t) {
         const char *e = getenv("LARECOMP_GPUPROF_AT");
         for (const char *p = e; p && *p;) {
             long at = strtol(p, (char **)&p, 10);
-            if (at == (long)total_frames) { g_gpuprof_frame = true; break; }
+            if (at == (long)total_frames) { g_gpuprof_frame = true; vk_ceiling_begin(true); break; }
             if (*p == ',') p++; else break;
         }
         {   // [GPUPROF-SLOW] XCDE_GPUPROF_SLOW=1: after 4 frames over 1 s in a row, the next frames (at most 4 a run) are profiled as above
@@ -2253,6 +2467,7 @@ static void quick_exit_handler(void) {
         if (trace) LOG("[vk] exit: waiting for the GPU\n");
         vkq_drain();
         sc_wait_idle(g_vk.dev);
+        rt_shutdown();
         if (trace) LOG("[vk] exit: saving the pipeline cache\n");
         for (int i = 0; i < 500 && atomic_load(&pc_saving); i++) SDL_Delay(10);  // (a periodic save still writing)
         vk_pipeline_cache_save();
@@ -2452,6 +2667,11 @@ void ui_window_init(void) {
         g_upscaler_auto_choice = auto_upscaler(g_settings.upscaler_auto);
         if (g_settings.upscaler_auto) {
             g_settings.upscaler = g_upscaler_auto_choice;
+        } else if (g_settings.upscaler == UPSCALE_FSR4_LITE) {
+            if (!fsr4_available()) {
+                g_settings.upscaler = tmp_fsr3_available() ? UPSCALE_FSR3 : UPSCALE_FSR1;
+                LOG("[upscaler] FSR 4 Lite unavailable, using %s\n", xcde_upscaler_name(g_settings.upscaler));
+            }
         } else if (g_settings.upscaler == UPSCALE_DLSS) {
             extern bool dlss_available(void);
             if (!dlss_available()) g_settings.upscaler = UPSCALE_FSR1;
@@ -2511,6 +2731,7 @@ void backend_reset(void) {
     extern void vk_exec_reset(void);
     vk_textures_reset();
     vk_exec_reset();
+    rt_reset();
     g_last_presented = NULL;
 }
 void backend_guest_memory_reset(void) {}  // (exec.c re-imports the heap on first use)
@@ -2525,6 +2746,41 @@ bool xcde_window_focused(void) { return atomic_load(&g_win_focused); }
 static _Atomic bool g_user_shot_req;
 void vk_request_user_screenshot(void) { atomic_store(&g_user_shot_req, true); }
 bool vk_consume_user_screenshot(void) { return atomic_exchange(&g_user_shot_req, false); }
+
+typedef struct {
+    const char *path;
+    int error;
+    bool retry;
+} SavePrompt;
+
+static void SDLCALL show_save_prompt(void *arg) {
+    SavePrompt *prompt = arg;
+    char message[2600];
+    snprintf(message, sizeof message,
+             "Could not save to %s\n%s\n\n"
+             "Check free space and permissions, or close apps using the save folder.\n"
+             "Cancel skips this save. Unsaved progress may be lost.",
+             prompt->path, strerror(prompt->error));
+    const SDL_MessageBoxButtonData buttons[] = {
+        {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Retry"},
+        {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Cancel"},
+    };
+    SDL_MessageBoxData dialog = {.flags = SDL_MESSAGEBOX_ERROR, .window = window,
+        .title = "Monado — Save failed", .message = message, .numbuttons = 2, .buttons = buttons};
+    int choice = -1;
+    if (!SDL_ShowMessageBox(&dialog, &choice)) LOG("[save] dialog failed: %s\n", SDL_GetError());
+    prompt->retry = choice == 1;
+}
+
+bool ui_retry_save(const char *path, int error) {
+    SavePrompt prompt = {.path = path, .error = error};
+    if (!atomic_load(&ui_ready)) return false;
+    if (!SDL_RunOnMainThread(show_save_prompt, &prompt, true)) {
+        LOG("[save] cannot queue dialog: %s\n", SDL_GetError());
+        return false;
+    }
+    return prompt.retry;
+}
 
 int ui_run(void) {
     ui_window_init();

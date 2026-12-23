@@ -779,6 +779,10 @@ wording and timing even when they share a media ID. Each track falls back to
 English independently. Local packet checks covered 383 clips per dub in nine
 languages. The new captions are machine-assisted drafts pending language review.
 
+## 2026-12-17 — T286, optional Linux and Windows texture generation
+
+Added on-demand Linux and Windows workers, checkbox activation and progress controls. The local HTTPS test resumed a staged pack and installed 7,603 losslessly compressed DDS files for 10,845 entries. The standalone tests rebuilt and verified 299 files. See ADR 0015 for the proposed Article I exception. Publication and full in-game visual verification remain pending.
+
 ## 2026-12-20 — custom: merge of upstream v21.0.1
 
 - Built on the 2026-12-07 pre2 merge (`custom-v21p2-merge`), so its decisions above still hold.
@@ -907,3 +911,28 @@ Lessons (also in `handoff-hud-menu-edges` notes and recomp-knowledge §11.2):
   marker sits higher than before over an enemy whose badge is not showing.
 - `tools/diag/guest_probe.py`: the method used here as a tool. It puts log lines or test changes into the
   generated C of single game functions and relinks the game library in seconds.
+
+## 2026-12-22 — custom: merge of upstream 195f29f (64 commits after v21.0.1, unreleased)
+
+- Two merge commits: up to PR #506, then Vulkan ray tracing (#508, #510), so ray tracing can be left out alone.
+- **HUD on frames taller than 16:9:** upstream's #486 moves HUD groups vertically when `hud_screen_edges` is on. The
+  16:10 edges here (T283) stay in charge on those frames, because they also cover menus and follow each game object.
+  Upstream's shift runs there only with `XCDE_UI_EDGES=0`; ultrawide placement is upstream's.
+- **Damage number size (#496)** works together with the 16:10 edges and the HUD size.
+- **`XCDE_BOOT_SAVE`:** upstream's Load list has the Monado autosave as its second row. The numbers keep their meaning
+  (0 = the game's autosave, 1 = file 00), and the run ends if the row holds another file.
+- **"Exit to Desktop"** title case now sits in upstream's shared strings (`desktop_exit_caption.c`).
+- `test_prop_lod` got the stubs it needs to link with custom's `graphics.c` and `foliage_distance.c`.
+- Tested on Windows, RTX 4090, 1920x1200, on copies of the saves: field HUD, Area Map scroll, battle HUD and quest
+  bubbles look the same as the build before (id `fa36f76cc07b8a65`). Boot slots 0, 1, 2, 3 and 4 load the right files.
+- Speed, slot 3 (Viliera Hill, standing still), fullscreen, DLSS, uncapped, HDR on, ray tracing off, 600 frames, three
+  interleaved runs each: before 120.6 / 110.8 / 111.5 fps, merge 117.6 / 111.1 / 121.5 fps. No measurable difference;
+  the two levels follow how long the load took, in both builds. Only this one place was measured.
+- Timed autosave (off by default): one written at 1 minute left the other save files byte-identical, and the build
+  before the merge still loads that folder. A "rename to ... save_0.journal failed" line in the log is the first try
+  of upstream's retry (#477); only "journal ... could not be written" means the save was refused.
+- Not checked: ray tracing switched on, HDR picture with upstream's new grading defaults, ultrawide, quick save,
+  deleting saves, Linux.
+- Open: the build before this merge crashed once in `nvnCommandBufferBindVertexBuffer` (bad command buffer pointer read
+  from the game's object) in 10 runs; not seen in 17 runs of the merge. That code is the same in both, so it can still
+  happen. Cause not found.

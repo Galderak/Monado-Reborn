@@ -95,5 +95,12 @@ int main(int argc, char **argv) {
     xcde_window_reuse_wait(&test_slot, wait_present, wait_gpu);
     assert(reuse_order == 2 && !test_slot.ticket && !test_slot.seq);
     assert(xcde_window_active(20, 3) == 3 && xcde_window_active(0, 3) == 3);
+    // [VEGA-FIX] AMD iGPU policy: Wave64 Vega on Windows vendor driver only; RDNA2/3+ Wave32 & RADV keep GPL/precompile
+    assert(xcde_amd_igpu_needs_vega_fix(0x1002, 1, false, 64));
+    assert(xcde_amd_igpu_needs_vega_fix(0x1002, 1, false, 0));
+    assert(!xcde_amd_igpu_needs_vega_fix(0x1002, 1, false, 32));
+    assert(!xcde_amd_igpu_needs_vega_fix(0x1002, 1, true, 64));
+    assert(!xcde_amd_igpu_needs_vega_fix(0x1002, 2, false, 64));
+    assert(!xcde_amd_igpu_needs_vega_fix(0x8086, 1, false, 64));
     puts("port core: adapter policy, fractional timing, caches, atomic INI OK"); return 0;
 }

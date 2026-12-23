@@ -133,9 +133,10 @@ static inline void gfx_overlay(uint8_t *p,uint64_t b) {
         p[0x3ad]=0; // Shadows Off also suppresses cloud-shadow contribution.
     }
     // [XCDE] Shadow cascade distance scaling (live per-view config overlay):
-    // 0x394/0x398/0x39c = cascade 0/1/2 ortho half-extents; 0x378/0x37c/0x380 = forward offsets;
-    // 0x36c/0x370/0x374 = ortho Z depth ranges (widened modestly so tall terrain doesn't clip).
-    // Cascade 0 scales conservatively to keep near-camera shadow texels sharp at 2048px.
+    // 0x394/0x398/0x39c = cascade 0/1/2 ortho XY half-extents.
+    // Leave 0x378..0x380 (ortho zNear, ~-1054..-1365m) and 0x36c..0x374 (ortho zRange, ~1522m)
+    // untouched: scaling zNear by xy_scale while scaling zRange less pushed zFar = zNear + zRange
+    // behind the camera, causing cascade Z-clipping flicker and halving 16-bit depth precision.
     int sdist = gfx_value(b, GFX_SHADOW_DISTANCE);
     if (sdist >= 1 && sdist <= 3) {
         static const float xy_scale[4][3] = {
@@ -144,28 +145,15 @@ static inline void gfx_overlay(uint8_t *p,uint64_t b) {
             {2.00f, 2.25f, 2.00f}, // Far (2x)
             {2.50f, 3.25f, 3.00f}, // Ultra (3x)
         };
-        static const float z_scale[4][3] = {
-            {1.00f, 1.00f, 1.00f},
-            {1.25f, 1.30f, 1.25f},
-            {1.50f, 1.60f, 1.50f},
-            {1.75f, 2.00f, 2.00f},
-        };
         static const unsigned ext_off[3] = {0x394, 0x398, 0x39c};
-        static const unsigned fwd_off[3] = {0x378, 0x37c, 0x380};
-        static const unsigned zrg_off[3] = {0x36c, 0x370, 0x374};
         for (unsigned k = 0; k < 3; k++) {
-            const unsigned offs[3] = {ext_off[k], fwd_off[k], zrg_off[k]};
-            const float scales[3] = {xy_scale[sdist][k], xy_scale[sdist][k], z_scale[sdist][k]};
-            for (unsigned j = 0; j < 3; j++) {
-                uint32_t bits; float val;
-                memcpy(&bits, p + offs[j], 4);
-                if ((bits & 0x7f800000u) == 0x7f800000u) continue; // skip NaN/Inf
-                memcpy(&val, &bits, 4);
-                // Forward offsets (0x378..0x380) can be signed; extents/Z-ranges are positive.
-                if (j == 1 ? (val != 0.0f && val > -1e6f && val < 1e6f) : (val > 0.0f && val < 1e6f)) {
-                    val *= scales[j];
-                    memcpy(p + offs[j], &val, 4);
-                }
+            uint32_t bits; float val;
+            memcpy(&bits, p + ext_off[k], 4);
+            if ((bits & 0x7f800000u) == 0x7f800000u) continue; // skip NaN/Inf
+            memcpy(&val, &bits, 4);
+            if (val > 0.0f && val < 1e6f) {
+                val *= xy_scale[sdist][k];
+                memcpy(p + ext_off[k], &val, 4);
             }
         }
     }
@@ -176,7 +164,12 @@ extern "C" {
 void xcde_graphics_publish(const GraphicsOptions *o);
 bool xcde_graphics_bloom_enhanced(void);
 int xcde_graphics_shadow_filter(void);
-void xcde_graphics_taa_off(bool off);  // the game's temporal AA off this frame (runtime/hle/graphics.c)
+void xcde_graphics_taa_off(bool off);     // the game's temporal AA off this frame (runtime/hle/graphics.c)
+void xcde_graphics_ssr_off(bool off);     // the game's SSR off this frame while RT reflections are active (runtime/hle/graphics.c)
+void xcde_graphics_ao_off(bool off);      // the game's TSSAO/GTAO/SSAO off this frame while RT GI/AO is active
+void xcde_graphics_shadows_off(bool off); // the game's raster shadow maps & cloud shadows off while RT shadows are active
+bool xcde_graphics_shadow_light_dir(float out_dir[3]); // live world-space shadow-caster direction from XCDE light manager
+float xcde_graphics_shadow_strength(void);             // live pre-override authored shadow strength [0..1] from render config 0x368
 void xcde_graphics_copy(uint64_t destination);
 void xcde_graphics_forget(uint64_t destination);
 void xcde_graphics_begin(uint64_t destination);

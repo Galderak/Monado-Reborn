@@ -61,6 +61,8 @@ BINDINGS_C = r'''
 #include <stdio.h>
 #include <string.h>
 #include "input_bind.h"
+#include "settings.h"
+Settings g_settings = {0};
 int input_pad_family(void) { return 0; }
 int input_face_label_button(int i) { return i; }
 void rt_logf(const char *fmt, ...) { (void)fmt; }
@@ -183,7 +185,10 @@ class ManifestSettings(unittest.TestCase):
         self.assertIn('else if (!strcmp(k, "cheat_" #name)) g_settings.cheat_##name', parser)
         for key in sorted(self.written_keys()):
             cheat = re.fullmatch(r'cheat_(\w+?)(?:_percent)?', key)
-            if key.startswith('mod_'):
+            if key.startswith('ultra_'):
+                self.assertIn('ultra_parse(k, v)', parser)
+                self.assertIn('"'+key[6:]+'"', text('runtime/ultra_options.h'))
+            elif key.startswith('mod_'):
                 self.assertIn('!strncmp(k, "mod_", 4)', parser)
             elif cheat and cheat[1] in cheats:
                 continue
@@ -507,7 +512,10 @@ class AchievementListDraft(unittest.TestCase):
         draft = make_list.build_list(awards, texts, '>=22.0.0')
         self.assertEqual((draft['format'], draft['game'], draft['source'], draft['versions']),
                          (1, 'monado-fix-portable', 'events', '>=22.0.0'))
-        first, hidden = draft['achievements']
+        first, hidden, win = draft['achievements']
+        self.assertEqual((win['id'], win['event'], win['type'], win['points']),
+                         (201, 'main_story_clear', 'win', 50))
+        self.assertIn(f'rl_ach_event("{win["event"]}")', text('runtime/hle/achievements.c'))
         self.assertEqual(first, {'id': 1, 'title': 'Do a lot of damage.', 'description': 'Dealt 3000 damage.',
                                  'points': 5, 'event': 'award_1'})
         self.assertEqual((hidden['title'], hidden['points'], hidden['event']),

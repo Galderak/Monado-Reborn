@@ -17,6 +17,11 @@ static void test_fnv_and_filenames(void) {
     bool is_dds = false;
     assert(tex_override_parse_filename("0123456789abcdef.dds", &parsed, &is_dds));
     assert(parsed == 0x0123456789abcdefull && is_dds);
+#if defined(__linux__) || defined(_WIN32)
+    assert(tex_override_parse_filename("0123456789abcdef.DDS.ZST", &parsed, &is_dds) && is_dds);
+#endif
+    assert(!tex_override_parse_filename("0123456789abcdef.zst", &parsed, &is_dds));
+    assert(!tex_override_parse_filename("0123456789abcdef.png.zst", &parsed, &is_dds));
 
     assert(tex_override_parse_filename("FEDCBA9876543210_shulk_face.PNG", &parsed, &is_dds));
     assert(parsed == 0xfedcba9876543210ull && !is_dds);

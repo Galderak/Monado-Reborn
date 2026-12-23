@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "../hle.h"
+#include "../settings.h"
 #include "../input_bind.h"
 #include "../key_names.h"
 
@@ -238,6 +239,7 @@ bool bind_capture_event(const SDL_Event *e) {
             return true;
         }
         // F1 (menu), F9 (frame dump), F11 (fullscreen) stay the overlay's; a controller capture ignores keys
+        if (g_settings.hotkey_quick_save && (int)e->key.scancode == g_settings.hotkey_quick_save) return true;
         if (dev == BIND_DEV_PAD || e->key.scancode == SDL_SCANCODE_F1 || e->key.scancode == SDL_SCANCODE_F9 ||
             e->key.scancode == SDL_SCANCODE_F11 || e->key.scancode >= SDL_SCANCODE_COUNT) return true;
         cap_dev = -1;

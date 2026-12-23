@@ -1,6 +1,7 @@
 // [XCDE] Test shortcut: XCDE_BOOT_SAVE=N loads save slot N straight from the title, in code. Test runs (routes,
 // benches, tours) use it instead of menu input, so a slower or faster boot can never pick another slot.
-//   XCDE_BOOT_SAVE=N    list index: 0 = autosave, 1.. = manual saves (as the Load Game list shows them)
+//   XCDE_BOOT_SAVE=N    0 = the game's autosave, 1.. = manual saves (1 = file 00). The Load Game list has the Monado
+//                       autosave as its second row (expanded_saves.c), so manual save N is list row N + 1
 //   XCDE_BOOT_STORY=1   load from the Future Connected list instead of the main story (default 0)
 // Only the game's own code runs: the title menu's idle state gets its Load Game row selected and confirmed (no
 // input event), then the load list's idle state gets slot N selected and goes straight to the native load
@@ -111,10 +112,10 @@ bool xcde_boot_save_list(Cpu *c) {
     if (!range(ui, 0xb0)) return false;
     if (LD32(ui + UI_MODE) != UI_MODE_LOAD)
         FATAL("[boot-save] the title opened a save list, not a load list (mode %u)\n", LD32(ui + UI_MODE));
-    uint32_t total = LD32(ui + UI_TOTAL);
-    if ((uint32_t)slot >= total) FATAL("[boot-save] slot %d is outside the load list (%u entries)\n", slot, total);
+    uint32_t total = LD32(ui + UI_TOTAL), row = slot ? (uint32_t)slot + 1 : 0;
+    if (row >= total) FATAL("[boot-save] slot %d is outside the load list (%u entries)\n", slot, total);
     uint32_t before = LD32(ui + UI_SELECTED);
-    ST32(ui + UI_SELECTED, (uint32_t)slot);
+    ST32(ui + UI_SELECTED, row);
     uint32_t identity = (uint32_t)native_call(c, RECORD_IDENTITY, ui);
     if ((identity & 0xffff) == EMPTY_FILE) {
         ST32(ui + UI_SELECTED, before);  // not scanned yet or empty: leave the list as it was and wait
@@ -122,6 +123,10 @@ bool xcde_boot_save_list(Cpu *c) {
             FATAL("[boot-save] slot %d is empty (still empty after %d frames of save scan)\n", slot, list_waits);
         return false;
     }
+    // (the list's rows moved once, with upstream's Monado autosave row: never load a save the caller did not name)
+    if ((identity & 0xffffff) != (slot ? (uint32_t)slot - 1 : 0x10000u))
+        FATAL("[boot-save] load list row %u holds file %u%s, not slot %d\n", row, identity & 0xffff,
+              (identity >> 16) & 0xff ? " (autosave)" : "", slot);
     phase = 2;
     anchor = renderer_present_count();
     LOG("[boot-save] load list: slot %d (file %u%s) selected in code after %d frames; native load starts "

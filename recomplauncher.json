@@ -15,7 +15,7 @@
     }
   ],
   "start": {
-    "program": ["build/xcde.exe", "Monado-x86_64.AppImage", "AppRun"],
+    "program": ["build/xcde_launcher.exe", "Monado-x86_64.AppImage", "AppRun"],
     "args": ["--game", "{input:game}"],
     "env": { "MONADO_DATA_ROOT": "{install}" }
   },
@@ -61,6 +61,7 @@
     }
   ],
   "folders": {
+    "mods": [{ "path": "{install}/mods" }],
     "saves": [{ "path": "{install}/save" }],
     "logs": [{ "path": "{install}/build" }],
     "crash": [{ "path": "{install}/crash" }]
@@ -72,6 +73,17 @@
     { "id": "Troubleshooting", "advanced": true }
   ],
   "settings": [
+    {"id": "ultra_preset", "label": "Texture enhancement", "group": "Ultra Textures", "help": "Play asks before downloading or generating missing textures. Essential includes main characters, materials, interface and fonts. Complete adds all other components. Choose Custom and show advanced options to pick individual components.", "choices": [{"label": "Off", "set": {"ultra_preset": "off"}}, {"label": "Essential", "set": {"ultra_preset": "essential"}}, {"label": "Complete", "set": {"ultra_preset": "complete"}}, {"label": "Custom", "set": {"ultra_preset": "custom"}}], "defaults": {"ultra_preset": "off"}},
+    {"id": "ultra_language", "label": "Interface language", "group": "Ultra Textures", "help": "Choose localized tutorials, artwork and fonts. Shared textures are always included.", "choices": [{"label": "Follow game", "set": {"ultra_language": "auto"}}, {"label": "English", "set": {"ultra_language": "en-US"}}, {"label": "Spanish", "set": {"ultra_language": "es"}}, {"label": "French", "set": {"ultra_language": "fr"}}, {"label": "German", "set": {"ultra_language": "de"}}, {"label": "Italian", "set": {"ultra_language": "it"}}, {"label": "Japanese", "set": {"ultra_language": "ja"}}, {"label": "Korean", "set": {"ultra_language": "ko"}}, {"label": "Simplified Chinese", "set": {"ultra_language": "zh-Hans"}}, {"label": "Traditional Chinese", "set": {"ultra_language": "zh-Hant"}}, {"label": "All languages", "set": {"ultra_language": "all"}}], "defaults": {"ultra_language": "auto"}},
+    {"id": "ultra_manage", "label": "Manage on next Play", "group": "Ultra Textures", "help": "Open texture management once to repair, update, retry or uninstall. Leaving this off skips the window when textures are ready.", "choices": [{"label": "Off", "set": {"ultra_manage": "0"}}, {"label": "On", "set": {"ultra_manage": "1"}}], "defaults": {"ultra_manage": "0"}},
+    {"id": "ultra_characters", "label": "Main characters", "group": "Ultra Textures", "help": "Include main characters in the Custom preset.", "advanced": true, "when": {"ultra_preset": "custom"}, "choices": [{"label": "Off", "set": {"ultra_characters": "0"}}, {"label": "On", "set": {"ultra_characters": "1"}}], "defaults": {"ultra_characters": "1"}},
+    {"id": "ultra_world", "label": "World", "group": "Ultra Textures", "help": "Include world in the Custom preset.", "advanced": true, "when": {"ultra_preset": "custom"}, "choices": [{"label": "Off", "set": {"ultra_world": "0"}}, {"label": "On", "set": {"ultra_world": "1"}}], "defaults": {"ultra_world": "1"}},
+    {"id": "ultra_npcs", "label": "NPCs", "group": "Ultra Textures", "help": "Include npcs in the Custom preset.", "advanced": true, "when": {"ultra_preset": "custom"}, "choices": [{"label": "Off", "set": {"ultra_npcs": "0"}}, {"label": "On", "set": {"ultra_npcs": "1"}}], "defaults": {"ultra_npcs": "1"}},
+    {"id": "ultra_enemies", "label": "Enemies", "group": "Ultra Textures", "help": "Include enemies in the Custom preset.", "advanced": true, "when": {"ultra_preset": "custom"}, "choices": [{"label": "Off", "set": {"ultra_enemies": "0"}}, {"label": "On", "set": {"ultra_enemies": "1"}}], "defaults": {"ultra_enemies": "1"}},
+    {"id": "ultra_props", "label": "Props", "group": "Ultra Textures", "help": "Include props in the Custom preset.", "advanced": true, "when": {"ultra_preset": "custom"}, "choices": [{"label": "Off", "set": {"ultra_props": "0"}}, {"label": "On", "set": {"ultra_props": "1"}}], "defaults": {"ultra_props": "1"}},
+    {"id": "ultra_weapons", "label": "Weapons", "group": "Ultra Textures", "help": "Include weapons in the Custom preset.", "advanced": true, "when": {"ultra_preset": "custom"}, "choices": [{"label": "Off", "set": {"ultra_weapons": "0"}}, {"label": "On", "set": {"ultra_weapons": "1"}}], "defaults": {"ultra_weapons": "1"}},
+    {"id": "ultra_interface", "label": "Interface and fonts", "group": "Ultra Textures", "help": "Include interface and fonts in the Custom preset.", "advanced": true, "when": {"ultra_preset": "custom"}, "choices": [{"label": "Off", "set": {"ultra_interface": "0"}}, {"label": "On", "set": {"ultra_interface": "1"}}], "defaults": {"ultra_interface": "1"}},
+    {"id": "ultra_materials", "label": "Character materials", "group": "Ultra Textures", "help": "Include character materials in the Custom preset.", "advanced": true, "when": {"ultra_preset": "custom"}, "choices": [{"label": "Off", "set": {"ultra_materials": "0"}}, {"label": "On", "set": {"ultra_materials": "1"}}], "defaults": {"ultra_materials": "1"}},
     {
       "id": "fullscreen", "label": "Window",
       "group": "Display",
@@ -166,7 +178,9 @@
             "fur_blur": "original",
             "texture_filtering": "16x",
             "shadow_map_resolution": "2048",
-            "prop_lod": "ultra"
+            "prop_lod": "ultra",
+            "environment_draw_distance": "100",
+            "actor_distance": "1x"
           }
         },
         {
@@ -199,7 +213,9 @@
             "fur_blur": "original",
             "texture_filtering": "16x",
             "shadow_map_resolution": "original",
-            "prop_lod": "original"
+            "prop_lod": "original",
+            "environment_draw_distance": "100",
+            "actor_distance": "1x"
           }
         },
         {
@@ -232,7 +248,9 @@
             "fur_blur": "original",
             "texture_filtering": "8x",
             "shadow_map_resolution": "original",
-            "prop_lod": "original"
+            "prop_lod": "original",
+            "environment_draw_distance": "100",
+            "actor_distance": "1x"
           }
         },
         {
@@ -265,7 +283,9 @@
             "fur_blur": "original",
             "texture_filtering": "original",
             "shadow_map_resolution": "original",
-            "prop_lod": "low"
+            "prop_lod": "low",
+            "environment_draw_distance": "75",
+            "actor_distance": "1x"
           }
         },
         {
@@ -298,7 +318,9 @@
             "fur_blur": "off",
             "texture_filtering": "original",
             "shadow_map_resolution": "original",
-            "prop_lod": "low"
+            "prop_lod": "low",
+            "environment_draw_distance": "50",
+            "actor_distance": "0.5x"
           }
         }
       ],
@@ -330,7 +352,9 @@
         "fur_blur": "original",
         "texture_filtering": "original",
         "shadow_map_resolution": "original",
-        "prop_lod": "original"
+        "prop_lod": "original",
+        "environment_draw_distance": "100",
+        "actor_distance": "1x"
       }
     },
     {
@@ -416,6 +440,36 @@
         { "label": "On", "set": { "game_blur": "1" } }
       ],
       "defaults": { "game_blur": "0" }
+    },
+    {
+      "id": "rt_gi", "label": "RT global illumination",
+      "group": "Graphics",
+      "help": "Trace indirect lighting and shadows on GPUs with Vulkan ray query support.",
+      "choices": [
+        { "label": "Off", "set": { "rt_gi": "0" } },
+        { "label": "On", "set": { "rt_gi": "1" } }
+      ],
+      "defaults": { "rt_gi": "0" }
+    },
+    {
+      "id": "rt_reflections", "label": "RT reflections",
+      "group": "Graphics",
+      "help": "Trace reflections on GPUs with Vulkan ray query support.",
+      "choices": [
+        { "label": "Off", "set": { "rt_reflections": "0" } },
+        { "label": "On", "set": { "rt_reflections": "1" } }
+      ],
+      "defaults": { "rt_reflections": "0" }
+    },
+    {
+      "id": "rt_half_res", "label": "RT half resolution",
+      "group": "Graphics",
+      "help": "Trace rays at half resolution to reduce GPU load when ray tracing is enabled.",
+      "choices": [
+        { "label": "Off", "set": { "rt_half_res": "0" } },
+        { "label": "On", "set": { "rt_half_res": "1" } }
+      ],
+      "defaults": { "rt_half_res": "1" }
     },
     {
       "id": "depth_of_field", "label": "Depth of field",
@@ -1466,6 +1520,7 @@
     "2": "Monado couldn't find your copy of the game (the folder with exefs and romfs). Pick it again on the game's page."
   },
   "actions": [
+    { "id": "mods", "label": "Open Mods Folder", "open": "mods" },
     { "id": "saves", "label": "Saves", "help": "Your save files.", "open": "saves" },
     { "id": "logs", "label": "Logs", "help": "The game's logs, useful when reporting a problem.", "open": "logs" },
     { "id": "crash", "label": "Crash reports", "help": "Crash dumps from a run that failed.", "open": "crash" }

@@ -585,9 +585,10 @@ _LOCAL_ISA_FLAGS = None
 
 
 def local_isa_flags():
-    """Safe scalar/128-bit host ISA extensions for locally-built lasgame (never redistributed).
-    Enables hardware FMA (removing runtime simd_host_fma checks in runtime/simd.h) and BMI/LZCNT without
-    enabling 256-bit AVX2 auto-vectorization (which regressed Zen+). Disable with MONADO_GAMEBUILD_NATIVE=0."""
+    """Host ISA extensions for locally-built lasgame (never redistributed).
+    Enables x86-64-v3 (AVX/AVX2, FMA3, BMI1/BMI2, F16C, MOVBE, LZCNT) with -mprefer-vector-width=128 so
+    modern CPUs get full v3 + hardware FMA without 256-bit auto-vectorization regressing Zen+. Falls back to
+    individual safe flags or the x86_64_v2 baseline on older CPUs. Disable with MONADO_GAMEBUILD_NATIVE=0."""
     global _LOCAL_ISA_FLAGS
     if _LOCAL_ISA_FLAGS is not None:
         return _LOCAL_ISA_FLAGS
@@ -601,14 +602,19 @@ def local_isa_flags():
             for line in cpuinfo.splitlines():
                 if line.startswith('flags'):
                     feats = set(line.split(':', 1)[1].split())
-                    if 'fma' in feats:
-                        flags.append('-mfma')
-                    if 'bmi1' in feats:
-                        flags.append('-mbmi')
-                    if 'bmi2' in feats:
-                        flags.append('-mbmi2')
-                    if 'abm' in feats or 'lzcnt' in feats:
-                        flags.append('-mlzcnt')
+                    has_v3 = ({'avx', 'avx2', 'bmi1', 'bmi2', 'f16c', 'fma', 'movbe'} <= feats
+                              and ('abm' in feats or 'lzcnt' in feats))
+                    if has_v3:
+                        flags.extend(['-march=x86_64_v3', '-mprefer-vector-width=128'])
+                    else:
+                        if 'fma' in feats:
+                            flags.append('-mfma')
+                        if 'bmi1' in feats:
+                            flags.append('-mbmi')
+                        if 'bmi2' in feats:
+                            flags.append('-mbmi2')
+                        if 'abm' in feats or 'lzcnt' in feats:
+                            flags.append('-mlzcnt')
                     break
         except OSError:
             pass
@@ -616,9 +622,9 @@ def local_isa_flags():
         try:
             import ctypes
             # PF_AVX2_INSTRUCTIONS_AVAILABLE (40): every x86-64 CPU with AVX2 (Haswell+/Excavator+/Zen+)
-            # also supports FMA3, BMI1, BMI2 and LZCNT. Avoids raw CPUID execution (CFG / GitHub #104).
+            # supports full x86-64-v3 (AVX2, FMA3, BMI1/2, F16C, MOVBE, LZCNT). Avoids raw CPUID (CFG / #104).
             if ctypes.windll.kernel32.IsProcessorFeaturePresent(40):
-                flags.extend(['-mfma', '-mbmi', '-mbmi2', '-mlzcnt'])
+                flags.extend(['-march=x86_64_v3', '-mprefer-vector-width=128'])
         except (OSError, AttributeError):
             pass
     _LOCAL_ISA_FLAGS = flags

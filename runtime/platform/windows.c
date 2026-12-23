@@ -743,7 +743,9 @@ static ssize_t prw(int fd, void *buf, size_t n, off_t off, bool write) {
         BOOL ok = write ? WriteFile(h, (const char *)buf + done, chunk, &got, &ov)
                         : ReadFile(h, (char *)buf + done, chunk, &got, &ov);
         if (!ok) {
-            if (GetLastError() == ERROR_HANDLE_EOF) break;
+            DWORD error = GetLastError();
+            if (error == ERROR_HANDLE_EOF) break;
+            xcde_errno_from_win32(error);
             return done ? (ssize_t)done : -1;
         }
         if (!got) break;

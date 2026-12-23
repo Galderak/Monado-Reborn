@@ -102,8 +102,14 @@ static void test_session(void) {
     c.x[19] = 0;  // (outside the table: not sent)
     xcde_award_unlocked(&c);
 
+    c.x[19] = 0;  // ordinary save
+    xcde_achievements_story_save(&c);
     xcde_achievements_save_loaded();
     read_until("\"t\":\"save_loaded\"");
+    assert(!strstr(g_received, "main_story_clear"));
+    c.x[19] = 1;
+    xcde_achievements_story_save(&c);
+    read_until("\"name\":\"main_story_clear\"");
 
     xcde_achievements_cheats(true);
     xcde_achievements_cheats(true);  // (a session is marked once)
@@ -112,7 +118,7 @@ static void test_session(void) {
     xcde_award_unlocked(&c);
     read_until("\"name\":\"award_200\"");
     assert(count("\"t\":\"casual\"") == 1);
-    assert(count("\"t\":\"event\"") == 2);
+    assert(count("\"t\":\"event\"") == 3);
     assert(!strstr(g_received, "award_0"));
 
     close(g_peer);

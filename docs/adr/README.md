@@ -20,3 +20,4 @@ supersedes it.
 | [0012](0012-native-fsr4-lite.md) | Optional native FSR 4.1.2 Lite INT8 (Linux) | Accepted | 2026-11-13 |
 | [0013](0013-variant-seed-publication.md) | Publish the precompilation variant seed despite Article I | Accepted | 2026-11-20 (accepted 2026-12-02) |
 | [0014](0014-bundled-subtitle-catalogs.md) | Bundle project subtitle catalogs | Proposed | 2026-12-07 |
+| [0015](0015-optional-texture-worker.md) | Optional Linux and Windows texture workers | Proposed | 2026-12-17 |

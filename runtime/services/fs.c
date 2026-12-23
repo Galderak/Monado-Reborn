@@ -13,6 +13,7 @@
 #include "../hle.h"
 #include "../platform.h"
 #include "../rando.h"
+#include "../autosave_history.h"
 #include "../ipc.h"
 #include "../host/utf8_path.h"  // [XCDE] T278: UTF-8 paths through the wide APIs
 #include "romfs_virtual.h"  // [XCDE]
@@ -26,10 +27,16 @@
 #define FS_PATH_NOT_FOUND MAKE_RESULT(2, 1)
 #define FS_PATH_EXISTS MAKE_RESULT(2, 2)
 #define FS_TARGET_LOCKED MAKE_RESULT(2, 7)
+#define FS_IO_ERROR MAKE_RESULT(2, 4000)
 #define FS_NOT_EMPTY MAKE_RESULT(2, 8)
 
 const char *g_save_dir = "save";
 static int romfs_fd = -1;
+static bool user_journal_mounted;
+
+bool xcde_manual_delete_available(void) {
+    return __atomic_load_n(&user_journal_mounted, __ATOMIC_RELAXED);
+}
 
 // ------------------------------------------------------------------ RomFS file index (offset -> path)
 typedef struct { uint64_t start, size; char *path; int fd; const uint8_t *mem; } Overlay;
@@ -63,6 +70,7 @@ RT_ON_RESET(fs_reset) {
     if (romfs_fd >= 0) close(romfs_fd);
     romfs_fd = -1;
     g_save_dir = "save";
+    __atomic_store_n(&user_journal_mounted, false, __ATOMIC_RELAXED);
 }
 
 static int rom_cmp(const void *a, const void *b) {
@@ -427,8 +435,9 @@ static Service *open_romfs_storage(void) {
 
 // ------------------------------------------------------------------ host-directory filesystem
 typedef struct { char root[1024]; bool save; int journal; } HostFs;  // (save: a save_N mount; journal: below, or -1)
-typedef struct { int fd; char path[1100]; char root[1024]; bool save; int journal; } HostFile;  // (root: its mount)
+typedef struct { int fd; char path[1100]; char root[1024]; bool save; int journal; unsigned generation; } HostFile;  // (root: its mount)
 typedef struct { XcdeDir *d; char path[1024]; int mode; } HostDir;
+static void file(Service *s, IpcReq *req, IpcResp *resp);
 static int journal_touch(int j);  // (save commits, below)
 
 static const char *in_path(IpcReq *req, int i) {
@@ -445,7 +454,20 @@ static uint32_t errno_result(void) {
     if (errno == ENOENT || errno == ENOTDIR) return FS_PATH_NOT_FOUND;
     if (errno == EEXIST) return FS_PATH_EXISTS;
     if (errno == ENOTEMPTY) return FS_NOT_EMPTY;
-    return MAKE_RESULT(2, 4000);
+    return FS_IO_ERROR;
+}
+
+// Capture the original OS error before cleanup, logging or another file operation.
+static int save_io_failure(const char *operation, const char *path) {
+    int error = errno ? errno : EIO;
+#ifdef _WIN32
+    unsigned long native = _doserrno;
+    LOG("[save] %s %s failed: win32=%lu errno=%d (%s)\n", operation, path, native, error, strerror(error));
+#else
+    LOG("[save] %s %s failed: errno=%d (%s)\n", operation, path, error, strerror(error));
+#endif
+    errno = error;
+    return -1;
 }
 
 static int fsync_retry(int fd) {
@@ -471,7 +493,7 @@ static int pwrite_all(int fd, const void *buf, size_t size, int64_t off) {
     return 0;
 }
 
-static void file(Service *s, IpcReq *req, IpcResp *resp) {
+static void file_request(Service *s, IpcReq *req, IpcResp *resp) {
     HostFile *f = s->state;
     switch (req->cmd) {
     case 0: {  // Read(option, offset, size) -> B
@@ -506,13 +528,14 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
             errno = EINVAL; resp->result = errno_result(); break;
         }
         if (f->save && quickstep_save_prepare(f->root, f->path, (void *)(uintptr_t)a->addr, off, size, &plan)) {
-            resp->result = errno_result(); break;
+            resp->result = FS_IO_ERROR; break;
         }
-        if (journal_touch(f->journal)) { resp->result = errno_result(); break; }
+        if (journal_touch(f->journal)) { resp->result = FS_IO_ERROR; break; }
         if (pwrite_all(f->fd, (const void *)(uintptr_t)a->addr, (size_t)size, off)) {
-            resp->result = errno_result();
+            if (f->save) save_io_failure("write", f->path);
+            resp->result = f->save ? FS_IO_ERROR : errno_result();
         } else if (plan.tracked && quickstep_save_stage(f->root, &plan)) {
-            resp->result = errno_result();
+            resp->result = FS_IO_ERROR;
         } else if (f->save) {
             xcde_overflow_stash_save_write(f->root, f->path, (const void *)(uintptr_t)a->addr, off, size);  // [XCDE] GH-379
             extern void flags_ext_save_written(const char *path, uint64_t addr, int64_t off, int64_t size);
@@ -522,11 +545,17 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
     }
     case 2:
         if (f->save) LOG("[save] flush %s\n", f->path);
-        if (fsync_retry(f->fd)) resp->result = errno_result();
+        if (fsync_retry(f->fd)) {
+            if (f->save) save_io_failure("flush", f->path);
+            resp->result = f->save ? FS_IO_ERROR : errno_result();
+        }
         break;
     case 3:
-        if (journal_touch(f->journal)) { resp->result = errno_result(); break; }
-        if (ftruncate(f->fd, IN(int64_t, 0))) resp->result = errno_result();
+        if (journal_touch(f->journal)) { resp->result = FS_IO_ERROR; break; }
+        if (ftruncate(f->fd, IN(int64_t, 0))) {
+            if (f->save) save_io_failure("resize", f->path);
+            resp->result = f->save ? FS_IO_ERROR : errno_result();
+        }
         break;
     case 4: {
         struct stat sb;
@@ -612,16 +641,21 @@ static int rm_rf(const char *p, bool keep_root) {
 // the last Commit the mount's directory is copied to <root>.journal (built as .journal.tmp, then renamed); Commit flushes
 // the files to disk and drops it. The first mount that finds a journal (the game crashed or was killed mid-save) puts it
 // back, so the game never reads a torn save: it gets the last committed one, as on the console.
-typedef struct { char root[1024]; bool dirty; } SaveJournal;
+typedef struct {
+    char root[1024];
+    bool dirty, cleaning, retiring, restore_pending, cancelled;
+    unsigned generation;  // open handles from a discarded tree must never write to its replacement
+    pthread_t cleanup;
+} SaveJournal;
 static SaveJournal g_journals[8];
 static int g_njournals;
 static pthread_mutex_t g_journal_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int copy_tree(const char *from, const char *to) {
     XcdeDir *d = xcde_opendir(from);
-    if (!d) return -1;
-    if (xcde_utf8_mkdir(to) && errno != EEXIST) { xcde_closedir(d); return -1; }
+    if (!d) return save_io_failure("list", from);
     int rc = 0;
+    if (xcde_utf8_mkdir(to) && errno != EEXIST) rc = save_io_failure("mkdir", to);
     XcdeDirent *e;
     while (!rc && (e = xcde_readdir(d))) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
@@ -629,16 +663,18 @@ static int copy_tree(const char *from, const char *to) {
         snprintf(a, sizeof a, "%s/%s", from, e->d_name);
         snprintf(b, sizeof b, "%s/%s", to, e->d_name);
         struct stat sb;
-        if (xcde_utf8_stat(a, &sb)) { rc = -1; break; }
+        if (xcde_utf8_stat(a, &sb)) { rc = save_io_failure("stat", a); break; }
         if (S_ISDIR(sb.st_mode)) { rc = copy_tree(a, b); continue; }
-        int in = xcde_utf8_open(a, O_RDONLY | O_BINARY, 0), out = xcde_utf8_open(b, O_CREAT | O_TRUNC | O_WRONLY | O_BINARY, 0644);
+        int in = xcde_utf8_open(a, O_RDONLY | O_BINARY, 0);
+        if (in < 0) { rc = save_io_failure("open for reading", a); break; }
+        int out = xcde_utf8_open(b, O_CREAT | O_TRUNC | O_WRONLY | O_BINARY, 0644);
         char buf[65536];
-        if (in < 0 || out < 0) rc = -1;
+        if (out < 0) rc = save_io_failure("open for writing", b);
         while (!rc) {
             ssize_t n = read(in, buf, sizeof buf);
             if (n < 0) {
                 if (errno == EINTR) continue;
-                rc = -1; break;
+                rc = save_io_failure("read", a); break;
             }
             if (!n) break;
             const char *p = buf;
@@ -647,25 +683,29 @@ static int copy_tree(const char *from, const char *to) {
                 ssize_t w = write(out, p, left);
                 if (w < 0) {
                     if (errno == EINTR) continue;
-                    rc = -1; break;
+                    rc = save_io_failure("write", b); break;
                 }
                 if (!w) { errno = EIO; rc = -1; break; }
                 p += w;
                 left -= (size_t)w;
             }
         }
-        if (!rc && fsync_retry(out)) rc = -1;
-        if (in >= 0 && close(in) && !rc) rc = -1;
-        if (out >= 0 && close(out) && !rc) rc = -1;
+        if (!rc && fsync_retry(out)) rc = save_io_failure("flush", b);
+        int error = rc ? errno : 0;
+        if (close(in) && !rc) { rc = save_io_failure("close", a); error = errno; }
+        if (out >= 0 && close(out) && !rc) { rc = save_io_failure("close", b); error = errno; }
+        if (rc) errno = error;
     }
+    int error = errno;
     xcde_closedir(d);
+    if (rc) errno = error;
     return rc;
 }
 
 // Flush every file in the tree; report the first failure instead of treating an unflushed save as committed.
 static int fsync_tree(const char *p) {
     XcdeDir *d = xcde_opendir(p);
-    if (!d) return -1;
+    if (!d) return save_io_failure("list", p);
     int rc = 0, error = 0;
     XcdeDirent *e;
     while ((e = xcde_readdir(d))) {
@@ -673,15 +713,15 @@ static int fsync_tree(const char *p) {
         char c[2048];
         snprintf(c, sizeof c, "%s/%s", p, e->d_name);
         struct stat sb;
-        if (xcde_utf8_stat(c, &sb)) { if (!rc) { rc = -1; error = errno; } continue; }
+        if (xcde_utf8_stat(c, &sb)) { if (!rc) { rc = save_io_failure("stat", c); error = errno; } continue; }
         if (S_ISDIR(sb.st_mode)) {
             if (fsync_tree(c) && !rc) { rc = -1; error = errno; }
             continue;
         }
         int fd = xcde_utf8_open(c, O_RDWR | O_BINARY, 0);
-        if (fd < 0) { if (!rc) { rc = -1; error = errno; } continue; }
-        if (fsync_retry(fd) && !rc) { rc = -1; error = errno; }
-        if (close(fd) && !rc) { rc = -1; error = errno; }
+        if (fd < 0) { if (!rc) { rc = save_io_failure("open for flush", c); error = errno; } continue; }
+        if (fsync_retry(fd) && !rc) { rc = save_io_failure("flush", c); error = errno; }
+        if (close(fd) && !rc) { rc = save_io_failure("close", c); error = errno; }
     }
     xcde_closedir(d);
     if (rc) errno = error ? error : EIO;
@@ -747,23 +787,85 @@ static int fsync_parent_dir(const char *path) {
 #endif
 }
 
+// Only the retired tree is disposable. Each mount owns one cleanup job,
+// joined before the next transaction can reuse the same .dead pathname.
+static void *journal_cleanup(void *arg) {
+    const SaveJournal *sj = arg;
+    char dp[1100];
+    snprintf(dp, sizeof dp, "%s.journal.dead", sj->root);
+    rm_rf(dp, false);
+    return NULL;
+}
+
+static void journal_finish_cleanup(SaveJournal *sj) {
+    if (sj->cleaning) {
+        pthread_join(sj->cleanup, NULL);
+        sj->cleaning = false;
+    }
+}
+
+// A short-lived sharing conflict can prevent copying or renaming a journal (#477).
+// Retry the failed step only, so a busy rename never repeats the whole snapshot.
+static int journal_step(int (*operation)(const char *, const char *), const char *from, const char *to) {
+    for (int attempt = 0; ; ++attempt) {
+        if (!operation(from, to)) return 0;
+        if (operation == xcde_utf8_rename) save_io_failure("rename to", to);
+        int error = errno ? errno : EIO;
+        if (attempt == 4 || (error != EACCES && error != EBUSY)) {
+            LOG("[save] journal %s %s -> %s failed after %d attempt(s): %s\n",
+                operation == copy_tree ? "copy" : "rename", from, to, attempt + 1, strerror(error));
+            errno = error;
+            return -1;
+        }
+        struct timespec delay = {0, 10000000L << attempt};
+        nanosleep(&delay, NULL);
+    }
+}
+
 // Atomically retire a journal by renaming to .journal.dead and fsyncing its parent before deleting,
 // so a crash mid-rm_rf never leaves a partial .journal that would overwrite committed saves on next mount.
-static int journal_retire(const char *jp, const char *dp) {
-    rm_rf(dp, false);
-    if (xcde_utf8_rename(jp, dp)) {
-        if (errno == ENOENT) return 0;
-        return -1;
+static int journal_retire(const char *jp, const char *dp, SaveJournal *sj) {
+    if (!sj->retiring) {
+        rm_rf(dp, false);
+        if (journal_step(xcde_utf8_rename, jp, dp)) return -1;
+        sj->retiring = true;
     }
-    int sync_rc = fsync_parent_dir(dp);
-    int sync_err = errno;
-    rm_rf(dp, false);
-    if (sync_rc) { errno = sync_err; return -1; }
+    // A failed parent sync must leave the snapshot available to Retry or Cancel.
+    if (fsync_parent_dir(dp)) return save_io_failure("sync parent of", dp);
+    sj->retiring = false;
+    if (!pthread_create(&sj->cleanup, NULL, journal_cleanup, sj))
+        sj->cleaning = true;
+    else
+        rm_rf(dp, false);
+    return 0;
+}
+
+// Move, don't copy: recovery must still work when the disk is full. Until
+// the last rename succeeds the journal remains the authoritative snapshot.
+static int journal_restore_locked(SaveJournal *sj) {
+    char jp[1100], tp[1100], dp[1100];
+    snprintf(jp, sizeof jp, "%s.journal", sj->root);
+    snprintf(tp, sizeof tp, "%s.journal.tmp", sj->root);
+    snprintf(dp, sizeof dp, "%s.journal.dead", sj->root);
+    if (sj->retiring) {
+        if (journal_step(xcde_utf8_rename, dp, jp)) return -1;
+        sj->retiring = false;
+    }
+    struct stat sb;
+    if (xcde_utf8_stat(jp, &sb) || !S_ISDIR(sb.st_mode)) return -1;
+    rm_rf(tp, false);
+    if (journal_step(xcde_utf8_rename, sj->root, tp) && errno != ENOENT) return -1;
+    if (journal_step(xcde_utf8_rename, jp, sj->root)) return -1;
+    if (fsync_parent_dir(sj->root)) save_io_failure("sync parent of restored", sj->root);
+    sj->dirty = sj->restore_pending = false;
+    rm_rf(tp, false);
+    LOG("[save] restored last committed save at %s\n", sj->root);
     return 0;
 }
 
 void fs_lock_journals_for_exit(void) {
     pthread_mutex_lock(&g_journal_lock);
+    for (int j = 0; j < g_njournals; ++j) journal_finish_cleanup(&g_journals[j]);
 }
 
 // (mount) the journal of root, restoring a save left uncommitted; -1: none (table full)
@@ -784,31 +886,37 @@ static int journal_mount(const char *root) {
         struct stat sb;
         if (!xcde_utf8_stat(jp, &sb) && S_ISDIR(sb.st_mode)) {
             LOG("[save] %s: a save was not committed (the game stopped mid-save) - the last committed one is put back\n", root);
-            rm_rf(root, true);
-            if (copy_tree(jp, root)) LOG("[save] restoring %s failed: %s kept\n", root, jp);
-            else { fsync_tree(root); journal_retire(jp, dp); }
+            g_journals[j].restore_pending = true;
+            if (journal_restore_locked(&g_journals[j]))
+                LOG("[save] restoring %s failed: %s kept\n", root, jp);
         }
-        save_backup(root);
+        if (!g_journals[j].restore_pending) save_backup(root);
     }
     pthread_mutex_unlock(&g_journal_lock);
     return j;
 }
 
 // a save file / directory is about to change; without a journal the change is refused (the committed save stays intact)
-static int journal_touch(int j) {
+static int journal_touch_locked(int j) {
     if (j < 0) return 0;
-    pthread_mutex_lock(&g_journal_lock);
     SaveJournal *sj = &g_journals[j];
     int rc = 0;
+    if (sj->restore_pending || sj->retiring) { errno = EBUSY; return -1; }
     if (!sj->dirty) {
+        journal_finish_cleanup(sj);
         char jp[1100], tp[1100], dp[1100];
         snprintf(jp, sizeof jp, "%s.journal", sj->root);
         snprintf(tp, sizeof tp, "%s.journal.tmp", sj->root);
         snprintf(dp, sizeof dp, "%s.journal.dead", sj->root);
         rm_rf(tp, false);
         rm_rf(dp, false);
-        rm_rf(jp, false);
-        if (copy_tree(sj->root, tp) || xcde_utf8_rename(tp, jp)) {
+        // Never overwrite a snapshot left behind by failed recovery.
+        struct stat sb;
+        if (!xcde_utf8_stat(jp, &sb) || errno != ENOENT) {
+            errno = EBUSY;
+            return save_io_failure("unexpected journal at", jp);
+        }
+        if (journal_step(copy_tree, sj->root, tp) || journal_step(xcde_utf8_rename, tp, jp)) {
             int error = errno ? errno : EIO;
             LOG("[save] journal of %s could not be written (%s); the save is not changed\n", sj->root, strerror(error));
             rm_rf(tp, false);
@@ -816,39 +924,205 @@ static int journal_touch(int j) {
             rc = -1;
         } else {
             sj->dirty = true;
+            sj->cancelled = false;
         }
     }
+    return rc;
+}
+
+static int journal_touch(int j) {
+    pthread_mutex_lock(&g_journal_lock);
+    int rc = journal_touch_locked(j);
     pthread_mutex_unlock(&g_journal_lock);
     return rc;
 }
 
-static int journal_commit(int j) {
+static int journal_commit_locked(int j) {
     if (j < 0) return 0;
-    pthread_mutex_lock(&g_journal_lock);
     SaveJournal *sj = &g_journals[j];
     int rc = 0;
+    if (sj->restore_pending || sj->cancelled) { errno = ECANCELED; return -1; }
     if (sj->dirty) {
         char jp[1100], dp[1100];
         snprintf(jp, sizeof jp, "%s.journal", sj->root);
         snprintf(dp, sizeof dp, "%s.journal.dead", sj->root);
         int error = 0;
-        if (quickstep_save_flush(sj->root)) {  // [XCDE] Quick Step metadata becomes final with the native Commit
+        if (!sj->retiring && quickstep_save_flush(sj->root)) {  // [XCDE] Quick Step metadata becomes final with the native Commit
             error = errno ? errno : EIO;
             LOG("[save] Quick Step metadata of %s could not be flushed (%s)\n", sj->root, strerror(error));
         }
-        if (fsync_tree(sj->root) && !error) error = errno ? errno : EIO;
-        if (!error && journal_retire(jp, dp)) error = errno ? errno : EIO;
+        if (!sj->retiring && !error && fsync_tree(sj->root)) error = errno ? errno : EIO;
+        if (!error && journal_retire(jp, dp, sj)) error = errno ? errno : EIO;
         if (error) {
             LOG("[save] commit of %s failed (%s); the journal is kept\n", sj->root, strerror(error));
             errno = error;
             rc = -1;
         } else {
             sj->dirty = false;
-            quickstep_save_committed(sj->root);
+            quickstep_save_clear_pending(sj->root);
         }
     }
+    return rc;
+}
+
+static int journal_commit(int j) {
+    pthread_mutex_lock(&g_journal_lock);
+    int rc = journal_commit_locked(j);
     pthread_mutex_unlock(&g_journal_lock);
     return rc;
+}
+
+// Use the same timestamp as Continue, not the host mtime (which changes on
+// import or journal recovery). Only the header is needed to choose a file.
+// The guest still validates full payloads and writes each save and its own
+// thumbnail and metadata through the normal journal.
+static AutosaveHistory scan_history(const char *dir, unsigned story, int limit) {
+    AutosaveHistory history = {0};
+    uint64_t stamps[MONADO_AUTOSAVE_MAX];
+    if (story > 1) return history;
+    unsigned keep = monado_autosave_limit(limit);
+    pthread_mutex_lock(&g_journal_lock);
+    for (unsigned id = 1; id <= MONADO_AUTOSAVE_MAX; ++id) {
+        char path[1200];
+        int n = snprintf(path, sizeof path, "%s/save_0/%s%02ua.sav", dir,
+                         story ? "bfsmeria" : "bfsgame", id);
+        if (n < 0 || n >= (int)sizeof path) break;
+        struct stat sb;
+        if (xcde_utf8_stat(path, &sb)) {
+            if (errno == ENOENT && !history.next) history.next = id;
+            continue;
+        }
+        if (!S_ISREG(sb.st_mode) || sb.st_size != QUICKSTEP_SAVE_BYTES) continue;
+        FILE *f = xcde_utf8_fopen(path, "rb");
+        if (!f) continue;
+        uint64_t header[2];
+        bool read_ok = fread(header, sizeof header, 1, f) == 1;
+        fclose(f);
+        if (!read_ok || !header[1]) continue;
+        unsigned i = history.count++;
+        while (i && stamps[i - 1] < header[1]) {
+            stamps[i] = stamps[i - 1];
+            history.ids[i] = history.ids[i - 1];
+            --i;
+        }
+        stamps[i] = header[1];
+        history.ids[i] = id;
+    }
+    pthread_mutex_unlock(&g_journal_lock);
+    // If damaged or unreadable files occupy the remaining names, rotate
+    // the valid subset. Never overwrite an unknown file or the game save.
+    if (history.count >= keep || (!history.next && history.count)) {
+        if (history.count > keep) history.count = keep;
+        history.next = history.ids[history.count - 1];
+    }
+    return history;
+}
+
+AutosaveHistory xcde_autosave_history(unsigned story, int limit) {
+    return scan_history(g_save_dir, story, limit);
+}
+
+// One producer (the save manager), one short-lived reader. Only the reader
+// waits on the journal or disk. The copied directory survives a guest reset.
+enum { TARGET_IDLE, TARGET_READING, TARGET_READY };
+static struct {
+    int state, limit;
+    unsigned story;
+    uint64_t generation;
+    char dir[1100];
+    uint16_t file;
+} target;
+
+static void *read_target(void *unused) {
+    (void)unused;
+    target.file = scan_history(target.dir, target.story, target.limit).next;
+    __atomic_store_n(&target.state, TARGET_READY, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+bool xcde_poll_autosave_target(unsigned story, int limit, uint64_t generation, uint16_t *file) {
+    int state = __atomic_load_n(&target.state, __ATOMIC_ACQUIRE);
+    if (state == TARGET_READING) return false;
+    if (state == TARGET_READY && target.generation == generation && target.story == story
+            && target.limit == limit && !strcmp(target.dir, g_save_dir)) {
+        *file = target.file;
+        __atomic_store_n(&target.state, TARGET_IDLE, __ATOMIC_RELAXED);
+        return true;
+    }
+    target.generation = generation;
+    target.story = story;
+    target.limit = limit;
+    *file = 0;
+    if (strlen(g_save_dir) >= sizeof target.dir) {
+        __atomic_store_n(&target.state, TARGET_IDLE, __ATOMIC_RELAXED);
+        return true;
+    }
+    strcpy(target.dir, g_save_dir);
+    pthread_t thread;
+    __atomic_store_n(&target.state, TARGET_READING, __ATOMIC_RELAXED);
+    if (pthread_create(&thread, NULL, read_target, NULL)) {
+        __atomic_store_n(&target.state, TARGET_IDLE, __ATOMIC_RELAXED);
+        return true; // No destination. Let the timer back off before retrying.
+    }
+    pthread_detach(thread);
+    return false;
+}
+
+// Save/Load owns the selection. Accept only numeric manual IDs and operate
+// on the mounted user journal, including per-seed and redirected save roots.
+bool xcde_delete_manual_save(unsigned story, unsigned file) {
+    if (story > 1 || file >= 99) return false;
+    char root[1100], paths[4][1200], staged[4][1200];
+    int n = snprintf(root, sizeof root, "%s/save_0", g_save_dir);
+    if (n < 0 || n >= (int)sizeof root) return false;
+    const char *prefix = story ? "bfsmeria" : "bfsgame";
+    snprintf(paths[0], sizeof paths[0], "%s/%s%02u.sav", root, prefix, file);
+    snprintf(paths[1], sizeof paths[1], "%s/%s%02u.tmb", root, prefix, file);
+    snprintf(paths[2], sizeof paths[2], "%s/.monado-quickstep/%s%02u.sav", root, prefix, file);
+    snprintf(paths[3], sizeof paths[3], "%s/.monado-stash/%s%02u.sav.bin", root, prefix, file);
+
+    bool ok = false, moved[4] = {false};
+    pthread_mutex_lock(&g_journal_lock);
+    int j = 0;
+    while (j < g_njournals && strcmp(g_journals[j].root, root)) ++j;
+    if (j == g_njournals || g_journals[j].dirty || journal_touch_locked(j)) goto done;
+    // Keep originals outside the live tree until Commit succeeds. On a
+    // crash, the ordinary journal still contains the entire previous save.
+    char temp[1200];
+    snprintf(temp, sizeof temp, "%s.journal.tmp", root);
+    if (xcde_utf8_mkdir(temp)) goto rollback;
+    for (unsigned i = 0; i < 4; ++i) {
+        snprintf(staged[i], sizeof staged[i], "%s.journal.tmp/%u", root, i);
+        struct stat sb;
+        if (xcde_utf8_stat(paths[i], &sb)) {
+            if (i && errno == ENOENT) continue;
+            goto rollback;
+        }
+        if (!S_ISREG(sb.st_mode) || xcde_utf8_rename(paths[i], staged[i])) goto rollback;
+        moved[i] = true;
+    }
+    if (journal_commit_locked(j)) goto rollback;
+    ok = true;
+    rm_rf(temp, false);
+    goto done;
+
+rollback:
+    for (unsigned i = 0; i < 4; ++i)
+        if (moved[i] && xcde_utf8_rename(staged[i], paths[i])) {
+            // Never let a later Commit retire the only complete copy.
+            SaveJournal *sj = &g_journals[j];
+            ++sj->generation;
+            sj->cancelled = sj->restore_pending = true;
+            quickstep_save_clear_pending(sj->root);
+            if (journal_restore_locked(sj))
+                LOG("[save] deletion rollback blocked for %s; retaining snapshot\n", paths[i]);
+            goto done;
+        }
+    rm_rf(temp, false);
+    journal_commit_locked(j);
+done:
+    pthread_mutex_unlock(&g_journal_lock);
+    return ok;
 }
 
 static int journal_commit_unjournaled(const char *root) {
@@ -860,26 +1134,60 @@ static int journal_commit_unjournaled(const char *root) {
         errno = error;
         rc = -1;
     } else {
-        quickstep_save_committed(root);
+        quickstep_save_clear_pending(root);
     }
     pthread_mutex_unlock(&g_journal_lock);
     return rc;
 }
 
-static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
+// Fail before handing the guest a writable handle if the snapshot cannot
+// be prepared. Close the descriptor before asking the user to clear a lock.
+static int open_for_save(HostFs *fs, const char *path, int flags, IpcResp *resp) {
+    for (;;) {
+        int fd = xcde_utf8_open(path, flags, 0644);
+        int error = errno;
+        if (fd < 0) {
+            // Probing for a missing slot and creating an existing file are normal.
+            if (error == ENOENT || error == ENOTDIR || error == EEXIST) {
+                resp->result = errno_result();
+                return -1;
+            }
+            save_io_failure(flags & O_CREAT ? "create" : "open for writing", path);
+        } else {
+            // CreateFile already prepared the snapshot before creating the file.
+            if ((flags & O_CREAT) || fs->journal < 0 || !journal_touch(fs->journal)) return fd;
+            error = errno;
+            close(fd);
+        }
+        if (!ui_retry_save(path, error)) {
+            LOG("[save] cancelled opening %s\n", path);
+            resp->result = FS_TARGET_LOCKED;
+            return -1;
+        }
+    }
+}
+
+static void filesystem_request(Service *s, IpcReq *req, IpcResp *resp) {
     HostFs *fs = s->state;
     char p[2048], p2[2048];
     host_path(fs, in_path(req, 0), p, sizeof p);
     if (fs->save && req->cmd != 7 && req->cmd != 8 && req->cmd != 9)  // (not the lookups)
         LOG("[save] fs cmd %u %s\n", req->cmd, p);
-    if ((req->cmd <= 6 || req->cmd == 13) && journal_touch(fs->journal)) {  // (the changes: create, delete, rename, clean)
-        resp->result = errno_result(); return;
+    if ((req->cmd <= 6 || req->cmd == 13) && fs->journal >= 0) {
+        while (journal_touch(fs->journal)) {
+            if (!ui_retry_save(p, errno)) { resp->result = FS_TARGET_LOCKED; return; }
+        }
     }
     switch (req->cmd) {
     case 0: {  // CreateFile(option, size)
-        int fd = xcde_utf8_open(p, O_CREAT | O_EXCL | O_RDWR, 0644);
-        if (fd < 0) { resp->result = errno_result(); break; }
-        if (ftruncate(fd, IN(int64_t, 8))) resp->result = errno_result();
+        int flags = O_CREAT | O_EXCL | O_RDWR;
+        int fd = fs->save ? open_for_save(fs, p, flags, resp) : xcde_utf8_open(p, flags, 0644);
+        if (fd < 0) { if (!fs->save) resp->result = errno_result(); break; }
+        while (ftruncate(fd, IN(int64_t, 8))) {
+            if (!fs->save) { resp->result = errno_result(); break; }
+            save_io_failure("resize", p);
+            if (!ui_retry_save(p, errno)) { resp->result = FS_TARGET_LOCKED; break; }
+        }
         close(fd);
         break;
     }
@@ -910,7 +1218,10 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
     }
     case 8: {  // OpenFile(mode)
         uint32_t mode = IN(uint32_t, 0);
-        int fd = xcde_utf8_open(p, (mode & 2) ? O_RDWR : O_RDONLY, 0644);
+        bool writing = fs->save && (mode & 2);
+        int fd = writing ? open_for_save(fs, p, O_RDWR, resp)
+                         : xcde_utf8_open(p, (mode & 2) ? O_RDWR : O_RDONLY, 0644);
+        if (writing && fd < 0) break;
         if (fd < 0) {
             int error = errno; resp->result = errno_result();
             static unsigned missing;
@@ -924,6 +1235,7 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
         strlcpy(f->root, fs->root, sizeof f->root);
         f->save = fs->save;
         f->journal = fs->journal;
+        if (fs->journal >= 0) f->generation = g_journals[fs->journal].generation;
         Service *fs_ = service_new("IFile", file, f);
         fs_->on_close = file_close;  // [XCDE]
         ipc_return_object(resp, fs_);
@@ -942,20 +1254,84 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
         break;
     }
     case 10:  // Commit
-        if (fs->journal >= 0 ? journal_commit(fs->journal) : (fs->save ? journal_commit_unjournaled(fs->root) : 0))
-            resp->result = errno_result();
+        if (fs->journal >= 0) {
+            if (journal_commit(fs->journal)) resp->result = errno == ECANCELED ? FS_TARGET_LOCKED : FS_IO_ERROR;
+        } else if (fs->save && journal_commit_unjournaled(fs->root)) resp->result = errno_result();
         break;
     case 11: case 12: OUT(int64_t, 0) = 0x40000000; resp_size(resp, 8); break;
     case 13:
         rm_rf(p, true);
         if (fs->save) {  // [XCDE] a cleaned mount has no Quick Step metadata left either
             size_t n = strlen(fs->root);
-            if (!strncmp(p, fs->root, n) && (!p[n] || !strcmp(p + n, "/"))) quickstep_save_committed(fs->root);
+            if (!strncmp(p, fs->root, n) && (!p[n] || !strcmp(p + n, "/"))) quickstep_save_clear_pending(fs->root);
         }
         break;
     case 14: memset(resp->data, 0, 0x20); resp_size(resp, 0x20); break;
     default: diag_unimplemented("ipc", "[fs] IFileSystem cmd %u", req->cmd);
     }
+}
+
+// Serialize save IPC across a prompt without holding the journal mutex used
+// by the UI and shutdown. An incomplete transaction must never be committed
+// by another guest thread while the user is deciding whether to retry.
+static pthread_mutex_t save_request_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void save_request(Service *s, IpcReq *req, IpcResp *resp, int j, HostFile *f) {
+    SaveJournal *sj = &g_journals[j];
+    pthread_mutex_lock(&save_request_lock);
+    pthread_mutex_lock(&g_journal_lock);
+    bool blocked = sj->restore_pending && journal_restore_locked(sj);
+    bool stale = f && (f->fd < 0 || f->generation != sj->generation);
+    bool cancelled = !f && req->cmd == 10 && sj->cancelled;
+    pthread_mutex_unlock(&g_journal_lock);
+    if (stale) file_close(s);
+    if (blocked || stale || cancelled) {
+        resp->result = FS_TARGET_LOCKED;
+        goto done;
+    }
+    bool mutation = f ? req->cmd >= 1 && req->cmd <= 3 :
+        req->cmd <= 6 || req->cmd == 10 || req->cmd == 13 || (req->cmd == 8 && (IN(uint32_t, 0) & 2));
+    for (;;) {
+        if (f) file_request(s, req, resp);
+        else filesystem_request(s, req, resp);
+        if (!mutation || (resp->result != FS_IO_ERROR && resp->result != FS_TARGET_LOCKED)) break;
+        // A short write is replayed at its original offset. Staging and
+        // notifications only run once the entire payload has been written.
+        // TargetLocked means an earlier prompt already returned Cancel.
+        if (resp->result == FS_IO_ERROR && ui_retry_save(f ? f->path : sj->root, errno)) {
+            resp->result = 0;
+            continue;
+        }
+        if (f) file_close(s);
+        pthread_mutex_lock(&g_journal_lock);
+        sj->cancelled = true;
+        if (sj->dirty) {
+            ++sj->generation;
+            quickstep_save_clear_pending(sj->root);
+            sj->restore_pending = true;
+            if (journal_restore_locked(sj))
+                LOG("[save] rollback blocked for %s; keeping snapshot and refusing access until restored\n", sj->root);
+        }
+        pthread_mutex_unlock(&g_journal_lock);
+        // The SDK's IsAbortNeeded treats description 4000 as fatal. TargetLocked
+        // is a recoverable failure, never an acknowledgement of a cancelled save.
+        resp->result = FS_TARGET_LOCKED;
+        break;
+    }
+done:
+    pthread_mutex_unlock(&save_request_lock);
+}
+
+static void file(Service *s, IpcReq *req, IpcResp *resp) {
+    HostFile *f = s->state;
+    if (f->save && f->journal >= 0) save_request(s, req, resp, f->journal, f);
+    else file_request(s, req, resp);
+}
+
+static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
+    HostFs *fs = s->state;
+    if (fs->save && fs->journal >= 0) save_request(s, req, resp, fs->journal, NULL);
+    else filesystem_request(s, req, resp);
 }
 
 static Service *open_host_fs(const char *sub) {
@@ -978,6 +1354,8 @@ static Service *open_host_fs(const char *sub) {
     xcde_utf8_mkdir(cmd);
     LOG("[fs] mounted host directory %s\n", fs->root);
     if (fs->save && !getenv("XCDE_SAVE_JOURNAL_OFF")) fs->journal = journal_mount(fs->root);
+    if (!strcmp(sub, "save_0"))
+        __atomic_store_n(&user_journal_mounted, fs->journal >= 0, __ATOMIC_RELAXED);
     return service_new("IFileSystem", filesystem, fs);
 }
 

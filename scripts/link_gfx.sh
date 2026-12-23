@@ -13,5 +13,5 @@ ICON_OBJ=build/rt/monado_icon.o
 [ -f "$ICON_OBJ" ] && [ "$ICON_OBJ" -nt packaging/windows/monado.ico ] && [ "$ICON_OBJ" -nt tools/build/ico_to_coff.py ] || \
   .venv/Scripts/python tools/build/ico_to_coff.py packaging/windows/monado.ico "$ICON_OBJ" || exit 1
 $Z -o "${XCDE_EXE:-build/xcde.exe}" $RT $NVN "$ICON_OBJ" build/obj/main/*.o build/obj/sdk/*.o -march=x86_64_v2 \
-  $M/lib/libSDL3.dll.a $M/lib/libshaderc_shared.dll.a $M/lib/libvulkan-1.dll.a $M/lib/libopus.dll.a $M/lib/libavcodec.dll.a $M/lib/libavformat.dll.a $M/lib/libavutil.dll.a $M/lib/libswscale.dll.a $M/lib/libz.a -lwinmm -ldbghelp -Wl,--stack,268435456 2> build/link_gfx.err
+  $M/lib/libSDL3.dll.a $M/lib/libshaderc_shared.dll.a $M/lib/libvulkan-1.dll.a $M/lib/libopus.dll.a $M/lib/libavcodec.dll.a $M/lib/libavformat.dll.a $M/lib/libavutil.dll.a $M/lib/libswscale.dll.a $M/lib/libz.a $M/lib/libzstd.a -lwinmm -ldbghelp -Wl,--stack,268435456 2> build/link_gfx.err
 rc=$?; grep "undefined symbol" build/link_gfx.err | sed 's/.*undefined symbol: //' | sort -u | head -60; exit $rc

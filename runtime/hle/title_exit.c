@@ -17,15 +17,8 @@ enum {
     TITLE_SELECTED = 0x7c, TITLE_DIALOG = 0x200,
 };
 
-typedef struct {
-    char label[32], title[32], body[96];
-    int32_t no;
-    char options_label[32];
-} TitleExitStrings;
-
 static pthread_mutex_t title_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t title_ui, pending_sequence;
-static TitleExitStrings *title_strings;
 static TitleExitMenu title_menu;
 static uint64_t title_text_nodes[TITLE_VISIBLE_ROWS];
 static uint64_t title_action6_span[2];
@@ -41,22 +34,6 @@ static bool title_owner(uint64_t ui, uint64_t *sequence) {
     if (!guest_range(owner, 0x280) || LD64(owner + TITLE_UI_POINTER) != ui) return false;
     *sequence = owner;
     return true;
-}
-
-static TitleExitStrings *strings(void) {
-    pthread_mutex_lock(&title_lock);
-    if (!title_strings) {
-        title_strings = hle_alloc(sizeof *title_strings);
-        memcpy(title_strings->label, "Exit to Desktop", sizeof "Exit to Desktop");  // title case like the other rows
-        memcpy(title_strings->title, "Exit game?", sizeof "Exit game?");
-        memcpy(title_strings->body, "Exit to desktop? Unsaved progress will be lost.",
-               sizeof "Exit to desktop? Unsaved progress will be lost.");
-        title_strings->no = 1;
-        memcpy(title_strings->options_label, "Monado Options", sizeof "Monado Options");
-    }
-    TitleExitStrings *result = title_strings;
-    pthread_mutex_unlock(&title_lock);
-    return result;
 }
 
 // Same guest-thread calling convention as the existing authored party helpers:
@@ -97,11 +74,11 @@ static void title_apply_slot_label(Cpu *c, uint64_t ui, unsigned slot, int32_t a
     uint64_t text_node = title_text_nodes[slot];
     if (!guest_range(text_node, 0x60)) return;
     if (action == TITLE_MONADO_OPTIONS_ACTION) {
-        call(c, 0x700057c210ull, text_node, (uintptr_t)strings()->options_label);
+        call(c, 0x700057c210ull, text_node, (uintptr_t)xcde_exit_strings()->options_row);
         return;
     }
     if (action == TITLE_EXIT_ACTION) {
-        call(c, 0x700057c210ull, text_node, (uintptr_t)strings()->label);
+        call(c, 0x700057c210ull, text_node, (uintptr_t)xcde_exit_strings()->row);
         return;
     }
     if (action < 0 || action > 6) {
@@ -233,8 +210,9 @@ bool xcde_title_exit_label(Cpu *c) {
     if (action < 0) return false;
     if (c->x[0] != c->x[28] || !guest_range(c->x[28], 0x60))
         FATAL("[title-exit] invalid title text node\n");
+    const DesktopExitStrings *labels = xcde_exit_strings();
     call(c, 0x700057c210ull, c->x[28],
-         (uintptr_t)(action == TITLE_MONADO_OPTIONS_ACTION ? strings()->options_label : strings()->label));
+         (uintptr_t)(action == TITLE_MONADO_OPTIONS_ACTION ? labels->options_row : labels->row));
     return true;
 }
 
@@ -322,7 +300,7 @@ void xcde_title_exit_dialog(Cpu *c) {
             || !guest_range(descriptor, 0x80) || LD64(descriptor + 0x68) != 2
             || LD32(descriptor + 0x74) != 1)
         FATAL("[title-exit] confirmation descriptor differs from its checked layout\n");
-    TitleExitStrings *text = strings();
+    const DesktopExitStrings *text = xcde_exit_strings();
     call(c, 0x7000591d90ull, descriptor + 8, 0);
     call(c, 0x7000591c10ull, descriptor + 8, (uintptr_t)text->title);
     call(c, 0x7000591d90ull, descriptor + 0x28, 0);
@@ -348,7 +326,7 @@ bool xcde_title_exit_reply(Cpu *c) {
     xcde_exit_caption_end(sequence + TITLE_DIALOG + 0x10);
     // Re-enter the original callback with our own No value after clearing the
     // pending hook. Do not mutate the UI-owned reply or copy its implementation.
-    call(c, 0x70003c5ef0ull, callback, (uintptr_t)&strings()->no);
+    call(c, 0x70003c5ef0ull, callback, (uintptr_t)&xcde_exit_strings()->no);
     if (confirmed) {
         LOG("[title-exit] exit confirmed; requesting ordinary guest cleanup\n");
         am_request_host_exit(plat_now_ns());
@@ -366,7 +344,6 @@ RT_ON_RESET(title_exit_reset) {
     pthread_mutex_lock(&title_lock);
     uint64_t old_pending = pending_sequence;
     title_ui = pending_sequence = 0;
-    title_strings = NULL;
     memset(&title_menu, 0, sizeof title_menu);
     memset(title_text_nodes, 0, sizeof title_text_nodes);
     title_action6_cached = false;

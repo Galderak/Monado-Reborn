@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { MATERIAL_DRAWS = 8, MATERIAL_TEXTURES = 8 };
+enum { MATERIAL_DRAWS = 32, MATERIAL_TEXTURES = 8 };
 
 // Preserve the translated bodies and uniform layouts. The vertex stage passes
 // the indirect draw slot through a flat varying, leaving guest instance IDs intact.

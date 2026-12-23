@@ -1,0 +1,46 @@
+Monado Ultra | Offline texture generator | x86-64 preview
+
+The standard Monado launcher downloads and verifies this optional worker
+when you start generation. It caches the archive for reuse.
+Linux requires glibc 2.38 or newer, libstdc++ with GLIBCXX_3.4.32, libgomp
+and zlib. Windows requires the x64 Microsoft Visual C++ v14 runtime
+(MSVCP140.dll). Install a Vulkan driver on either platform. No system Python setup
+is needed. This add-on requires the game's compressed DDS mod support.
+
+Select your own extracted game folder with romfs and exefs/main. Open Mods.
+With the unified worker, choose Complete for all components, Essential for
+the interface, fonts, main characters and materials, or Custom to pick them
+individually. Main characters automatically prepares its color bases. The
+interface also includes the fitted backdrops and one map image.
+Interface language follows the game's text setting by default. Choose a
+specific language or All languages for multilingual play. Generate again
+after switching to replace the previous localized textures. Shared artwork
+and fallback fonts are kept. Older Ultra
+workers require the separate fitted pack before generating main characters.
+
+Keep the game closed. Allow about 20 GiB for Complete including temporary
+space on a drive supporting hard links. Other filesystems may need more.
+Pause saves verified files. Resume continues the job after a restart.
+Repair verifies installed components. Update also adds selected components
+using the worker pinned by the launcher. Manage components controls activation
+and removal of managed files. Legacy packs are preserved.
+
+Isolated GPU verification mismatches are logged and excluded, leaving the
+next available texture in effect. Retry failed textures checks affected
+components and regenerates missing files. Set XCDE_ULTRA_VERIFY=strict to
+abort on the first mismatch. Repeated early failures still stop the batch.
+
+If generation fails, check build/ultra.log. Different game revisions, fitted
+pack versions or driver rounding can prevent exact verification. Rejected files
+are not installed. See build/ultra.log for Vulkan device indices. Set XCDE_ULTRA_GPU before
+starting the launcher. No dedicated CPU backend is included.
+
+This preview includes the NCNN conversion of Kim2091's 4x-UltraSharp model,
+obtained from Upscayl. The model is licensed CC BY-NC-SA 4.0. Noncommercial
+use only. Retain attribution and apply the same license to model adaptations.
+https://huggingface.co/Kim2091/UltraSharp
+https://github.com/upscayl/upscayl/tree/main/resources/models
+https://creativecommons.org/licenses/by-nc-sa/4.0/
+The weights are unchanged from the NCNN download. See licenses and the bundled
+Python packages for third-party terms. No game files or generated textures
+are included. Monado is independent of Nintendo and Monolith Soft.

@@ -34,9 +34,11 @@ int main(void) {
     assert(s.grass_lod==GRASS_LOW && s.graphics.value[GFX_SHADOWS]==1 && s.graphics.value[GFX_SHADOW_MASK]==0);
     assert(s.graphics.value[GFX_AO]==1 && s.graphics.value[GFX_REFLECTIONS]==1 && s.graphics.value[GFX_BLOOM]==1);
     assert(s.graphics.value[GFX_GODRAYS]==1 && s.graphics.value[GFX_SHAFTS]==1 && s.graphics.value[GFX_PROP_LOD]==1);
+    assert(s.graphics.value[GFX_ACTOR_DISTANCE]==1 && s.environment_draw_distance==50);
     xcde_quality_apply(&s,QUALITY_PERFORMANCE);
     assert(s.res_mode==RES_DYNAMIC && s.dynamic_min_height==540 && s.dynamic_max_height==720 && s.gpu_performance);
     assert(s.upscaler==UPSCALE_FSR3 && !s.upscaler_auto && s.grass_lod==GRASS_ORIGINAL && s.taa_off && s.dof_off && !s.game_blur);
+    assert(s.environment_draw_distance==75);
     assert(s.graphics.value[GFX_SHADOWS]==0 && s.graphics.value[GFX_SHADOW_MASK]==0 && s.graphics.value[GFX_PROP_LOD]==1);
     assert(s.graphics.value[GFX_CLOUD]==1 && s.graphics.value[GFX_REFLECTIONS]==1 && s.graphics.value[GFX_GODRAYS]==1);
     assert(s.graphics.value[GFX_AO]==0 && s.graphics.value[GFX_BLOOM]==0);
@@ -71,6 +73,14 @@ int main(void) {
     s.graphics.value[GFX_BLOOM] = 0; s.taa_off = false; assert(!xcde_quality_equal(base, xcde_quality_current(&s)));
     s.taa_off = true; s.antialias = AA_SSAA_1_5X; assert(!xcde_quality_equal(base, xcde_quality_current(&s)));
     s.antialias = AA_OFF; assert(xcde_quality_equal(base, xcde_quality_current(&s)));
+    s.environment_draw_distance = 75; assert(!xcde_quality_equal(base, xcde_quality_current(&s)));
+    s.environment_draw_distance = 100; assert(xcde_quality_equal(base, xcde_quality_current(&s)));
+    // First-run hardware-aware preset selection
+    assert(xcde_quality_default_for_hw(true, 8192, 4096) == QUALITY_POTATO);
+    assert(xcde_quality_default_for_hw(true, 16384, 8192) == QUALITY_HANDHELD);
+    assert(xcde_quality_default_for_hw(false, 16384, 2048) == QUALITY_PERFORMANCE);
+    assert(xcde_quality_default_for_hw(false, 8192, 4096) == QUALITY_PERFORMANCE);
+    assert(xcde_quality_default_for_hw(false, 16384, 8192) == QUALITY_BALANCED);
     assert(xcde_quality_parse("quality")==QUALITY_QUALITY);
     assert(xcde_quality_parse("balanced")==QUALITY_BALANCED);
     assert(xcde_quality_parse("handheld")==QUALITY_HANDHELD);

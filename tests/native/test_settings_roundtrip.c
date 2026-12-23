@@ -148,10 +148,22 @@ int main(int argc, char **argv) {
           "cheat_valuables = 1\ncheat_valuables_percent = 300\ncheat_noponstones = true\ncheat_noponstones_percent = 50\ncheat_mine_no_delay = 1\n"
           "grass_lod = extreme\n"
           "audio_channels = 5.1\n"
+          "monado_autosave_count = 999\n"
           "future_plugin = preserve this\n", f); fclose(f);
     g_settings.hud_screen_edges = true;
     settings_load();
+    assert(g_settings.hdr_tonemapper == 1 && g_settings.hdr_saturation_percent == 100);
+    assert(g_settings.hdr_hue_percent == 50 && g_settings.hdr_blowout_percent == 50);
+    assert(g_settings.hdr_grading.display_gamma == 2 && g_settings.hdr_grading.perceptual == 1);
+    assert(g_settings.hdr_grading.highlight_saturation == 90 && g_settings.hdr_grading.bloom == 85);
+    assert(g_settings.hdr_grading.lut == 100 && g_settings.hdr_grading.flare == 0);
     assert(g_settings.battle_overworld_subtitles && subtitles_enabled);
+    assert(g_settings.monado_autosave_count == MONADO_AUTOSAVE_MAX);
+    g_settings.swap_autorun_quest_log = true;
+    g_settings.damage_number_scale = 65;
+    g_settings.hotkey_quick_save = XCDE_KEY_F5;
+    g_settings.quick_save_triggers = true;
+    g_settings.monado_autosave_count = 4;
     assert(!g_settings.hud_screen_edges);  // Missing key keeps the original placement.
     assert(g_cheats_reported == 1);  // [XCDE] damage dealt at 250 %: the achievements session goes Casual
     // [XCDE] RecompLauncher: button_icons is auto (not in the file), so RECOMPLAUNCHER_PAD picks the prompt pack; other
@@ -224,7 +236,17 @@ int main(int argc, char **argv) {
     g_settings.gpu_uuid[0] = 0; g_settings.gpu_index = -1; g_settings.fps_overlay_style = FPS_OVERLAY_DETAILED;
     g_settings.cheat_damage_dealt = false; g_settings.cheat_damage_dealt_percent = 100; g_settings.cheat_enemy_health = false;
     g_settings.cheat_sp = false; g_settings.cheat_sp_percent = 0; g_settings.cheat_no_fall_damage = false;
+    g_settings.swap_autorun_quest_log = false;
+    g_settings.damage_number_scale = 100;
+    g_settings.hotkey_quick_save = XCDE_KEY_NONE;
+    g_settings.quick_save_triggers = false;
+    g_settings.monado_autosave_count = 1;
     g_settings.cheat_high_jump = false; g_settings.camera_follow_jump = false; settings_load();
+    assert(g_settings.swap_autorun_quest_log);
+    assert(g_settings.damage_number_scale == 65);
+    assert(g_settings.hotkey_quick_save == XCDE_KEY_F5);
+    assert(g_settings.quick_save_triggers);
+    assert(g_settings.monado_autosave_count == 4);
     assert(g_settings.fps_overlay_style == FPS_OVERLAY_SIMPLE);  // [XCDE] GitHub #39
     assert(g_settings.gpu_uuid[0] && g_settings.gpu_index == 1 && g_settings.stick_deadzone == 0);
     assert(xcde_prop_lod_percent() == 530);
@@ -250,6 +272,25 @@ int main(int argc, char **argv) {
     xcde_quality_apply(&g_settings, QUALITY_BALANCED); settings_load();
     assert(g_settings.quality_preset == QUALITY_HANDHELD && g_settings.gpu_performance);
     assert(g_settings.upscaler == UPSCALE_FSR3 && g_settings.grass_lod == GRASS_ORIGINAL && g_settings.graphics.value[GFX_FILTERING] == 3);
+    // [XCDE] Edge-aware VRS setting round-trips cleanly (off / quality / balanced)
+    assert(!g_settings.rt_gi && !g_settings.rt_reflections && g_settings.rt_half_res);
+    g_settings.rt_gi = g_settings.rt_reflections = true;
+    g_settings.rt_half_res = false;
+    settings_save();
+    g_settings.rt_gi = g_settings.rt_reflections = false;
+    g_settings.rt_half_res = true;
+    settings_load();
+    assert(g_settings.rt_gi && g_settings.rt_reflections && !g_settings.rt_half_res);
+
+    g_settings.gpu_vrs = GPU_VRS_BALANCED; settings_save();
+    g_settings.gpu_vrs = GPU_VRS_OFF; settings_load();
+    assert(g_settings.gpu_vrs == GPU_VRS_BALANCED);
+    g_settings.gpu_vrs = GPU_VRS_QUALITY; settings_save();
+    g_settings.gpu_vrs = GPU_VRS_OFF; settings_load();
+    assert(g_settings.gpu_vrs == GPU_VRS_QUALITY);
+    g_settings.gpu_vrs = GPU_VRS_OFF; settings_save();
+    g_settings.gpu_vrs = GPU_VRS_BALANCED; settings_load();
+    assert(g_settings.gpu_vrs == GPU_VRS_OFF);
     char data[8192] = {0}; f = fopen(argv[1], "r"); assert(f);
     assert(fread(data, 1, sizeof data - 1, f)); fclose(f);
     assert(strstr(data, "future_plugin = preserve this"));
@@ -368,6 +409,10 @@ int main(int argc, char **argv) {
     assert(g_settings.hotkey_party == XCDE_KEY_F3 && g_settings.hotkey_screenshot == XCDE_KEY_PRINTSCREEN);
     assert(g_settings.hotkey_hud_config == XCDE_KEY_F8);
     // An older xcde.ini with F3 on another hotkey: the HUD Scaling key yields instead of stealing it.
+    assert(xcde_quick_save_key(XCDE_KEY_F5, 0, 0, 0, 0, 0, 0) == XCDE_KEY_F5);
+    assert(xcde_quick_save_key(XCDE_KEY_F5, 0, XCDE_KEY_F5, 0, 0, 0, 0) == XCDE_KEY_NONE);
+    assert(xcde_quick_save_key(XCDE_KEY_F6, 0, 0, 0, 0, 0, XCDE_KEY_F6) == XCDE_KEY_NONE);
+    assert(xcde_quick_save_key(XCDE_KEY_F10, 0, 0, 0, 0, 0, 0) == XCDE_KEY_NONE);
     assert(xcde_hotkey_hud_config_resolve(XCDE_KEY_F3, XCDE_KEY_F1, XCDE_KEY_F3, XCDE_KEY_F12, XCDE_KEY_F4) == XCDE_KEY_NONE);
     assert(xcde_hotkey_hud_config_resolve(XCDE_KEY_F3, XCDE_KEY_F1, XCDE_KEY_F2, XCDE_KEY_F12, XCDE_KEY_F4) == XCDE_KEY_F3);
     {
@@ -531,5 +576,41 @@ int main(int argc, char **argv) {
     memset(data, 0, sizeof data);
     assert(fread(data, 1, sizeof data - 1, f)); fclose(f);
     assert(strstr(data, "overflow_inventory_stash = 1\n"));
+    set_env("RECOMPLAUNCHER", "1");
+    f = fopen(argv[1], "w"); assert(f);
+    fputs("ultra_preset = essential\nmod_zzzzzzz-ultra-world = 1\nupscaler = auto\n", f); fclose(f);
+    settings_load();
+    assert(!settings_mod_enabled("zzzzzzz-ultra-world"));
+    settings_mod_set("zzzzzzz-ultra-world", true);
+    settings_mod_set("zzzzzzz-ultra-interface", false);
+    g_settings.fsr4_on_restart = true;
+    settings_save();
+    assert(g_settings.upscaler_auto);
+    settings_load();
+    assert(!g_settings.fsr4_on_restart && !g_settings.upscaler_auto && g_settings.upscaler == UPSCALE_FSR4_LITE);
+    assert(settings_mod_enabled("zzzzzzz-ultra-world") && !settings_mod_enabled("zzzzzzz-ultra-interface"));
+    assert(settings_mod_enabled("zzzzzzz-ultra-characters") && settings_mod_enabled("zzzzzzz-ultra-materials"));
+    assert(!settings_mod_enabled("zzzzzzz-ultra-weapons"));
+    g_settings.fsr4_on_restart = true;
+    xcde_quality_apply(&g_settings, QUALITY_BALANCED);
+    assert(!g_settings.fsr4_on_restart);
+    set_env("RECOMPLAUNCHER", NULL);
+    // Existing profiles keep the old curve until an explicit mode is saved.
+    f = fopen(argv[1], "w"); assert(f);
+    fputs("hdr_gamma_percent = 115\nhdr_saturation_percent = 110\n"
+          "hdr_hue_percent = 0\nhdr_blowout_percent = 120\n", f); fclose(f);
+    settings_load();
+    assert(!g_settings.hdr_grading.display_gamma && !g_settings.hdr_grading.perceptual);
+    assert(g_settings.hdr_hue_percent == 0 && g_settings.hdr_blowout_percent == 100);
+    g_settings.hdr_grading = (HdrGrading){3, 1, 120, 110, 105, 95, 10, 80, 65, 75};
+    settings_save();
+    g_settings.hdr_grading = (HdrGrading){0};
+    g_settings.hdr_hue_percent = g_settings.hdr_blowout_percent = 50;
+    settings_load();
+    const HdrGrading *grade = &g_settings.hdr_grading;
+    assert(grade->display_gamma == 3 && grade->perceptual == 1 && grade->exposure == 120);
+    assert(grade->highlights == 110 && grade->shadows == 105 && grade->contrast == 95);
+    assert(grade->flare == 10 && grade->highlight_saturation == 80 && grade->lut == 65 && grade->bloom == 75);
+    assert(g_settings.hdr_hue_percent == 0 && g_settings.hdr_blowout_percent == 100);
     assert(!remove(argv[1])); puts("settings round-trip: stable GPU ID, policies, 1.5x, window size, unknown keys and default reset OK"); return 0;
 }

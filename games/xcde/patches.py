@@ -1092,6 +1092,29 @@ PATCHES[0x70000b5c8c] = Patch(0xaa1403e0, _award_unlocked, 'RL-ACH',
                               'mov x0, x20 - award newly completed: report it to RecompLauncher, native path kept')
 
 
+# Script bindings save (0x7000517f10) and gameClear (0x7000517fc0) call this with 0 and 1 respectively.
+# Only the main story reaches the ordinary save request with w19 bit 0 set. Future Connected takes
+# the branch to 0x7000520540 for its separate SeqMeliasSenarioClearSave sequence.
+STORY_CLEAR_CONTEXT = {
+    0x7000520508: 0x2a0003f3,  # mov w19, w0
+    0x7000520510: 0x360000a0,  # tbz w0, #0, ordinary save
+    0x700052051c: 0x39454008,  # ldrb w8, [x0, #0x150]
+    0x7000520520: 0x37180108,  # tbnz w8, #3, Future Connected
+    0x7000520530: 0x97ef2fd4,  # bl 0x70000ec480
+}
+
+
+def _story_clear(gen, addr):
+    for site, word in STORY_CLEAR_CONTEXT.items():
+        if gen.word(site) != word:
+            raise ValueError(f'{site:#x}: Recomp Achievements gameClear path changed')
+    return _prefix('xcde_achievements_story_save')(gen, addr)
+
+
+PATCHES[0x700052052c] = Patch(0x12000261, _story_clear, 'RL-ACH',
+                              'and w1, w19, #1 - report main story completion before the clear save prompt')
+
+
 # LINUX-033 (runtime/hle/title_exit.c): an "Exit to desktop" row in the title menu, in the title controller's spare
 # preallocated row, through the game's own confirmation dialog; rendering, navigation and cleanup stay native.
 def _title_rows(gen, addr):
@@ -1392,25 +1415,48 @@ def _save_auto_image(gen, addr):
     _plain(gen, addr)
     word = gen.word(addr)
     destination, source = word & 31, (word >> 5) & 31
-    return f'c->x[{destination}] = (uint32_t)((uint32_t)c->x[{source}] + 99u);'
+    return f'c->x[{destination}] = (uint32_t)(99u + ((uint32_t)c->x[{source}] != 0));'
 
 
 def _save_initial_max(gen, addr):
     _plain(gen, addr)
-    return '(void)subs32(c, (uint32_t)c->x[20], 99u);'
+    return '(void)subs32(c, (uint32_t)c->x[20], 100u);'
+
+
+def _save_finished(gen, addr):
+    # The native writer has committed. Its cooldown and last automatic file
+    # number belong to the game, so timed jobs finish at the common epilogue.
+    return ('{ extern _Bool xcde_save_timed_done(Cpu *c); '
+            'if (xcde_save_timed_done(c)) { c->x[0] = 1; goto L_7000537ae0; } } '
+            + _plain(gen, addr))
 
 
 EXPANDED_SAVE_PATCHES = {
-    0x7000282ddc: (0x528e2a00, _save_constant(0, 0x1d50), 'extended native state allocation, low half'),
-    0x7000282de0: (0x72a00b00, _save_constant(0, 0x1601d50), 'extended native state allocation, complete size'),
-    0x70002836f0: (0x321e03e9, _save_constant(9, 100), '100 logical records; four visible cards stay unchanged'),
+    0x7000536604: (0xaa1303e0, _save_prefix('xcde_save_tick', 'c'), 'after native save eligibility update'),
+    0x7000535450: (0xb9001a88, _save_prefix('xcde_save_queued', 'c'), 'identify the newly queued automatic job'),
+    0x70005377ec: (0x320003e3, _save_prefix('xcde_save_target', 'c'), 'automatic payload file ID'),
+    0x7000537814: (0x320003e3, _save_prefix('xcde_save_target', 'c'), 'automatic thumbnail file ID'),
+    0x70005378e8: (0xf9400668, _save_finished, 'successful automatic commit'),
+    0x7000537adc: (0x320003e0, _save_prefix('xcde_save_aborted', 'c'), 'automatic save declined or failed'),
+    0x70002660c8: (0xa9437bfd, _save_prefix('xcde_save_footer_tick', 'c'), 'refresh the active Save/Load footer'),
+    0x7000266134: (0x39422668, _save_prefix('xcde_save_footer_items', 'c'), 'append Delete to the native command list'),
+    0x7000266318: (0x2a1c03e2, _save_prefix('xcde_save_footer_icon', 'c'), 'select the keyboard Delete keycap'),
+    0x700026643c: (0x910063f5, _save_prefix('xcde_save_footer_label', 'c'), 'set Delete before native text measurement'),
+    0x70003981e8: (0xa91ad296, _save_prefix('xcde_save_delete_dialog', 'c'), 'customize the native overwrite prompt only for deletion'),
+    0x700039b610: (0x7100015f, _save_prefix('xcde_save_delete_reply', 'c'), 'return deletion answers to the list without overwriting'),
+    0x700039710c: (0xb9426008, _save_prefix('xcde_save_menu_input', 'c'), 'Save/Load list accepting input'),
+    0x7000283abc: (0xa9587bfd, _save_prefix('xcde_save_card', 'c'), 'label the bound physical save card'),
+    0x7000282ddc: (0x528e2a00, _save_constant(0, 0xc050), 'extended native state allocation, low half'),
+    0x7000282de0: (0x72a00b00, _save_constant(0, 0x162c050), 'extended native state allocation, complete size'),
+    0x70002836f0: (0x321e03e9, _save_constant(9, 101), '101 logical records; four visible cards stay unchanged'),
     0x7000283704: (0xaa1303e1, _save_initialize, 'initialize additional empty records and supply real record sort end'),
     0x70002822e0: (0xd100c3ff, _save_prefix('xcde_expanded_saves_forget', 'c->x[0]'), 'native state destructor; drop live ownership before free'),
     0x70002839e0: (0xb940a800, _save_prefix('xcde_expanded_saves_capture', 'c'), 'confirmed Save/Load selection; remember its stable logical identity'),
     0x700028286c: (0x97f7fc45, _save_legacy('xcde_expanded_saves_legacy_set', 0x7000081980), 'preserve original serialized slot nibble and neighboring flags'),
     0x7000396f18: (0x97f3aaae, _save_legacy('xcde_expanded_saves_default', 0x70000819d0), 'save dialog default; session extended selection or vanilla nibble'),
-    0x7000396f80: (0x71000e9f, _save_initial_max, 'native default selection upper clamp is logical99'),
-    0x7000396f84: (0x320007e9, _save_constant(9, 99), 'native default selection maximum is logical99'),
+    0x7000396ff8: (0x1a9f17e1, _save_constant(1, 2), 'first manual row after both protected autosaves'),
+    0x7000396f80: (0x71000e9f, _save_initial_max, 'native default selection upper clamp is logical 100'),
+    0x7000396f84: (0x320007e9, _save_constant(9, 100), 'native default selection maximum is logical 100'),
 }
 
 # [XCDE] LINUX-035: all seven old thumbnail-base constructions, including native
@@ -1427,14 +1473,14 @@ for _low, _register in ((0x70002821ac, 8), (0x70002827dc, 9),
 # [XCDE] LINUX-035: exactly the three whole-arena fills. Per-thumbnail transfer
 # and fallback fill sizes remain the original 320*180*3 bytes.
 for _low in (0x70002821b8, 0x70002834d4, 0x70002835b0):
-    EXPANDED_SAVE_PATCHES[_low] = (0x52918002, _save_constant(2, 0xac00), '100-thumbnail arena fill, low half')
-    EXPANDED_SAVE_PATCHES[_low + 4] = (0x72a00142, _save_constant(2, 0x107ac00), '100-thumbnail arena fill extent')
+    EXPANDED_SAVE_PATCHES[_low] = (0x52918002, _save_constant(2, 0x4f00), '101-thumbnail arena fill, low half')
+    EXPANDED_SAVE_PATCHES[_low + 4] = (0x72a00142, _save_constant(2, 0x10a4f00), '101-thumbnail arena fill extent')
 
-# [XCDE] LINUX-035: autosave remains logical row0 and filename00a; only its
-# independent CPU picture-buffer index moves after the99 manual pictures.
+# [XCDE] LINUX-035: the game uses ID 0. Only one timed save is visible at a time.
+# Their thumbnail buffers follow the 99 manual pictures.
 for _site, _word in ((0x70002827c8, 0x11000d2a), (0x70002829d4, 0x11000d09),
                      (0x7000282a9c, 0x11000d2a), (0x7000283384, 0x11000d48)):
-    EXPANDED_SAVE_PATCHES[_site] = (_word, _save_auto_image, 'autosave image follows99 manual thumbnail buffers')
+    EXPANDED_SAVE_PATCHES[_site] = (_word, _save_auto_image, 'autosave images follow 99 manual thumbnail buffers')
 
 for _site, (_word, _emit, _note) in EXPANDED_SAVE_PATCHES.items():
     assert _site not in PATCHES, f'Conflicting expanded save patch at {_site:#x}'
@@ -1654,15 +1700,6 @@ PATCHES[0x70000bdf40] = Patch(0xd100c3ff, _stash_consume, 'GH-428',
 
 # [XCDE] LINUX-039: native payloads remain unchanged; optional character-slot
 # metadata binds to exact serialized bytes and confirmed load intent.
-_QUICKSTEP_CONTINUE_BASE = PATCHES[0x700039a048].emit
-
-
-def _quickstep_continue_intent(gen, addr):
-    return (_QUICKSTEP_CONTINUE_BASE(gen, addr)
-            + ' { extern void quickstep_save_continue_intent(Cpu *c); '
-            'quickstep_save_continue_intent(c); }')
-
-
 QUICKSTEP_SAVE_PATCHES = {
     0x70000af760: (0xd10203ff, _quickstep_prefix('quickstep_save_serializing'), 'reconcile active character references before actual save serialization'),
     0x70000afa80: (0xfd400be8, _quickstep_prefix('quickstep_save_serialized'), 'bind optional metadata to completed native serialized payload'),
@@ -1673,7 +1710,6 @@ QUICKSTEP_SAVE_PATCHES = {
     0x70005c4234: (0xb9402a88, _quickstep_prefix('quickstep_save_header_copy'), 'LINUX-044 R2 bind actual split-read header copy to raw buffer; retain original loader field load'),
     0x700039a424: (0xaa1303e0, _quickstep_prefix('quickstep_save_cache_copy'), 'LINUX-044 R2 preserve validated save provenance after completed typed cache copy'),
     0x70003992b4: (0xb9400a68, _quickstep_prefix('quickstep_save_selected_copy'), 'LINUX-044 R2 preserve exact selected save provenance after typed constructor copy'),
-    0x700039a048: (0xb82a6928, _quickstep_continue_intent, 'confirmed Continue; compose after extended-slot logical correction'),
     0x70000adcc0: (0xd10243ff, _quickstep_prefix('quickstep_save_newgame_begin'), 'actual New Game reset; suspend old references and load intent'),
     0x70000ae860: (0xa9487bfd, _quickstep_prefix('quickstep_save_newgame_end'), 'actual New Game completion; adopt empty slot state after story setup'),
 }
@@ -1888,6 +1924,51 @@ PATCHES[0x70006938a4] = Patch(0xbd784106, _scene_step_dt_scaled(8, 6), 'T-RAIN-S
                               'ldr s6, [x8, #0x3840] -> rain layer scroll step scaled by Scene+0x37e0')
 PATCHES[0x70006959dc] = Patch(0xbd784101, _scene_step_dt_scaled(8, 1), 'T-RAIN-SPEED',
                               'ldr s1, [x8, #0x3840] -> cloud-shadow scroll step scaled by Scene+0x37e0')
+
+
+# GH-483: wnd::World registers a probe even when its free list is empty
+# (0x797644). The next wind update then dereferences a null overlap cache
+# at +0x210. Keep the 128 original slots and append another bank to the
+# same allocation. Both constructor loops must skip the world metadata
+# at 0x111b8..0x111ef. Native registration, recycling and teardown stay intact.
+_WIND_WORLD_SIZE = 0x111f0
+_WIND_BANK_SIZE = 128 * 0x220
+
+
+WIND_CACHE_CONTEXT = {
+    0x700004480c: 0x52823e00,  # low half of the world size
+    0x700004483c: 0x941d490d,  # call wnd::World constructor
+    0x7000796ce4: 0x9106e2c8,  # first cache at world + 0x1b8
+    0x7000796d20: 0x9106e2da,  # same base for free-list insertion
+    0x7000796d4c: 0xf140477f,  # cmp x27, #0x11000
+}
+
+
+def _wind_world_size(gen, addr):
+    for site, word in WIND_CACHE_CONTEXT.items():
+        if gen.word(site) != word:
+            raise ValueError(f'{site:#x}: GH-483 wind cache layout changed')
+    return f'c->x[0] = {_WIND_WORLD_SIZE + _WIND_BANK_SIZE:#x}ull;'
+
+
+def _wind_init_next(gen, addr):
+    # x8 walks pairs of caches, x9 is the exclusive end of this bank.
+    return (_plain(gen, addr) +
+            ' if (c->x[8] == c->x[22] + 0x111b8ull) {'
+            f' c->x[8] = c->x[22] + {_WIND_WORLD_SIZE:#x}ull;'
+            f' c->x[9] = c->x[8] + {_WIND_BANK_SIZE:#x}ull; }}')
+
+
+def _wind_link_next(gen, addr):
+    # Restart the native free-list insertion loop once, with the new base.
+    return (_plain(gen, addr) +
+            f' if (c->x[27] == {_WIND_BANK_SIZE:#x}ull && c->x[26] == c->x[22] + 0x1b8ull) {{'
+            f' c->x[26] = c->x[22] + {_WIND_WORLD_SIZE:#x}ull; c->x[27] = 0; }}')
+
+
+PATCHES[0x7000044810] = Patch(0x72a00020, _wind_world_size, 'GH-483', 'allocate a second wind overlap cache bank')
+PATCHES[0x7000796d04] = Patch(0x91110108, _wind_init_next, 'GH-483', 'initialize the extra wind caches')
+PATCHES[0x7000796d48] = Patch(0x9108837b, _wind_link_next, 'GH-483', 'link the extra wind caches')
 
 
 # Native C replacements for hot math/culling kernels (runtime/hle/collision_bvh.c)

@@ -42,9 +42,8 @@ typedef struct SystemExitBinding {
 } SystemExitBinding;
 
 typedef struct {
-    char row[32], title[32], body[96], help[96];
     char node[32], text_node[64], help_node[32];
-    char options_row[32], options_help[96], node8[32];
+    char node8[32];
 } SystemExitStrings;
 
 static _Atomic bool options_confirm_sound;  // the next rejected-selection sound is the Options row's confirm
@@ -70,15 +69,9 @@ static SystemExitStrings *strings(void) {
     pthread_mutex_lock(&system_lock);
     if (!text) {
         text = hle_alloc(sizeof *text);
-        strcpy(text->row, "Exit to Desktop");  // title case like the other rows
-        strcpy(text->title, "Exit game?");
-        strcpy(text->body, "Exit to desktop? Unsaved progress will be lost.");
-        strcpy(text->help, "Exit to desktop. Unsaved progress will be lost.");
         strcpy(text->node, "rect_bar_07_mc");
         strcpy(text->text_node, "common_window_menu_mc/rect_text_mc");
         strcpy(text->help_node, "rect_tect_Main00_mc");
-        strcpy(text->options_row, "Monado Options");
-        strcpy(text->options_help, "Open the Monado Options overlay: graphics, audio, HUD, controls and cheats.");
         strcpy(text->node8, "rect_bar_08_mc");
     }
     SystemExitStrings *result = text;
@@ -358,7 +351,7 @@ static uint64_t system_item_enabled(const SystemExitBinding *b, int item) {
 }
 
 static void system_sync_window(Cpu *c, SystemExitBinding *b, int scroll_top) {
-    SystemExitStrings *s = strings();
+    const DesktopExitStrings *s = xcde_exit_strings();
     uint64_t scratch = (c->sp - 0x40) & ~15ull;
     for (int v = 0; v < b->visible; ++v) {
         int item = scroll_top + v;
@@ -470,7 +463,8 @@ void xcde_system_exit_construct(Cpu *c) {
         if (LD64(ui + 0xb0 + i * 0x90) != ui + 0x30 + i * 0x90
                 || (int32_t)LD32(ui + 0xb8 + i * 0x90) < 0)
             FATAL("[system-exit] original System row is missing\n");
-    SystemExitStrings *s = strings();
+    const DesktopExitStrings *s = xcde_exit_strings();
+    const SystemExitStrings *nodes = strings();
     const uint64_t exit_enabled = (LD32(sequence + 0x50) >> 5) & 1;
     // Both Monado Options (logical 5, above Title Screen) and Exit to desktop (logical 7) are ALWAYS present.
     // Prefer 8 simultaneous physical rows (native rect_bar_08_mc or an independent cloned 8th row); fall back
@@ -480,11 +474,11 @@ void xcde_system_exit_construct(Cpu *c) {
     b->extra = true;
     b->exit_index = SYSTEM_EXIT_LOGICAL;
     int visible = FIRST_EXTRA;
-    if (system_row_available(c, ui, s->node) &&
-        system_add_row(c, ui, context, FIRST_EXTRA, s->node, s->row, exit_enabled)) {
+    if (system_row_available(c, ui, nodes->node) &&
+        system_add_row(c, ui, context, FIRST_EXTRA, nodes->node, s->row, exit_enabled)) {
         visible = FIRST_EXTRA + 1;
-        if (system_row_available(c, ui, s->node8) &&
-            system_add_row(c, ui, context, FIRST_EXTRA + 1, s->node8, s->row, exit_enabled)) {
+        if (system_row_available(c, ui, nodes->node8) &&
+            system_add_row(c, ui, context, FIRST_EXTRA + 1, nodes->node8, s->row, exit_enabled)) {
             visible = FIRST_EXTRA + 2;
         } else if (system_add_cloned_row8(c, b, context, s->row, exit_enabled)) {
             visible = FIRST_EXTRA + 2;
@@ -607,8 +601,9 @@ bool xcde_system_exit_help(Cpu *c) {
     uint64_t help = call(c, 0x700057a830ull, LD64(b->ui + 8), LD32(b->ui + 0x18),
                          (uintptr_t)strings()->help_node, 0, 0);
     if (!range(help, 0x60)) FATAL("[system-exit] System help node is missing\n");
+    const DesktopExitStrings *labels = xcde_exit_strings();
     call(c, 0x700057c210ull, help,
-         (uintptr_t)(selected == b->options_index && b->options ? strings()->options_help : strings()->help),
+         (uintptr_t)(selected == b->options_index && b->options ? labels->options_help : labels->help),
          0, 0, 0);
     return true;
 }
@@ -672,7 +667,7 @@ void xcde_system_exit_dialog(Cpu *c) {
             || descriptor != c->sp + 0x18 || !range(descriptor, 0xc8)
             || LD64(descriptor + 0x60) != 2 || LD32(descriptor + 0x6c) != 1)
         FATAL("[system-exit] native confirmation descriptor changed\n");
-    SystemExitStrings *s = strings();
+    const DesktopExitStrings *s = xcde_exit_strings();
     call(c, 0x7000591d90ull, descriptor, 0, 0, 0, 0);
     call(c, 0x7000591c10ull, descriptor, (uintptr_t)s->title, 0, 0, 0);
     call(c, 0x7000591d90ull, descriptor + 0x20, 0, 0, 0, 0);

@@ -13,6 +13,7 @@ typedef struct {
     uint32_t vram_mb;          // largest DEVICE_LOCAL heap (with Resizable BAR it is host-visible too)
     uint32_t budget_mb;        // driver budget of that heap at boot, VK_EXT_memory_budget (0: unknown)
     bool integrated;           // shared-memory GPU: "VRAM" is system RAM
+    bool low_memory;           // [XCDE] opt-in low-memory / lightweight preset (xcde.ini low_memory / Performance / Potato)
 } XcdeMemHw;
 
 typedef struct {
@@ -61,6 +62,16 @@ static inline XcdeMemPlan xcde_memory_plan(const XcdeMemHw *hw) {
     p.heap_windows = ram < 11000;
     // 8 GB: merge at half (same frame rate as the whole heap, ~0.7 GB more than 3/4); below: at 3/4 (~3% slower uncapped)
     p.heap_merge_pct = ram >= 7000 ? 50 : 75;
+    if (hw->low_memory) {
+        p.heap_windows = true;
+        p.heap_merge_pct = 75;
+        if (p.pipe_budget > 4000) p.pipe_budget = 4000;
+        if (p.lib_budget > 3000) p.lib_budget = 3000;
+        if (!p.whole_batch || p.whole_batch > 256) p.whole_batch = 256;
+        p.prelink = false;
+        if (p.vcache_bytes > (256ull << 20)) p.vcache_bytes = 256ull << 20;
+        if (p.ring_chunks > 6) p.ring_chunks = 6;
+    }
     // (with windows only the part of the heap the game touched is resident: about a third of it in the field)
     uint32_t heap_need = p.heap_windows ? XCDE_MEM_GUEST_HEAP_MB / 3 : XCDE_MEM_GUEST_HEAP_MB;
     p.low_ram_boot = hw->ram_avail_mb && hw->ram_avail_mb < heap_need + 1536;

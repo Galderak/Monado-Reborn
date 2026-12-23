@@ -2386,7 +2386,9 @@ static const char glsl_prelude[] =
     // [XCDE] GitHub #24 frost zoom: a fragment sampling the widened presented window texture must read the centred
     // 16:9 box, not the whole allocation (rscale[65 + slot] = per-draw box map, all zero when inactive).
     "vec2 uvb(vec2 uv, vec4 b) { return (b.x == 0.0f && b.y == 0.0f) ? uv : uv * b.xy + b.zw; }\n"
-    "uint prmt(uint a, uint b, uint sel) { uint r = 0u; for (uint i = 0u; i < 4u; i++) { uint s = (sel >> (i * 4u)) & 7u; uint bt = s < 4u ? (a >> (s * 8u)) & 0xFFu : (b >> ((s - 4u) * 8u)) & 0xFFu; r |= bt << (i * 8u); } return r; }\n";
+    // Unrolled byte-permute so constant selectors fold even in O0 runtime SPIR-V without loop overhead.
+    "uint prmt_b(uint a, uint b, uint s) { return ((s < 4u ? a : b) >> ((s & 3u) * 8u)) & 0xFFu; }\n"
+    "uint prmt(uint a, uint b, uint sel) { return prmt_b(a, b, sel & 7u) | (prmt_b(a, b, (sel >> 4u) & 7u) << 8u) | (prmt_b(a, b, (sel >> 8u) & 7u) << 16u) | (prmt_b(a, b, (sel >> 12u) & 7u) << 24u); }\n";
 
 // [XCDE] Half-float helpers: vertex/geometry stages keep bit-level h2f() so NVIDIA cannot fold unpacked halves into
 // native fp16 differently between depth pre-pass and colour pass (EQUAL test foliage flicker, 2026-10-08).
@@ -2427,14 +2429,14 @@ static const char glsl_fp16_native[] =
     "vec2 unpack_h2(uint v) { return unpackHalf2x16(v); }\n"
     "spirv_instruction(set = \"GLSL.std.450\", id = 81) f16vec2 nclamp(f16vec2 x, f16vec2 lo, f16vec2 hi);\n"
     "f16vec2 saturate(f16vec2 x) { return nclamp(x, f16vec2(0.0), f16vec2(1.0)); }\n"
-    "f16vec2 hx0(uint v) { return f16vec2(unpackHalf2x16(v)); }\n"
+    "f16vec2 hx0(uint v) { return unpackFloat2x16(v); }\n"
     "f16vec2 hx1(uint v) { return f16vec2(uintBitsToFloat(v)); }\n"
-    "f16vec2 hx2(uint v) { return f16vec2(unpackHalf2x16(v)).xx; }\n"
-    "f16vec2 hx3(uint v) { return f16vec2(unpackHalf2x16(v)).yy; }\n"
-    "uint hpack0(f16vec2 r) { return packHalf2x16(vec2(r)); }\n"
+    "f16vec2 hx2(uint v) { return unpackFloat2x16(v).xx; }\n"
+    "f16vec2 hx3(uint v) { return unpackFloat2x16(v).yy; }\n"
+    "uint hpack0(f16vec2 r) { return packFloat2x16(r); }\n"
     "uint hpack1(f16vec2 r) { return floatBitsToUint(float(r.x)); }\n"
-    "uint hpack2(f16vec2 r, uint old) { return (old & 0xFFFF0000u) | (packHalf2x16(vec2(r)) & 0xFFFFu); }\n"
-    "uint hpack3(f16vec2 r, uint old) { return (old & 0xFFFFu) | (packHalf2x16(vec2(r)) & 0xFFFF0000u); }\n";
+    "uint hpack2(f16vec2 r, uint old) { return (old & 0xFFFF0000u) | (packFloat2x16(r) & 0xFFFFu); }\n"
+    "uint hpack3(f16vec2 r, uint old) { return (old & 0xFFFFu) | (packFloat2x16(r) & 0xFFFF0000u); }\n";
 
 static const char *glsl_sampler_type(const ShaderTexture *t) {
     static const char *const names[][2] = {

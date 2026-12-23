@@ -1,6 +1,7 @@
 // [XCDE] T-GRAPHICS-SCALABILITY: atomic UI -> guest render-configuration copy.
 #include "../graphics_options.h"
 #include "../hle.h"
+#include <math.h>
 #include <stdatomic.h>
 #include <pthread.h>
 #include "../prop_lod.h"
@@ -20,9 +21,9 @@ int xcde_graphics_shadow_filter(void) {
 // the fields our previous overlay actually changed, before native camera setup.
 // A new native copy supersedes that saved state. This makes On/Off -> Original
 // reversible while preserving camera restrictions and authored/mod values.
-// (0x111 is the game's temporal AA flag; 0x394..0x39c, 0x36c..0x374, 0x378..0x380 are shadow cascade splits)
+// (0x111 is the game's temporal AA flag; 0x394..0x39c are shadow cascade ortho half-extents)
 static const unsigned overlay_offsets[]={0x3ad,0x17c,0x19c,0x492,0x3c,0xec,0x520,0x204,0x53d,0x368,0x47c,0x2b0,0x2b4,0x111,
-    0x394,0x398,0x39c,0x36c,0x370,0x374,0x378,0x37c,0x380};
+    0x394,0x398,0x39c};
 enum { OVERLAY_FIELDS = sizeof overlay_offsets/sizeof *overlay_offsets };
 static unsigned overlay_width(unsigned field) { return field<9 || field==13 ? 1 : 4; }
 _Static_assert(OVERLAY_FIELDS<=32,"overlay field mask");
@@ -39,10 +40,38 @@ typedef struct { uint64_t address; uint32_t changed; uint8_t before[OVERLAY_FIEL
 static _Atomic bool taa_off;
 void xcde_graphics_taa_off(bool off) { atomic_store_explicit(&taa_off,off,memory_order_release); }
 static bool xcde_game_taa_off(void) { return atomic_load_explicit(&taa_off,memory_order_acquire); }
+static _Atomic bool ssr_off;
+void xcde_graphics_ssr_off(bool off) { atomic_store_explicit(&ssr_off,off,memory_order_release); }
+static bool xcde_game_ssr_off(void) { return atomic_load_explicit(&ssr_off,memory_order_acquire); }
+static _Atomic bool ao_off;
+void xcde_graphics_ao_off(bool off) { atomic_store_explicit(&ao_off,off,memory_order_release); }
+static bool xcde_game_ao_off(void) { return atomic_load_explicit(&ao_off,memory_order_acquire); }
+static _Atomic bool shadows_off;
+void xcde_graphics_shadows_off(bool off) { atomic_store_explicit(&shadows_off,off,memory_order_release); }
+static bool xcde_game_shadows_off(void) { return atomic_load_explicit(&shadows_off,memory_order_acquire); }
+static float shadow_light_dir[3];
+static bool shadow_light_dir_valid;
+static float shadow_authored_strength = 1.0f;
+static bool shadow_authored_valid;
 static GraphicsView views[128];
 static pthread_mutex_t view_lock=PTHREAD_MUTEX_INITIALIZER;
-RT_ON_RESET(graphics_view_reset) { memset(views,0,sizeof views); }
+RT_ON_RESET(graphics_view_reset) { memset(views,0,sizeof views); shadow_light_dir_valid=false; shadow_authored_valid=false; shadow_authored_strength=1.0f; }
+static int valid_guest_ptr(uint64_t a) { return a>=0x7000000000ull && a<=0x7320000000ull-0x1000 && !(a&7); }
 static int valid_view(uint64_t a) { return a>=0x7000000000ull && a<=0x7320000000ull-0x1220 && !(a&7); }
+bool xcde_graphics_shadow_light_dir(float out_dir[3]) {
+    if (!out_dir) return false;
+    pthread_mutex_lock(&view_lock);
+    bool ok = shadow_light_dir_valid;
+    if (ok) memcpy(out_dir, shadow_light_dir, sizeof(shadow_light_dir));
+    pthread_mutex_unlock(&view_lock);
+    return ok;
+}
+float xcde_graphics_shadow_strength(void) {
+    pthread_mutex_lock(&view_lock);
+    float s = shadow_authored_valid ? shadow_authored_strength : 1.0f;
+    pthread_mutex_unlock(&view_lock);
+    return s;
+}
 static GraphicsView *find_view(uint64_t a,int create) {
     GraphicsView *empty=NULL;
     for(unsigned i=0;i<sizeof views/sizeof *views;i++) {
@@ -79,14 +108,54 @@ void xcde_graphics_finish(uint64_t destination) {
     GraphicsView *v=find_view(destination,1);
     if(v) {
         for(unsigned i=0;i<OVERLAY_FIELDS;i++)memcpy(v->before[i],p+overlay_offsets[i],overlay_width(i));
+        {
+            float auth_s = 1.0f;
+            memcpy(&auth_s, p + 0x368, 4);
+            if (isfinite(auth_s) && auth_s >= 0.0f && auth_s <= 4.0f) {
+                shadow_authored_strength = auth_s > 1.0f ? 1.0f : auth_s;
+                shadow_authored_valid = true;
+            }
+        }
         gfx_overlay(p,bits);
         if(xcde_game_taa_off())p[0x111]=0;
+        if(xcde_game_ssr_off())p[0x492]=0;
+        if(xcde_game_ao_off()) { p[0x17c]=0; p[0x19c]=0; }
+        if(xcde_game_shadows_off()) {
+            const float zero=0;
+            const unsigned f[]={0x368,0x47c,0x2b0,0x2b4};
+            for(unsigned i=0;i<sizeof(f)/sizeof(*f);i++)memcpy(p+f[i],&zero,4);
+            p[0x3ad]=0;
+        }
         v->changed=0;
         for(unsigned i=0;i<OVERLAY_FIELDS;i++)
             {
                 memcpy(v->after[i],p+overlay_offsets[i],overlay_width(i));
                 if(memcmp(v->before[i],v->after[i],overlay_width(i)))v->changed|=1u<<i;
             }
+    }
+    // Snapshot XCDE's live world-space shadow-caster light direction from the same
+    // scene -> light_mgr (+0x950) -> +0x120..+0x128 vec3 used by f_7000698be0 when
+    // constructing its 3-cascade shadow maps. Stays live even when raster shadows are off.
+    {
+        uint64_t slot = *(const uint64_t *)(uintptr_t)0x7000b93ea8ull;
+        if (valid_guest_ptr(slot)) {
+            uint64_t scene = *(const uint64_t *)(uintptr_t)slot;
+            if (valid_guest_ptr(scene)) {
+                uint64_t lmgr = *(const uint64_t *)(uintptr_t)(scene + 0x950ull);
+                if (valid_guest_ptr(lmgr)) {
+                    float d[3];
+                    memcpy(d, (const void *)(uintptr_t)(lmgr + 0x120ull), sizeof(d));
+                    float l2 = d[0]*d[0] + d[1]*d[1] + d[2]*d[2];
+                    if (isfinite(l2) && l2 > 0.25f && l2 < 4.0f) {
+                        float inv = 1.0f / sqrtf(l2);
+                        shadow_light_dir[0] = d[0] * inv;
+                        shadow_light_dir[1] = d[1] * inv;
+                        shadow_light_dir[2] = d[2] * inv;
+                        shadow_light_dir_valid = true;
+                    }
+                }
+            }
+        }
     }
     pthread_mutex_unlock(&view_lock);
     if(!getenv("XCDE_GRAPHICS_TRACE"))return;

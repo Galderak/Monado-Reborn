@@ -274,6 +274,20 @@ def copy_legal(out):
         shutil.copyfile(os.path.join(REPO, name), os.path.join(out, name))
 
 
+def staged_dlls(build, out, skip):
+    # The standalone launcher stages its own Vulkan loader before packaging.
+    # Apply the same exclusions to loose DLLs as to the PE import closure.
+    if skip:
+        for folder in (out, os.path.join(out, 'build')):
+            if os.path.isdir(folder):
+                for name in os.listdir(folder):
+                    if name.lower() in skip:
+                        sys.exit(f'{os.path.join(folder, name)} would override the system Vulkan loader. '
+                                 'Use a clean destination or pass --bundle-vulkan.')
+    return [os.path.join(build, name) for name in os.listdir(build)
+            if name.lower().endswith('.dll') and name.lower() not in skip]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('out', help='destination folder (created if needed)')
@@ -313,9 +327,9 @@ def main():
 
     msys = find_msys_bin(a.msys)
     msvc = find_msvc_runtime_dirs()
-    build_dlls = [os.path.join('build', f) for f in os.listdir('build') if f.lower().endswith('.dll')]
     search = [d for d in (msys, 'build') if d]
     skip = set() if a.bundle_vulkan else {'vulkan-1.dll'}
+    build_dlls = staged_dlls('build', out, skip)
     found, missing = collect_dlls(exes + build_dlls, search, skip, msvc, is_msvc_runtime)
     if missing and not msys:
         sys.exit(f'MSYS2 not found (looked in C:\\msys64\\ucrt64\\bin) and these DLLs are not in build\\: {", ".join(missing)}\n'

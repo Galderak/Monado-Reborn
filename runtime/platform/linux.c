@@ -118,6 +118,24 @@ static void ww_protect_run(uint64_t start, uint64_t end) {
     }
 }
 
+// Advise Transparent Huge Pages on guest regions outside the 4K write-watched heap (guest code,
+// rodata, BSS, stacks, TLS) to cut dTLB misses without causing THP splits on mprotect(PROT_READ).
+static void plat_advise_hugepages_non_heap(uint64_t lo, uint64_t hi) {
+#ifdef MADV_HUGEPAGE
+    if (lo < HEAP_BASE) {
+        uint64_t end = hi < HEAP_BASE ? hi : HEAP_BASE;
+        if (end > lo) (void)madvise((void *)(uintptr_t)lo, end - lo, MADV_HUGEPAGE);
+    }
+    uint64_t heap_end = HEAP_BASE + HEAP_MAX;
+    if (hi > heap_end) {
+        uint64_t start = lo > heap_end ? lo : heap_end;
+        if (hi > start) (void)madvise((void *)(uintptr_t)start, hi - start, MADV_HUGEPAGE);
+    }
+#else
+    (void)lo; (void)hi;
+#endif
+}
+
 // ---- guest address space
 // Everything readable/writable from the start, like macOS: the guest maps at 4K granularity, and untouched pages
 // cost nothing (MAP_NORESERVE: the 12 GB window doesn't count against overcommit).
@@ -127,6 +145,7 @@ bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
     if (p == MAP_FAILED) return false;
     if (p != (void *)(uintptr_t)lo) { munmap(p, hi - lo); return false; }  // (kernels before 4.17: just a hint)
     guest_heap_reserved = lo <= HEAP_BASE && hi >= HEAP_BASE + HEAP_MAX;
+    plat_advise_hugepages_non_heap(lo, hi);
     return true;
 }
 

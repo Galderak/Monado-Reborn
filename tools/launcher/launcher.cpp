@@ -16,6 +16,7 @@
 #include <math.h>
 
 #include <string>
+#include "../../runtime/ultra_options.h"
 #include <sys/stat.h>
 #include <algorithm>
 #include <map>
@@ -40,6 +41,8 @@
 #include "../../runtime/display_pick.h"  // [XCDE] Display / Monitor by name, shared with the F1 menu
 #include "../../runtime/perf_overlay_opts.h"  // GitHub #147
 #include "../../runtime/grass_lod.h"
+#include "../../runtime/hdr_grading.h"
+#include "../../runtime/autosave_history.h"
 #include "../../runtime/graphics_options.h"
 #include "../../runtime/audio_options.h"  // [XCDE] audio output channel policy (auto / stereo / 5.1)
 #include "../../runtime/hotkeys.h"        // [XCDE] customizable overlay / party / screenshot / HUD hotkeys
@@ -84,6 +87,7 @@ extern "C" void rt_logf(const char *fmt, ...) {
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/resource.h>
+#include <sys/file.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -272,6 +276,7 @@ struct Cfg {
     unsigned effects_off=0;
     int gpu_profile = 0, gpu_gpl = -1;
     int occlusion = -1;     // [XCDE] -1 automatic (on), 0 off, 1 on (xcde.ini occlusion)
+    int gpu_vrs = 0;        // [XCDE] 0 off, 1 quality, 2 balanced (xcde.ini gpu_vrs)
     int grass_lod = GRASS_DEFAULT;  // [XCDE] grass draw distance preset (xcde.ini grass_lod)
     int environment_draw_distance = 100;
     GraphicsOptions graphics = gfx_defaults();  // [XCDE] graphics options (xcde.ini keys in graphics_options.h)
@@ -281,6 +286,7 @@ struct Cfg {
     int display_index = -1;
     char display_name[64] = "";  // [XCDE] the chosen display's name (xcde.ini display_name, runtime/display_pick.h)
     int aspect = ASPECT_UNLOCKED;
+    int damage_number_scale = 100;
     int ui_scale = 100;     // GitHub #121: HUD size in % (50..100), runtime/ui_scale.h
     bool hud_screen_edges = false;  // Placement is edited in the in-game HUD Scaling menu.
     int win_w = 1280, win_h = 720;  // window size (xcde.ini "window = WxH"); preserves custom sizes
@@ -291,12 +297,16 @@ struct Cfg {
     bool frame_gen = false;
     int antialias = AA_OFF;
     bool dof = true;        // the game's depth of field (T183)
+    bool rt_gi = false, rt_reflections = false, rt_half_res = true;
     bool game_blur = false; // the game's own AA / temporal AA / motion blur (lib_nx.ini); off by default
     bool taa = false;       // the game's temporal AA alone (lib_nx.ini tmaa; false removes only it); off by default
     bool hdr_enabled = false;
     int hdr_tonemapper = 1;
     int hdr_gamma_percent = 120;
     int hdr_saturation_percent = 100;
+    HdrGrading hdr_grading = HDR_GRADING_DEFAULTS;
+    int hdr_hue_percent = 50;
+    int hdr_blowout_percent = 50;
     int hdr_peak_nits = 1000;
     int hdr_paper_white_nits = 350;
     int hdr_ui_nits = 250;
@@ -304,9 +314,12 @@ struct Cfg {
     int cutscenes = 0;      // T224: 0 at the FPS setting, 1 at 30 (xcde.ini cutscenes = same | 30)
     bool cut_fg = false;    // T224: cutscenes at 30 + frame generation, gameplay without it (xcde.ini cutscenes = 30fg)
     bool party_switch = false;  // party mod: switch the controlled character (F2 / L2 + L1 / R1), runtime/hle/party.c
+    bool swap_autorun_quest_log = false;
     int dpad_left_action = XCDE_DPAD_ACTION_NONE;   // [XCDE] GitHub #375: D-pad Left during exploration
     int dpad_right_action = XCDE_DPAD_ACTION_NONE;  // [XCDE] GitHub #375: D-pad Right during exploration
     bool quickstep_slot = false; // dedicated Quick Step gem slot (Monado II port), runtime/hle/quickstep_*.c
+    bool monado_autosave = false, manual_save_delete = true;
+    int monado_autosave_minutes = 5, monado_autosave_count = 1;
     bool save_slots_99 = true;   // 99 manual save slots (Monado II port), runtime/hle/expanded_saves.c; false = native
     float run_speed = 1.0f;     // GitHub #100: player movement multiplier (1, 1.5, 2), runtime/hle/party.c
     bool run_speed_combat_default = false; // GitHub #365: keep 1x movement speed during combat
@@ -337,6 +350,9 @@ struct Cfg {
     int hotkey_menu = XCDE_KEY_F1;
     bool menu_pad_combo = true;
     int hotkey_party = XCDE_KEY_F2;
+    int hotkey_textswap = XCDE_KEY_F6;
+    int hotkey_quick_save = XCDE_KEY_NONE;
+    bool quick_save_triggers = false;
     int hotkey_screenshot = XCDE_KEY_F12;
     int hotkey_hud_config = XCDE_KEY_F3;
     int hotkey_hud = XCDE_KEY_F4;
@@ -386,7 +402,19 @@ struct TList { const char *p[48]; };
 static TList TL(const char *const *a, int n) { TList t{}; for (int i = 0; i < n && i < 48; i++) t.p[i] = T(a[i]); return t; }
 static std::string g_root;  // repository root (where targets/, build/, xcde.ini live)
 
-static std::string path(const char *rel) { return g_root + "/" + rel; }
+static std::string path(const char *rel) {
+#if defined(__linux__) || defined(_WIN32)
+    if (!strcmp(rel, "mods") || !strncmp(rel, "mods/", 5)) {
+        auto root = env_u8("XCDE_MODS_DIR");
+#ifdef _WIN32
+        if (!root.empty()) return ((root.size()>1 && root[1]==':') || root.front()=='\\' || root.front()=='/' ? root : g_root + "/" + root) + (rel + 4);
+#else
+        if (!root.empty()) return (root.front() == '/' ? root : g_root + "/" + root) + (rel + 4);
+#endif
+    }
+#endif
+    return g_root + "/" + rel;
+}
 static bool exists(const char *rel) {
     SDL_PathInfo pi;
     return SDL_GetPathInfo(path(rel).c_str(), &pi);
@@ -549,6 +577,7 @@ static void env_prune() {
     g.nenv = n;
 }
 
+static bool first_run;
 static void load() {
     g.nenv = 0;
     load_env();
@@ -563,7 +592,8 @@ static void load() {
     for (int i = 0; i < NPAD; i++) g.pad[i] = k_def_pad[i];
     for (int i = 0; i < NACT; i++) g.key[i] = k_def_key[i], g.key2[i] = k_def_key2[i];
     FILE *f = xcde_utf8_fopen(path("xcde.ini").c_str(), "r");
-    if (!f) { g.ui_lang = xcde_ui_lang_detect(); return; }  // (first run: follow the OS language)
+    if (!f) { first_run = errno == ENOENT; g.ui_lang = xcde_ui_lang_detect(); return; }  // (first run: follow the OS language)
+    bool old_gamma = false, old_saturation = false, display_mode = false, saturation_mode = false;
     bool saw_launcher_lang = false;
     bool saw_cheats_enabled = false;  // [XCDE] master switch key present? (absent + cheats configured = pre-switch ini: see below)
     int layout = 1;  // (bind_layout: an older file's keyboard lines are the old layout - the new defaults replace them)
@@ -587,6 +617,7 @@ static void load() {
         else if (!strcmp(k, "display_name")) snprintf(g.display_name, sizeof g.display_name, "%s", v);
         else if (!strcmp(k, "aspect")) g.aspect = !strcmp(v, "original") ? ASPECT_ORIGINAL : ASPECT_UNLOCKED;
         else if (!strcmp(k, "hud_screen_edges")) g.hud_screen_edges = !strcmp(v, "1");
+        else if (!strcmp(k, "damage_number_scale")) g.damage_number_scale = ui_scale_percent(atoi(v));
         else if (!strcmp(k, "ui_scale")) g.ui_scale = ui_scale_percent(atoi(v));
         else if (!strcmp(k, "window")) {
             int w, h;
@@ -605,22 +636,39 @@ static void load() {
         else if (!strcmp(k, "frame_gen")) g.frame_gen = atoi(v) != 0;
         else if (!strcmp(k, "antialias")) g.antialias = xcde_aa_parse(v);
         else if (!strcmp(k, "depth_of_field")) g.dof = atoi(v) != 0;
+        else if (!strcmp(k, "rt_gi")) g.rt_gi = atoi(v) != 0;
+        else if (!strcmp(k, "rt_reflections")) g.rt_reflections = atoi(v) != 0;
+        else if (!strcmp(k, "rt_half_res")) g.rt_half_res = atoi(v) != 0;
         else if (!strcmp(k, "game_blur")) g.game_blur = atoi(v) != 0;
         else if (!strcmp(k, "taa")) g.taa = atoi(v) != 0;
+        else if (hdr_grading_load(&g.hdr_grading, k, v)) {
+            display_mode |= !strcmp(k, "hdr_display_gamma");
+            saturation_mode |= !strcmp(k, "hdr_perceptual_saturation");
+        }
         else if (!strcmp(k, "hdr_enabled")) g.hdr_enabled = atoi(v) != 0;
         else if (!strcmp(k, "hdr_tonemapper")) g.hdr_tonemapper = atoi(v);
-        else if (!strcmp(k, "hdr_gamma_percent")) g.hdr_gamma_percent = atoi(v);
-        else if (!strcmp(k, "hdr_saturation_percent")) g.hdr_saturation_percent = atoi(v);
+        else if (!strcmp(k, "hdr_gamma_percent")) { old_gamma = true; g.hdr_gamma_percent = atoi(v); }
+        else if (!strcmp(k, "hdr_hue_percent")) { int n = atoi(v); g.hdr_hue_percent = n < 0 ? 0 : n > 100 ? 100 : n; }
+        else if (!strcmp(k, "hdr_blowout_percent")) { int n = atoi(v); g.hdr_blowout_percent = n < 0 ? 0 : n > 100 ? 100 : n; }
+        else if (!strcmp(k, "hdr_saturation_percent")) { old_saturation = true; g.hdr_saturation_percent = atoi(v); }
         else if (!strcmp(k, "hdr_peak_nits")) g.hdr_peak_nits = atoi(v);
         else if (!strcmp(k, "hdr_paper_white_nits")) g.hdr_paper_white_nits = atoi(v);
         else if (!strcmp(k, "hdr_ui_nits")) g.hdr_ui_nits = atoi(v);
         else if (!strcmp(k, "vsync")) g.vsync = atoi(v) != 0;
         else if (!strcmp(k, "cutscenes")) { g.cutscenes = !strcmp(v, "30") || !strcmp(v, "30fg") ? 1 : 0; g.cut_fg = !strcmp(v, "30fg"); }
         else if (!strcmp(k, "party_switch")) g.party_switch = atoi(v) != 0;
+        else if (!strcmp(k, "swap_autorun_quest_log")) g.swap_autorun_quest_log = atoi(v) != 0;
         else if (!strcmp(k, "dpad_left_action")) g.dpad_left_action = xcde_dpad_action_parse(v);    // [XCDE] GitHub #375
         else if (!strcmp(k, "dpad_right_action")) g.dpad_right_action = xcde_dpad_action_parse(v);  // [XCDE] GitHub #375
         else if (!strcmp(k, "quickstep_slot")) g.quickstep_slot = !strcmp(v, "1") || !strcmp(v, "true");
         else if (!strcmp(k, "save_slots_99")) g.save_slots_99 = !strcmp(v, "1") || !strcmp(v, "true");
+        else if (!strcmp(k, "monado_autosave")) g.monado_autosave = xcde_cheat_enabled(v);
+        else if (!strcmp(k, "manual_save_delete")) g.manual_save_delete = xcde_cheat_enabled(v);
+        else if (!strcmp(k, "monado_autosave_count")) g.monado_autosave_count = monado_autosave_limit(strtol(v, NULL, 10));
+        else if (!strcmp(k, "monado_autosave_minutes")) {
+            long minutes = strtol(v, NULL, 10);
+            g.monado_autosave_minutes = minutes < 1 ? 1 : minutes > 60 ? 60 : (int)minutes;
+        }
         else if (!strcmp(k, "run_speed")) { float x = (float)atof(v); g.run_speed = x < 1.0f ? 1.0f : x > 2.0f ? 2.0f : x; }
         else if (!strcmp(k, "run_speed_combat_default")) g.run_speed_combat_default = xcde_cheat_enabled(v);  // [XCDE] GitHub #365
         else if (!strcmp(k, "climb_speed")) { float x = (float)atof(v); g.climb_speed = x < 1.0f ? 1.0f : x > 2.0f ? 2.0f : x; }  // [XCDE] GitHub #402
@@ -651,6 +699,7 @@ static void load() {
         else if (!strcmp(k, "gpu_gpl")) g.gpu_gpl = !strcmp(v, "on") ? 1 : !strcmp(v, "off") ? 0 : -1;
         else if (!strcmp(k, "gpu_memory_budget")) g.gpu_memory_budget = atoi(v) != 0;
         else if (!strcmp(k, "occlusion")) g.occlusion = !strcmp(v, "on") ? 1 : !strcmp(v, "off") ? 0 : -1;
+        else if (!strcmp(k, "gpu_vrs")) g.gpu_vrs = (!strcmp(v, "balanced") || !strcmp(v, "2")) ? 2 : (!strcmp(v, "quality") || !strcmp(v, "1")) ? 1 : 0;
         else if (!strcmp(k, "environment_draw_distance")) g.environment_draw_distance = xcde_environment_distance_parse(v);
         else if (!strcmp(k, "grass_lod")) g.grass_lod = grass_lod_parse(v);
         else if (!strcmp(k, "rumble")) g.rumble = atoi(v) != 0;
@@ -670,6 +719,9 @@ static void load() {
         else if (!strcmp(k, "hotkey_menu")) g.hotkey_menu = xcde_hotkey_parse(v, XCDE_KEY_F1, false);
         else if (!strcmp(k, "menu_pad_combo")) g.menu_pad_combo = atoi(v) != 0;
         else if (!strcmp(k, "hotkey_party")) g.hotkey_party = xcde_hotkey_parse(v, XCDE_KEY_F2, true);
+        else if (!strcmp(k, "hotkey_textswap")) g.hotkey_textswap = xcde_hotkey_parse(v, XCDE_KEY_F6, true);
+        else if (!strcmp(k, "hotkey_quick_save")) g.hotkey_quick_save = xcde_hotkey_parse(v, XCDE_KEY_NONE, true);
+        else if (!strcmp(k, "quick_save_triggers")) g.quick_save_triggers = atoi(v) != 0;
         else if (!strcmp(k, "hotkey_screenshot")) g.hotkey_screenshot = xcde_hotkey_parse(v, XCDE_KEY_F12, true);
         else if (!strcmp(k, "hotkey_hud_config")) g.hotkey_hud_config = xcde_hotkey_parse(v, XCDE_KEY_F3, true);
         else if (!strcmp(k, "hotkey_hud")) g.hotkey_hud = xcde_hotkey_parse(v, XCDE_KEY_F4, true);
@@ -679,6 +731,7 @@ static void load() {
         else if (!strcmp(k, "language2") && (i = find(k_lang_ini, 10, v)) >= 0) g.lang2 = i;
         else if (!strcmp(k, "textswap")) g.textswap = atoi(v) != 0;
         else if (!strcmp(k, "textswap_notify")) g.textswap_notify = atoi(v) != 0;
+        else if (ultra_parse(k, v)) {}
         else if (!strcmp(k, "mod_order")) {
             g_mod_order.clear();
             const char *p = v;
@@ -717,6 +770,9 @@ static void load() {
         else if (!strcmp(k, "game_dump")) snprintf(g.game_dump, sizeof g.game_dump, "%s", v);
         else if (!strcmp(k, "gamebuild_in_dump")) g.gamebuild_in_dump = atoi(v) != 0;
     }
+    // Keep saved grades from before the display and saturation selectors.
+    if (old_gamma && !display_mode) g.hdr_grading.display_gamma = 0;
+    if (old_saturation && !saturation_mode) g.hdr_grading.perceptual = 0;
     fclose(f);
     if (!saw_cheats_enabled && !g.cheats.cheats_enabled) {
         // [XCDE] Migration (as in the game, settings_ini.c): a pre-switch ini with cheats already on keeps them on,
@@ -733,6 +789,8 @@ static void load() {
       else if (!saw_launcher_lang) g.ui_lang = xcde_ui_lang_detect(); }  // (first run: follow the OS language)
     g.hotkey_hud_config = xcde_hotkey_hud_config_resolve(g.hotkey_hud_config, g.hotkey_menu, g.hotkey_party,
                                                          g.hotkey_screenshot, g.hotkey_hud);
+    g.hotkey_quick_save = xcde_quick_save_key(g.hotkey_quick_save, g.hotkey_menu,
+        g.hotkey_party, g.hotkey_screenshot, g.hotkey_hud_config, g.hotkey_hud, g.hotkey_textswap);
     gfx_fold_effects_off(&g.graphics, &g.effects_off);  // [XCDE] the old effect checkboxes -> their Off choices
     if (layout < 2) for (int i = 0; i < NACT; i++) if (!joined[i]) g.key[i] = k_def_key[i], g.key2[i] = k_def_key2[i];
 }
@@ -748,6 +806,7 @@ static bool save() {
         g.gpu_uuid, g.gpu_index, g.gpu_profile ? "compatibility" : "auto", g.gpu_gpl < 0 ? "auto" : g.gpu_gpl ? "on" : "off",
         g.gpu_memory_budget, xcde_quality_name(g.quality_preset));
     fprintf(f, "occlusion = %s\n", g.occlusion == 1 ? "on" : g.occlusion == 0 ? "off" : "auto");
+    fprintf(f, "gpu_vrs = %s\n", g.gpu_vrs == 2 ? "balanced" : g.gpu_vrs == 1 ? "quality" : "off");
     fprintf(f, "environment_draw_distance = %d\n", g.environment_draw_distance);
     fprintf(f, "grass_lod = %s\n", grass_lod_ini[grass_lod_valid(g.grass_lod)]);
     gfx_save(f, &g.graphics);  // [XCDE]
@@ -757,6 +816,7 @@ static bool save() {
             g.win_w, g.win_h, k_res_ini[g.res], g.upscaler_auto ? "auto" : k_ups_ini[g.upscaler], xcde_aa_ini_name(g.antialias), g.show_fps);
     fprintf(f, "display_name = %s\n", g.display_index >= 0 ? g.display_name : "");
     fprintf(f, "aspect = %s\n", g.aspect == ASPECT_ORIGINAL ? "original" : "auto");
+    fprintf(f, "damage_number_scale = %d\n", g.damage_number_scale);
     fprintf(f, "ui_scale = %d\n", ui_scale_percent(g.ui_scale));
     fprintf(f, "hud_screen_edges = %d\n", g.hud_screen_edges);
     fprintf(f, "vulkan_api = %s\nfps_overlay = %d\n", g.vulkan_api == 12 ? "1.2" : g.vulkan_api == 13 ? "1.3" : g.vulkan_api == 14 ? "1.4" : "auto", g.fps_overlay);
@@ -767,8 +827,12 @@ static bool save() {
     if (g.sharpness < 0.0f) fprintf(f, "upscale_sharpness = default\n");
     else fprintf(f, "upscale_sharpness = %.3f\n", g.sharpness);
     fprintf(f, "depth_of_field = %d\n", g.dof);
+    fprintf(f, "rt_gi = %d\nrt_reflections = %d\nrt_half_res = %d\n", g.rt_gi, g.rt_reflections, g.rt_half_res);
     fprintf(f, "game_blur = %d\n", g.game_blur);
     fprintf(f, "taa = %d\n", g.taa);
+    hdr_grading_save(f, &g.hdr_grading);
+    fprintf(f, "hdr_hue_percent = %d\n", g.hdr_hue_percent);
+    fprintf(f, "hdr_blowout_percent = %d\n", g.hdr_blowout_percent);
     fprintf(f, "hdr_enabled = %d\nhdr_tonemapper = %d\nhdr_gamma_percent = %d\nhdr_saturation_percent = %d\n",
             g.hdr_enabled, g.hdr_tonemapper, g.hdr_gamma_percent, g.hdr_saturation_percent);
     fprintf(f, "hdr_peak_nits = %d\nhdr_paper_white_nits = %d\nhdr_ui_nits = %d\n",
@@ -776,11 +840,14 @@ static bool save() {
     fprintf(f, "vsync = %d\n", g.vsync);
     fprintf(f, "cutscenes = %s\n", g.cut_fg ? "30fg" : g.cutscenes ? "30" : "same");
     fprintf(f, "party_switch = %d\n", g.party_switch);
+    fprintf(f, "swap_autorun_quest_log = %d\n", g.swap_autorun_quest_log);
     fprintf(f, "dpad_left_action = %s\ndpad_right_action = %s\n",
             xcde_dpad_action_ini_name(g.dpad_left_action),
             xcde_dpad_action_ini_name(g.dpad_right_action));  // [XCDE] GitHub #375
     fprintf(f, "quickstep_slot = %d\n", g.quickstep_slot);
     fprintf(f, "save_slots_99 = %d\n", g.save_slots_99);
+    fprintf(f, "monado_autosave = %d\nmonado_autosave_minutes = %d\nmonado_autosave_count = %d\nmanual_save_delete = %d\n",
+            g.monado_autosave, g.monado_autosave_minutes, g.monado_autosave_count, g.manual_save_delete);
     fprintf(f, "skip_launcher = %d\n", g.skip_launcher);
     fprintf(f, "run_speed = %.2f\n", g.run_speed);
     fprintf(f, "run_speed_combat_default = %d\n", g.run_speed_combat_default);  // [XCDE] GitHub #365
@@ -801,8 +868,12 @@ static bool save() {
     fprintf(f, "overflow_inventory_stash = %d\n", g.cheats.overflow_inventory_stash);  // [XCDE] GH-379
     fprintf(f, "volume = %d\naudio_channels = %s\naudio_device = %s\nmute_unfocused = %d\nbg_fps = %d\nmovie_audio = %d\nbattle_overworld_subtitles = %d\nlanguage = %s\n",
             g.volume, audio_out_ini[audio_out_valid(g.audio_channels)], g.audio_device, g.mute_unfocused, g.bg_fps, g.movie_audio, g.battle_overworld_subtitles, k_lang_ini[g.lang]);
+    ultra_write(f);
     fprintf(f, "language2 = %s\n", k_lang_ini[g.lang2 >= 0 && g.lang2 < 10 ? g.lang2 : 0]);
     fprintf(f, "textswap = %d\ntextswap_notify = %d\n", g.textswap ? 1 : 0, g.textswap_notify ? 1 : 0);
+    fprintf(f, "hotkey_textswap = %s\n", xcde_hotkey_ini(g.hotkey_textswap, XCDE_KEY_F6));
+    fprintf(f, "hotkey_quick_save = %s\nquick_save_triggers = %d\n",
+            xcde_hotkey_ini(g.hotkey_quick_save, XCDE_KEY_NONE), g.quick_save_triggers);
     fprintf(f, "hotkey_menu = %s\nmenu_pad_combo = %d\nhotkey_party = %s\nhotkey_screenshot = %s\nhotkey_hud_config = %s\nhotkey_hud = %s\n",
             xcde_hotkey_ini(g.hotkey_menu, XCDE_KEY_F1), g.menu_pad_combo,
             xcde_hotkey_ini(g.hotkey_party, XCDE_KEY_F2),
@@ -872,8 +943,22 @@ static bool is_nup_package(const std::string &p) {
     fclose(f);
     return ok;
 }
-// [XCDE] GitHub #259: effective dump path (chosen in xcde.ini, else targets/ in the data/install folder).
+// Only update keys controlled by this window. RecompLauncher owns the other settings.
+static bool save_texture_settings() {
+    auto ini = path("xcde.ini");
+    char tmp[4096];
+    FILE *f = xcde_ini_begin(ini.c_str(), tmp, sizeof tmp);
+    if (!f) return false;
+    ultra_write(f);
+    for (const auto &mod : g_mods)
+        if (mod.present && mod.name.rfind("zzzzzzz-ultra-", 0) == 0)
+            fprintf(f, "mod_%s = %d\n", mod.name.c_str(), mod.on);
+    return xcde_ini_commit(f, tmp, ini.c_str());
+}
+static std::string preflight_dump;
+static bool preflight_manage, preflight_play;
 static std::string effective_dump_dir() {
+    if (!preflight_dump.empty()) return preflight_dump;
     if (g.game_dump[0]) return g.game_dump;
     return path("targets");
 }
@@ -972,12 +1057,22 @@ static void dump_poll() {
 #endif
     if (save()) g_dump_saved = true;
     g_mismatch_desc[0] = 0;
-    check_game_version();  // [XCDE] GitHub #18: the version check again, for the new files
+    if (preflight_dump.empty()) check_game_version();  // [XCDE] GitHub #18: the version check again, for the new files
     pc_forget();  // [XCDE] T282: other game files: the precompiled shader cache is not known to be current any more
     g_status = T("Game dump selected and saved to xcde.ini.");
 }
 
+#if defined(__linux__) || defined(_WIN32)
+static bool ultra_locked();
+static bool ultra_starting();
+#endif
 static void launch_game_process() {
+#if defined(__linux__) || defined(_WIN32)
+    if (ultra_starting() || ultra_locked()) {
+        g_status = "Stop Ultra generation in Mods before playing, or wait for it to finish.";
+        return;
+    }
+#endif
     apply_env();  // [XCDE] the variables from the Diagnostics tab (xcde_env.ini); the game inherits them
     std::string dump_arg = effective_dump_arg();
 #ifdef _WIN32
@@ -1641,8 +1736,15 @@ static void fp_section() {
 static int cap_dev = -1, cap_slot = -1;  // dev 0 keyboard, 1 controller, 2 keyboard (second key)
 static Uint64 cap_until, cap_since;
 
+static bool launcher_key_bound(int key) {
+    for (int i = 0; i < NACT; ++i)
+        if (key && (key == g.key[i] || key == g.key2[i])) return true;
+    return false;
+}
+
 // a key / mouse input for the slot being captured: one already in use elsewhere (either column) takes the slot's old one
 static void capture_key(int k) {
+    if (k && k == g.hotkey_quick_save) return;
     int *t = cap_dev == 2 ? g.key2 : g.key, *o = cap_dev == 2 ? g.key : g.key2;
     for (int i = 0; i < NACT; i++) {
         if (t[i] == k && i != cap_slot) t[i] = t[cap_slot];
@@ -1701,7 +1803,7 @@ static Settings quality_settings() {
     v.upscale_quality=g.uquality;
     v.dof_off=!g.dof; v.game_blur=g.game_blur; v.taa_off=!g.taa; v.frame_gen=g.frame_gen;
     v.dynamic_min_height=g.dynamic_min_height; v.dynamic_max_height=g.dynamic_max_height;
-    v.effects_off=g.effects_off; v.grass_lod=grass_lod_valid(g.grass_lod); v.graphics=g.graphics;
+    v.effects_off=g.effects_off; v.grass_lod=grass_lod_valid(g.grass_lod); v.environment_draw_distance=g.environment_draw_distance; v.graphics=g.graphics;
     v.fps=xcde_fps_clamp(g.fps); v.fps_limiter=xcde_fps_limiter_valid(g.fps_limiter);
     v.cutscene_mode=g.cut_fg ? 2 : g.cutscenes ? 1 : 0; return v;
 }
@@ -1716,7 +1818,7 @@ static void quality_from_settings(const Settings &v) {
     g.uquality=v.upscale_quality;
     g.dof=!v.dof_off; g.game_blur=v.game_blur; g.taa=!v.taa_off; g.frame_gen=v.frame_gen;
     g.dynamic_min_height=v.dynamic_min_height; g.dynamic_max_height=v.dynamic_max_height; g.effects_off=v.effects_off;
-    g.grass_lod=grass_lod_valid(v.grass_lod); g.graphics=v.graphics;
+    g.grass_lod=grass_lod_valid(v.grass_lod); g.environment_draw_distance=v.environment_draw_distance > 0 ? v.environment_draw_distance : 100; g.graphics=v.graphics;
     g.cut_fg=v.cutscene_mode==2; g.cutscenes=v.cutscene_mode ? 1 : 0;
 }
 // ------------------------------------------------------------------ GitHub #119: update check
@@ -2265,6 +2367,15 @@ static void tab_graphics() {
             g.occlusion = occl == 1 ? 0 : occl == 2 ? 1 : -1;
         ImGui::SetItemTooltip("%s", T("Turn occlusion culling off if the floor or objects disappear on your GPU/driver.\nAutomatic: on."));
     }
+    {   // [XCDE] Optional edge-aware hardware VRS on deferred lighting (xcde.ini gpu_vrs = off | quality | balanced).
+        static const char *vrs_en[] = {"Off", "Quality", "Balanced"};
+        const char *vrs_tr[3];
+        xcde_ui_tr_array(g.ui_lang, vrs_en, 3, vrs_tr);
+        int vrs = g.gpu_vrs == 2 ? 2 : g.gpu_vrs == 1 ? 1 : 0;
+        if (monado_combo(T("Variable rate shading"), &vrs, vrs_tr, 3))
+            g.gpu_vrs = vrs;
+        ImGui::SetItemTooltip("%s", T("Edge-aware hardware VRS on 1080p+ deferred lighting (AMD RDNA 2+, NVIDIA RTX, Intel Arc).\nKeeps characters and edges at 1x1 while shading flat surfaces at 2x2."));
+    }
     ImGui::TextDisabled(T("GPU changes apply on next launch."));
     }
     ImGui::SeparatorText(T("Display"));
@@ -2314,6 +2425,8 @@ static void tab_graphics() {
     ImGui::SliderInt(T("HUD size"), &g.ui_scale, UI_SCALE_MIN, 100, "%d %%");  // GitHub #121
     g.ui_scale = ui_scale_percent(g.ui_scale);
     ImGui::SetItemTooltip("%s", T("Shrinks the field and battle HUD towards its corners. Menus keep the game's own size.\nAlso in the game's F1 menu, Graphics tab (applies at once)."));
+    ImGui::SetNextItemWidth(260 * g_scale);
+    ImGui::SliderInt(T("Damage numbers"), &g.damage_number_scale, UI_SCALE_MIN, 100, "%d %%", ImGuiSliderFlags_AlwaysClamp);
     ImGui::SetNextItemWidth(260 * g_scale);
     {
         int wi = xcde_window_size_index(g.win_w, g.win_h);
@@ -2411,6 +2524,11 @@ static void tab_graphics() {
     ImGui::SetItemTooltip("%s", T("The temporal anti-aliasing (TMAA), motion blur and hair blur the game applies for the\nSwitch's 720p: at 1080p or more they soften the whole image.\nOff: a sharp image (combine it with SMAA for the edges)."));
     ImGui::Checkbox(T("The game's temporal anti-aliasing (TAA)"), &g.taa);
     ImGui::SetItemTooltip("%s", T("Only the TAA, leaving motion blur and hair blur alone.\nOff: removes the TAA smearing (combine with SMAA for the edges)."));
+    ImGui::SeparatorText(T("Ray tracing"));
+    ImGui::Checkbox(T("RT global illumination"), &g.rt_gi);
+    ImGui::Checkbox(T("RT reflections"), &g.rt_reflections);
+    ImGui::Checkbox(T("RT half resolution"), &g.rt_half_res);
+    ImGui::TextWrapped("%s", T("Ray tracing requires VK_KHR_ray_query and acceleration structure support."));
     ImGui::SeparatorText(T("Shadows"));
     monado_gfx_group(&g.graphics, gfx_ui_shadows, lang, 260 * g_scale);
     ImGui::SeparatorText(T("Detail"));
@@ -2566,6 +2684,7 @@ static void tab_controls() {
         monado_combo(T("Exploration D-pad Right"), &g.dpad_right_action, dp_labels, XCDE_DPAD_ACTION_COUNT);
         ImGui::SetItemTooltip("%s", T("Action triggered by pressing D-pad Right during normal field exploration (e.g. Change Time).\nBattle Arts navigation, menus, and L/R/ZL/ZR combos stay unchanged."));
     }
+    ImGui::Checkbox(T("Swap Auto-Run and Quest Log"), &g.swap_autorun_quest_log);
     if (ImGui::CollapsingHeader(T("Overlay, Party Switch, Screenshot & HUD Hotkeys"))) {
         auto hk_combo = [](const char *label, int *sc, int fb, bool allow_none, int lang) {
             (void)lang;  // (texts go through T(), which reads g.ui_lang)
@@ -2574,9 +2693,11 @@ static void tab_controls() {
                 for (int i = allow_none ? 0 : 1; i < XCDE_HOTKEY_COUNT; i++) {
                     const char *txt = i == 0 ? (T("None")) : xcde_hotkey_choices[i].label;
                     bool sel = (*sc == xcde_hotkey_choices[i].scancode);
-                    const int *const all[] = {&g.hotkey_menu, &g.hotkey_party, &g.hotkey_screenshot,
-                                              &g.hotkey_hud_config, &g.hotkey_hud};
-                    ImGui::BeginDisabled(xcde_hotkey_taken(xcde_hotkey_choices[i].scancode, sc, all, 5));
+                    const int *const all[] = {&g.hotkey_menu, &g.hotkey_party, &g.hotkey_screenshot, &g.hotkey_quick_save,
+                                              &g.hotkey_hud_config, &g.hotkey_hud, &g.hotkey_textswap};
+                    const int key = xcde_hotkey_choices[i].scancode;
+                    ImGui::BeginDisabled(xcde_hotkey_taken(key, sc, all, IM_ARRAYSIZE(all)) ||
+                        (sc == &g.hotkey_quick_save && (launcher_key_bound(key) || (key >= XCDE_KEY_F9 && key <= XCDE_KEY_F12))));
                     if (ImGui::Selectable(txt, sel)) *sc = xcde_hotkey_choices[i].scancode;
                     ImGui::EndDisabled();
                     if (sel) ImGui::SetItemDefaultFocus();
@@ -2590,6 +2711,8 @@ static void tab_controls() {
         ImGui::Checkbox(T("Start + Select opens overlay"), &g.menu_pad_combo);
         hk_combo(T("Party switch key"), &g.hotkey_party, XCDE_KEY_F2, true, lang);
         ImGui::SameLine();
+        hk_combo(T("Quick save key"), &g.hotkey_quick_save, XCDE_KEY_NONE, true, lang);
+        ImGui::Checkbox(T("Quick save with L2 + R2"), &g.quick_save_triggers);
         hk_combo(T("Screenshot key"), &g.hotkey_screenshot, XCDE_KEY_F12, true, lang);
         hk_combo(T("HUD Scaling menu key"), &g.hotkey_hud_config, XCDE_KEY_F3, true, lang);
         hk_combo(T("Toggle field HUD key"), &g.hotkey_hud, XCDE_KEY_F4, true, lang);
@@ -2665,9 +2788,17 @@ static void tab_cheats() {
 // the overflow stash). They are not gated by the cheats master switch and have their own toggles.
 static void tab_qol() {
     ImGui::TextDisabled(T("Options that are not part of the original game. They apply when the game starts."));
-    ImGui::SeparatorText(T("Save files"));
-    ImGui::Checkbox(T("99 manual save slots (plus the autosave)"), &g.save_slots_99);
-    ImGui::SetItemTooltip("%s", T("The game shows four cards and allows 99 manual saves. Off, it goes back to\nits native 3 manual slots plus the autosave.\nApplies when the game starts. Saves in slots 04-99 stay in save/ but\nare not listed until it is turned back on."));
+    ImGui::SeparatorText(T("Save"));
+    ImGui::Checkbox(T("99 manual save slots"), &g.save_slots_99);
+    ImGui::SetItemTooltip("%s", T("The game shows four cards and allows 99 manual saves. Off, it goes back to\n3 manual slots. Both autosaves stay available.\nApplies when the game starts. Saves in slots 04-99 stay in save/ but\nare not listed until it is turned back on."));
+    ImGui::Checkbox(T("Monado autosave"), &g.monado_autosave);
+    if (g.monado_autosave) {
+        ImGui::SliderInt(T("Autosave interval"), &g.monado_autosave_minutes, 1, 60, "%d min", ImGuiSliderFlags_AlwaysClamp);
+    }
+    if (g.monado_autosave || g.hotkey_quick_save || g.quick_save_triggers) {
+        ImGui::SliderInt(T("Autosaves to keep"), &g.monado_autosave_count, 1, MONADO_AUTOSAVE_MAX, "%d", ImGuiSliderFlags_AlwaysClamp);
+    }
+    ImGui::Checkbox(T("Allow manual save deletion"), &g.manual_save_delete);
     ImGui::SeparatorText(T("Exploration"));
     monado_qol_controls(&g.cheats, g.ui_lang);
 }
@@ -2686,6 +2817,10 @@ static std::vector<std::string> list_dir(const char *rel, const char *pattern) {
     return out;
 }
 #endif
+#if defined(__linux__) || defined(_WIN32)
+static bool ultra_unified();
+static int ultra_index(const std::string &name);
+#endif
 static void scan_mods() {
     std::vector<Mod> found;
 #ifndef _WIN32
@@ -2693,23 +2828,24 @@ static void scan_mods() {
         SDL_PathInfo pi, pb;  // [XCDE] romfs/ files and/or bdat/ patches (runtime/services/bdat_patch.h)
         const bool has_romfs = SDL_GetPathInfo(path(("mods/" + name + "/romfs").c_str()).c_str(), &pi) && pi.type == SDL_PATHTYPE_DIRECTORY;
         const bool has_bdat = SDL_GetPathInfo(path(("mods/" + name + "/bdat").c_str()).c_str(), &pb) && pb.type == SDL_PATHTYPE_DIRECTORY;
-        if (name[0] == '.' || (!has_romfs && !has_bdat)) continue;
+        const bool has_textures = abs_is_dir(path(("mods/" + name + "/textures").c_str()));
+        if (name[0] == '.' || (!has_romfs && !has_bdat && !has_textures)) continue;
         Mod m{name, true};
         for (const Mod &o : g_mods) if (o.name == m.name) m.on = o.on;
         found.push_back(m);
     }
 #else
     WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW(WPath(path("mods\\*")).c_str(), &fd);
+    HANDLE h = FindFirstFileW(WPath(path("mods/*")).c_str(), &fd);
     if (h != INVALID_HANDLE_VALUE) {
         do {
             if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == L'.') continue;
             std::string name = U8(fd.cFileName);
-            std::string rf = path(("mods\\" + name + "\\romfs").c_str()), bf = path(("mods\\" + name + "\\bdat").c_str());
+            std::string rf = path(("mods/" + name + "/romfs").c_str()), bf = path(("mods/" + name + "/bdat").c_str());
             DWORD a = GetFileAttributesW(WPath(rf).c_str()), b = GetFileAttributesW(WPath(bf).c_str());
             const bool dir_a = a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
             const bool dir_b = b != INVALID_FILE_ATTRIBUTES && (b & FILE_ATTRIBUTE_DIRECTORY);  // [XCDE] bdat/ patches
-            if (!dir_a && !dir_b) continue;
+            if (!dir_a && !dir_b && !abs_is_dir(path(("mods/" + name + "/textures").c_str()))) continue;
             Mod m{name, true};
             for (const Mod &o : g_mods) if (o.name == m.name) m.on = o.on;
             found.push_back(m);
@@ -2731,6 +2867,22 @@ static void scan_mods() {
         for (const Mod &m : found) here |= m.name == o.name;
         if (!here) { Mod k = o; k.present = false; found.push_back(k); }
     }
+#if defined(__linux__) || defined(_WIN32)
+    if (ultra_unified()) {
+        if (!preflight_dump.empty()) {
+            for (Mod &mod : found) {
+                int i = ultra_index(mod.name);
+                if (i >= 0) mod.on = (ultra_mask() & (1 << i)) != 0;
+            }
+        }
+        // Keep generated components together after other mods, including legacy bases.
+        auto ordinary = [](const Mod &m) { return ultra_index(m.name) < 0; };
+        if (!std::is_partitioned(found.begin(), found.end(), ordinary)) {
+            std::stable_partition(found.begin(), found.end(), ordinary);
+            g_mod_dirty = true;
+        }
+    }
+#endif
     g_mods = found;
 }
 
@@ -2846,10 +2998,287 @@ static void sync_mod_order() {
     g_conflicts_dirty = true;
 }
 
+#if defined(__linux__) || defined(_WIN32)
+#ifdef MONADO_ULTRA_HEADER
+#include MONADO_ULTRA_HEADER
+#else
+#include "ultra_release.h"
+#endif
+#ifdef _WIN32
+#include "texture_release_windows.h"
+#include "texture_windows.h"
+using TextureJob = HANDLE;
+#else
+#include "texture_release.h"
+#include "texture_bootstrap.h"
+#include <dlfcn.h>
+using TextureJob = pid_t;
+#endif
+static TextureJob g_texture_job;
+static bool g_texture_removing;
+static std::string g_texture_error;
+static std::string g_texture_progress;
+static Uint64 g_texture_next_poll;
+
+// Published with the finished pack. Consume once, even if the launcher closed
+// during generation. Subsequent checkbox changes belong to the user.
+static void enable_new_pack() {
+    const auto marker = path("mods/upscaled-textures/.enable-on-install");
+    if (!abs_is_file(marker) || !abs_is_file(path("mods/upscaled-textures/summary.json"))) return;
+    scan_mods();
+    for (auto &mod : g_mods) {
+        if (!mod.present || mod.name != "upscaled-textures") continue;
+        mod.on = true;
+        g_conflicts_dirty = true;
+        pc_forget();
+        if (!save() || !SDL_RemovePath(marker.c_str()))
+            g_texture_progress = T("Could not save upscaled-textures settings. Check write permissions.");
+        else
+            g_texture_progress.clear();
+        break;
+    }
+}
+
+#if defined(__linux__) || defined(_WIN32)
+static void texture_command(const char *file, bool clear);
+static TextureJob texture_worker(const char *action);
+#include "ultra_controls.h"
+static bool ultra_starting() { return ultra_pid != 0; }
+#endif
+static void texture_poll() {
+    if (SDL_GetTicks() < g_texture_next_poll) return;
+    g_texture_next_poll = SDL_GetTicks() + 500;
+#if defined(__linux__) || defined(_WIN32)
+    ultra_poll();
+#endif
+    if (g_texture_job) {
+#ifdef _WIN32
+        DWORD status = 1;
+        bool running = WaitForSingleObject(g_texture_job, 0) == WAIT_TIMEOUT;
+        bool failed = !running && (!GetExitCodeProcess(g_texture_job, &status) || status);
+        if (!running) CloseHandle(g_texture_job);
+#else
+        int status = 0;
+        pid_t pid = waitpid(g_texture_job, &status, WNOHANG);
+        bool running = !pid || (pid < 0 && errno == EINTR);
+        bool failed = pid < 0 || !WIFEXITED(status) || WEXITSTATUS(status);
+#endif
+        if (running) {
+            if (g_texture_removing) return;
+            const auto line = read_line(path("mods/.xcde-hd-status"));
+            if (!line.empty()) g_texture_progress = line;
+            return;
+        }
+        g_texture_job = 0;
+        const bool removing = g_texture_removing;
+        g_texture_removing = false;
+        if (removing) {
+            scan_mods();
+            g_conflicts_dirty = true;
+            pc_forget();
+        }
+        if (failed) {
+            g_texture_progress = removing ? T("Deletion failed. See build/texture-pack.log.") : T("Upscaling stopped. See build/texture-pack.log.");
+            if (FILE *log = xcde_utf8_fopen(path("build/texture-pack.log").c_str(), "r")) {
+                char buf[512];
+                std::string last;
+                while (fgets(buf, sizeof buf, log)) last = buf;
+                fclose(log);
+                if (!last.empty()) g_texture_progress += " " + last;
+            }
+        } else if (!removing && !exists("mods/upscaled-textures/summary.json")) {
+            // A clean exit without publication is a user stop.
+            g_texture_progress = read_line(path("mods/.xcde-hd-status"));
+        } else g_texture_progress.clear();
+    }
+    enable_new_pack();
+}
+
+static TextureJob texture_worker(const char *action) {
+    SDL_CreateDirectory(path("build").c_str());
+    const bool ultra = !strncmp(action, "ultra-", 6);
+    auto cache = path(ultra ? "build/ultra-cache" : "build/upscaler");
+    auto log = path(ultra ? "build/ultra.log" : "build/texture-pack.log");
+#ifdef _WIN32
+    return texture_win::start(action, effective_dump_dir(), path("mods"), cache, log);
+#else
+    // Use the host shell and curl, even when running from an AppImage.
+    return spawn_logged({"/usr/bin/env", "-u", "LD_LIBRARY_PATH", "-u", "BASH_ENV",
+                         "/bin/bash", "-c", texture_bootstrap, "xcde-upscaler", action,
+                         effective_dump_dir(), path("mods"), cache,
+                         ultra ? ultra_url : texture_url, ultra ? ultra_sha : texture_sha,
+                         ultra ? ultra_bytes : texture_bytes}, log, true);
+#endif
+}
+
+static void start_texture_job() {
+    g_texture_error.clear();
+#ifndef _WIN32
+    void *lib = dlopen("libzstd.so.1", RTLD_NOW | RTLD_LOCAL);
+    const bool ready = lib && dlsym(lib, "ZSTD_getFrameContentSize") &&
+        dlsym(lib, "ZSTD_findFrameCompressedSize") && dlsym(lib, "ZSTD_decompress");
+    if (lib) dlclose(lib);
+    if (!ready) {
+        g_texture_progress = T("Compressed textures require a compatible system libzstd.so.1.");
+        return;
+    }
+#endif
+    g_texture_job = texture_worker("generate");
+    g_texture_progress = g_texture_job ? std::string("P|") + T("Checking the upscaler cache...") : T("Could not start the upscaler. Check build folder permissions.");
+}
+
+static void texture_command(const char *file, bool clear = false) {
+    const auto flag = path(file);
+    g_texture_error.clear();
+#ifdef _WIN32
+    if (clear) {
+        if (!DeleteFileW(WPath(flag).c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND)
+            g_texture_error = T("Could not resume. Check folder permissions.");
+    } else {
+        HANDLE h = CreateFileW(WPath(flag).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        else if (GetLastError() != ERROR_FILE_EXISTS) g_texture_error = T("Could not send request. Check folder permissions.");
+    }
+#else
+    if (clear) {
+        if (unlink(flag.c_str()) && errno != ENOENT) g_texture_error = strerror(errno);
+    } else {
+        const int fd = open(flag.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+        if (fd >= 0) close(fd);
+        else if (errno != EEXIST) g_texture_error = strerror(errno);
+    }
+#endif
+}
+
+static void texture_delete_button(bool partial) {
+    const char *folder = partial ? ".xcde-hd-staging" : "upscaled-textures";
+    if (ImGui::Button(T("Delete upscaled textures"))) ImGui::OpenPopup("Delete upscaled textures?");
+    if (!ImGui::BeginPopupModal("Delete upscaled textures?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    ImGui::TextUnformatted(partial ? T("Permanently delete the unfinished build and its saved progress?")
+                                   : T("Permanently delete upscaled-textures, including its generated RomFS overrides?"));
+    ImGui::TextUnformatted((path("mods") + "/" + folder).c_str());
+    if (ImGui::Button(T("Cancel"))) ImGui::CloseCurrentPopup();
+    ImGui::SetItemDefaultFocus();
+    ImGui::SameLine();
+    if (ImGui::Button(T("Delete"))) {
+        g_texture_job = texture_worker(folder);
+        g_texture_removing = g_texture_job != 0;
+        g_texture_progress = g_texture_removing ? T("Deleting upscaled textures...") : T("Could not start the texture worker.");
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
+static void texture_controls() {
+    if (g_texture_removing) {
+        ImGui::TextUnformatted(g_texture_progress.c_str());
+        return;
+    }
+    static bool busy;
+    static Uint64 next_check;
+    if (!g_texture_job && SDL_GetTicks() >= next_check) {
+        next_check = SDL_GetTicks() + 500;
+#ifdef _WIN32
+        HANDLE h = CreateFileW(WPath(path("build/upscaler/job.lock")).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        busy = h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION;
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+#else
+        auto locked = [](const char *name) {
+            const int fd = open(path(name).c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+            if (fd < 0) return false;
+            const bool held = flock(fd, LOCK_SH | LOCK_NB) < 0 && errno == EWOULDBLOCK;
+            close(fd);
+            return held;
+        };
+        busy = locked("build/upscaler/job.lock") || locked("mods/.xcde-hd-staging/build.lock");
+#endif
+        if (busy) g_texture_progress = read_line(path("mods/.xcde-hd-status"));
+    }
+#if defined(__linux__) || defined(_WIN32)
+    if (ultra_on_demand || exists("build/ultra/ULTRA.txt") ||
+        (exists("build/area/catalog.json") && exists("tools/texture_pack/ultra_worker.py"))) {
+        ultra_controls(g_texture_job || busy);
+        if (ultra_busy) return;
+        const bool keep_fitted = !ultra_unified() || g_texture_job || busy ||
+                                 exists("mods/.xcde-hd-staging/build.lock") ||
+                                 exists("mods/upscaled-textures/summary.json");
+        if (!keep_fitted) return;
+        if (!g_texture_job && !busy && !ImGui::CollapsingHeader(ultra_unified() ? "Legacy texture installation" : "Fitted texture generator")) return;
+    }
+#endif
+    if (g_texture_job || busy) {
+        // The worker prefixes measured progress in thousandths. Preflight
+        // and older workers supply only a human-readable status line.
+        const char *message = g_texture_progress.c_str();
+        // Bootstrap phases precede the optional progress counter. Worker
+        // messages have no phase prefix and can be in any language.
+        const bool downloading = !strncmp(message, "D|", 2);
+        const bool preparing = !strncmp(message, "P|", 2);
+        if (downloading || preparing) message += 2;
+        int units = 0, offset = 0;
+        sscanf(message, "%d|%n", &units, &offset);
+        ImGui::TextUnformatted(T("Upscaling textures"));
+        if (offset && units >= 0 && units <= 1000) {
+            char label[24];
+            snprintf(label, sizeof label, "%d.%d%%", units / 10, units % 10);
+            ImGui::ProgressBar(units / 1000.0f, ImVec2(-1, 0), label);
+            message += offset;
+        } else {
+            ImGui::ProgressBar(0.0f, ImVec2(-1, 0), T("Preparing..."));
+        }
+        if (preparing || downloading) {
+            ImGui::TextWrapped("%s", message);
+            if (downloading && ImGui::Button(T("Stop download")))
+                texture_command("build/upscaler/cancel");
+            if (!g_texture_error.empty()) ImGui::TextWrapped("%s", g_texture_error.c_str());
+            return;
+        }
+        constexpr auto pause = "mods/.xcde-hd-staging/.pause";
+        constexpr auto stop = "mods/.xcde-hd-staging/.stop";
+        const bool paused = exists(pause), stopping = exists(stop);
+        ImGui::TextWrapped("%s", stopping ? T("Stopping after current files...") : message);
+        ImGui::BeginDisabled(stopping || !exists("mods/.xcde-hd-staging/build.lock"));
+        if (ImGui::Button(paused ? T("Resume") : T("Pause"))) {
+            texture_command(pause, paused);
+            if (!paused && g_texture_error.empty()) g_texture_progress = T("Pausing after current files...");
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(T("Stop"))) texture_command(stop);
+        ImGui::SetItemTooltip("%s", T("Keep completed files and resume later."));
+        ImGui::EndDisabled();
+        if (!g_texture_error.empty()) ImGui::TextWrapped("%s", g_texture_error.c_str());
+        return;
+    }
+    const bool partial = exists("mods/.xcde-hd-staging/build.lock");
+    if (abs_exists(path("mods/upscaled-textures"))) {
+        ImGui::TextWrapped("%s", abs_is_dir(path("mods/upscaled-textures/textures"))
+            ? T("upscaled-textures is installed. Use its checkbox below to change it for the next launch.")
+            : T("An existing upscaled-textures folder blocks installation. Move it aside before upscaling."));
+    } else {
+        const auto dump = effective_dump_dir();
+        const bool cached = abs_is_file(path("build/upscaler") + "/" + texture_sha + ".tar.gz");
+        const bool extracted = abs_is_dir(dump + "/romfs") && abs_is_file(dump + "/exefs/main");
+        ImGui::BeginDisabled(!extracted || pc_running() || gc_running());
+        if (ImGui::Button(partial ? T("Resume") : T("Upscale textures"))) start_texture_job();
+        ImGui::EndDisabled();
+        ImGui::TextWrapped("%s", !extracted ? T("Select an extracted Switch 1 folder containing exefs/main and romfs.")
+            : cached ? T("Uses the cached upscaler. Allow 9 GiB free for textures.")
+            : T("Downloads the upscaler from GitHub on first use, then builds and enables upscaled-textures locally. Allow 10 GiB free."));
+    }
+    if (partial || exists("mods/upscaled-textures/summary.json")) texture_delete_button(partial);
+    if (!g_texture_progress.empty()) ImGui::TextWrapped("%s", g_texture_progress.c_str());
+    ImGui::Separator();
+}
+#endif
+
 static void tab_mods() {
-    static bool scanned;
-    if (!scanned) { scanned = true; scan_mods(); g_conflicts_dirty = true; }
+    static std::string scanned;
+    if (scanned != path("mods")) { scanned = path("mods"); scan_mods(); g_conflicts_dirty = true; }
     if (g_conflicts_dirty) scan_mod_conflicts();
+#if defined(__linux__) || defined(_WIN32)
+    texture_controls();
+#endif
+    ImGui::TextWrapped("%s", T("HD texture overrides go in mods/<name>/textures/."));
     ImGui::TextWrapped("%s", T("Place each mod in mods/<name>/romfs/... (same layout as Ryujinx / yuzu). Mods load from top to bottom: if two mods change the same file, the lower one wins. Code mods (exefs, .pchtxt / IPS) do not apply."));
     ImGui::TextWrapped("%s", T("BDAT patches (mods/<name>/bdat/<file>.json) change single table values instead of whole .bdat files, so several of them combine."));
     if (ImGui::Button(T("Open mods folder"))) open_or_create_folder("mods");
@@ -2873,9 +3302,14 @@ static void tab_mods() {
     ImGui::Separator();
     std::vector<size_t> visible;
     for (size_t i = 0; i < g_mods.size(); i++)
-        if (g_mods[i].present && !is_icon_mod(g_mods[i].name)) visible.push_back(i);
+        if (g_mods[i].present && !is_icon_mod(g_mods[i].name)
+#if defined(__linux__) || defined(_WIN32)
+            && !(ultra_unified() && ultra_index(g_mods[i].name) >= 0)
+#endif
+        ) visible.push_back(i);
     if (visible.empty()) {
-        ImGui::TextDisabled("%s", T("No mods installed."));
+        if (std::none_of(g_mods.begin(), g_mods.end(), [](const Mod &m) { return m.present; }))
+            ImGui::TextDisabled("%s", T("No mods installed."));
         return;
     }
     for (size_t vi = 0; vi < visible.size(); vi++) {
@@ -2890,7 +3324,16 @@ static void tab_mods() {
         if (ImGui::SmallButton("v")) { std::swap(g_mods[idx], g_mods[visible[vi + 1]]); sync_mod_order(); ImGui::EndDisabled(); ImGui::PopID(); break; }
         ImGui::EndDisabled();
         ImGui::SameLine();
-        if (ImGui::Checkbox(m.name.c_str(), &m.on)) { g_mod_dirty = true; g_conflicts_dirty = true; }
+        const char *label = m.name.c_str();
+#if defined(__linux__) || defined(_WIN32)
+        if (m.name == "zzzzzzz-ultra-characters") label = "Ultra / Main characters";
+        if (m.name == "zzzzzzz-ultra-world") label = "Ultra / World";
+        if (m.name == "zzzzzzz-ultra-npcs") label = "Ultra / NPCs";
+        if (m.name == "zzzzzzz-ultra-enemies") label = "Ultra / Enemies";
+        if (m.name == "zzzzzzz-ultra-props") label = "Ultra / Props";
+        if (m.name == "zzzzzzz-ultra-weapons") label = "Ultra / Weapons";
+#endif
+        if (ImGui::Checkbox(label, &m.on)) { g_mod_dirty = true; g_conflicts_dirty = true; }
         if (m.on) {
             int nconf = 0, lost = 0;
             xcde_mod_conflict_counts(g_mod_conflicts, m.name, &nconf, &lost);
@@ -3155,7 +3598,10 @@ static void launcher_header(float scale) {
     ImGui::SetCursorScreenPos(ImVec2(hp.x, hp.y + hh + 14*scale));
 }
 
-int main(int argc, char **argv) {
+static int launcher_main(int argc, char **argv) {
+#ifdef _WIN32
+    if (argc > 1 && !strcmp(argv[1], "--texture-worker")) return texture_win::run();
+#endif
     // root: the folder above the launcher's build/ folder (or the working directory)
     const char *base = SDL_GetBasePath();
     g_root = base ? base : ".";
@@ -3197,7 +3643,17 @@ int main(int argc, char **argv) {
 #endif
     llog("launcher start, root %s", g_root.c_str());
     load();
-    check_game_version();  // [XCDE] GitHub #18: refuse launching on another game version's files
+#if defined(__linux__) || defined(_WIN32)
+    apply_env();
+    if (argc >= 3 && !strcmp(argv[1], "--texture-preflight")) {
+        preflight_dump = argv[2];
+        force_launcher = true;
+        preflight_manage = ultra_manage != 0;
+        if (!preflight_manage && !ultra_locked() && (!ultra_mask() || ultra_ready())) return 0;
+        scan_mods();
+    } else if (!shot && !first_run) enable_new_pack();
+#endif
+    if (preflight_dump.empty()) check_game_version();  // [XCDE] GitHub #18: refuse launching on another game version's files
     if (!shot && !force_launcher && g.skip_launcher && dump_is_valid(effective_dump_dir()) && have_game_exe() &&
         !*g_mismatch_desc && gc_ready()) {
         llog("skip_launcher enabled and gamebuild ready: starting game directly");
@@ -3213,8 +3669,27 @@ int main(int argc, char **argv) {
         llog("SDL_Init with gamepads failed (%s): video only", SDL_GetError());
         if (!SDL_Init(SDL_INIT_VIDEO)) return fail("Could not start SDL (video).");
     }
+    // Play writes xcde.ini before the runtime can detect a first launch.
+    if (first_run && !shot && preflight_dump.empty()) {
+        ensure_adapters();
+        const auto *gpu = xcde_gpu_preference(adapters, adapter_count, g.gpu_uuid, g.gpu_index);
+        if (gpu) {
+            Settings initial = quality_settings();
+            int pick = xcde_quality_default_for_hw(gpu->type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
+                                                   SDL_GetSystemRAM(), gpu->vram_mb);
+            if (pick != QUALITY_BALANCED) {
+                xcde_quality_apply(&initial, pick);
+                quality_from_settings(initial);
+            }
+        }
+    }
+#if defined(__linux__) || defined(_WIN32)
+    if (first_run && !shot && preflight_dump.empty()) enable_new_pack();
+#endif
     SDL_Window *win = SDL_CreateWindow("Monado - Launcher", 1100, 820, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!win) return fail("Could not create the launcher window.");
+    if (!preflight_dump.empty() && env_u8("RECOMPLAUNCHER_MODE") == "bigpicture")
+        SDL_SetWindowFullscreen(win, true);
     monado_apply_window_icon(win);
     SDL_Renderer *ren = SDL_CreateRenderer(win, NULL);
     if (!ren) {  // (an old or missing graphics driver: the CPU renderer still shows the launcher)
@@ -3285,12 +3760,15 @@ int main(int argc, char **argv) {
         return true;
     };
     static const int shot_section[] = {1, 2, 5, 6, 0, 7, 3, 4};  // --shot tab: graphics, controls, audio, mods, home, diagnostics, cheats, quality of life
-    int section=shot ? (shot_tab >= 0 && shot_tab < 8 ? shot_section[shot_tab] : 0) : 0;
+    int section=shot ? (shot_tab >= 0 && shot_tab < IM_ARRAYSIZE(shot_section) ? shot_section[shot_tab] : 0) : 0;
     uint64_t last_input=SDL_GetTicks(); bool got_event=false;
     // [XCDE] T282 review: answer "shaders prepared?" once before the window appears. The status walk measured 71-72 ms on
     // the full dump, but a cold / network drive can take seconds: do it before the first frame instead of freezing one,
     // and only then show the window. --shot keeps its frames deterministic (and starts the forced run below).
-    if (!shot) { pc_done(); SDL_ShowWindow(win); }
+    if (!shot) {
+        if (preflight_dump.empty()) pc_done();
+        SDL_ShowWindow(win);
+    }
     if (shot_pc) pc_start(false, true);  // [review] the --shot precompile path must show a bar: force a run (the cache is current)
     while (run) {
         SDL_Event e;
@@ -3321,6 +3799,29 @@ int main(int argc, char **argv) {
         ImGui::SetNextWindowPos(vp->WorkPos);
         ImGui::SetNextWindowSize(vp->WorkSize);
         ImGui::Begin("main", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+#if defined(__linux__) || defined(_WIN32)
+        if (!preflight_dump.empty()) {
+            texture_poll();
+            if (preflight_manage && ultra_manage) {
+                ultra_manage = 0;
+                if (!save_texture_settings()) ultra_manage = 1;
+            }
+            ImGui::BeginDisabled(ultra_busy || ultra_locked());
+            if (ImGui::Button(preflight_manage ? "Continue to game" : "Skip and play") || preflight_play) run = false;
+            ImGui::EndDisabled();
+            if (ultra_unified()) {
+                ImGui::SameLine();
+                ImGui::TextWrapped("Keep this window open during generation.");
+                ultra_controls(g_texture_job != 0);
+            } else {
+                ImGui::TextWrapped("This build does not include the unified texture worker. Update Monado to use Ultra Textures.");
+            }
+            if (g_mod_dirty && save_texture_settings()) g_mod_dirty = false;
+            if (ultra_manage || g_mod_dirty) ImGui::TextWrapped("Could not save the one-time setting.");
+            if (ultra_busy) run = true;
+        } else
+#endif
+        {
         launcher_header(scale);
         upd_banner();  // GitHub #119: a newer release
         if (g_dump_pending) {
@@ -3369,7 +3870,7 @@ int main(int argc, char **argv) {
         ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(.50f,.13f,.19f,1));  // the selected page: the crimson accent
         ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(.65f,.18f,.24f,1));
         ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(.75f,.20f,.26f,1));
-        for (int i=0;i<8;i++) if (ImGui::Selectable(T(en[i]),section==i,0,ImVec2(0,38*scale))) section=i;
+        for (int i=0;i<IM_ARRAYSIZE(en);i++) if (ImGui::Selectable(T(en[i]),section==i,0,ImVec2(0,38*scale))) section=i;
         ImGui::PopStyleColor(3);
         ImGui::EndChild(); ImGui::SameLine();
         if (shown_section != section) { ImGui::SetNextWindowScroll(ImVec2(0, 0)); shown_section = section; }
@@ -3377,7 +3878,7 @@ int main(int argc, char **argv) {
         ImGui::PushItemWidth(fminf(340*scale,ImGui::GetContentRegionAvail().x*0.60f));
         switch(section) {
         case 0: tab_home(); break; case 1: tab_graphics(); break; case 2: tab_controls(); break;
-        case 3: tab_cheats(); break; case 4: tab_qol(); break; case 5: tab_audio(); break; case 6: tab_mods(); break; default: tab_diagnostics(); break;
+        case 3: tab_cheats(); break; case 4: tab_qol(); break; case 5: tab_audio(); break; case 6: tab_mods(); break; case 7: tab_diagnostics(); break;
         }
         ImGui::PopItemWidth(); ImGui::EndChild();
         ImGui::Separator();
@@ -3389,6 +3890,9 @@ int main(int argc, char **argv) {
         else ImGui::TextDisabled(T("%s"), g_status.empty() ? pc_idle_text(frame_pc_status) : g_status.c_str());
         pc_poll();
         gc_poll();
+#if defined(__linux__) || defined(_WIN32)
+        if (!shot) texture_poll();
+#endif
         fp_poll();
         // [XCDE] release packages: prepare the game code once, as soon as the game files are there
         if (!shot && have_game && have_exe && !*g_mismatch_desc && !g_gc_auto && gc_available() && !gc_ready() &&
@@ -3448,6 +3952,7 @@ int main(int argc, char **argv) {
         ImGui::SameLine();
         if (ImGui::Button(T("Quit"))) run=false;
         if (pending) { ImGui::SameLine(); ImGui::TextColored(monado_rgb(0xE4C477),"%s",T("Unsaved")); }
+        }
         ImGui::End();
         ImGui::Render();
         // [XCDE] HiDPI: ImGui's vertices are in window coordinates, the renderer draws in pixels. The SDL renderer backend
@@ -3479,4 +3984,27 @@ int main(int argc, char **argv) {
     SDL_DestroyWindow(win);
     SDL_Quit();
     return 0;
+}
+
+// RecompLauncher starts the Windows launcher as a supervisor. Keep it alive
+// until the game exits so play time, achievements and exit codes follow Play.
+int main(int argc, char **argv) {
+#ifdef _WIN32
+    if (argc >= 3 && !strcmp(argv[1], "--game")) {
+        char mode[] = "--texture-preflight";
+        char *args[] = {argv[0], mode, argv[2], nullptr};
+        int result = launcher_main(3, args);
+        if (result) return result;
+        std::string exe = game_exe();
+        std::vector<const char *> command = {exe.c_str()};
+        for (int i = 1; i < argc; ++i) command.push_back(argv[i]);
+        command.push_back(nullptr);
+        SDL_Process *game = SDL_CreateProcess(command.data(), false);
+        if (!game) return 1;
+        if (!SDL_WaitProcess(game, true, &result)) result = 1;
+        SDL_DestroyProcess(game);
+        return result;
+    }
+#endif
+    return launcher_main(argc, argv);
 }

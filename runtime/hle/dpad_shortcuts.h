@@ -9,6 +9,7 @@ extern "C" {
 #endif
 
 // Called from runtime/hle/input.c (fill_state, player 1) before macro buttons are OR'd in.
+bool xcde_dpad_exploring(uint64_t frame);
 void xcde_dpad_shortcut_edge(uint64_t buttons, uint64_t frame);
 
 // Guest patch hooks (games/xcde/patches.py):

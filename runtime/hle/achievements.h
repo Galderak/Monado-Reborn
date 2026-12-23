@@ -24,3 +24,5 @@ void xcde_achievements_cheats(bool any_active);
 // games/xcde/patches.py hook in the native award setter (f_70000b5c50), on its "newly completed" path:
 // x19 = the award id, x20 = the game context.
 void xcde_award_unlocked(Cpu *c);
+// Main story save request after the Future Connected branch. Bit 0 of w19 distinguishes gameClear from save.
+void xcde_achievements_story_save(Cpu *c);

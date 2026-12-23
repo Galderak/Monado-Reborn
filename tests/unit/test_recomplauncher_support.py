@@ -2,6 +2,7 @@
 progress lines, and source contracts for the Big Picture fullscreen and the launcher's update check (no game data)."""
 import contextlib
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -47,9 +48,11 @@ class AppRunModes(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_apprun(self, *args):
+    def run_apprun(self, *args, recomplauncher=False):
         env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': self.tmp.name,
                'MONADO_DATA_ROOT': str(self.appdir)}
+        if recomplauncher:
+            env['RECOMPLAUNCHER'] = '1'
         done = subprocess.run(['sh', str(self.appdir / 'AppRun'), *args], env=env, text=True, capture_output=True)
         return done.returncode, done.stdout.splitlines()
 
@@ -57,6 +60,12 @@ class AppRunModes(unittest.TestCase):
         code, lines = self.run_apprun('--game', str(self.dump))
         self.assertEqual(code, 0)
         self.assertEqual(lines[:3], ['monado', 'arg --game', f'arg {self.dump.resolve()}'])
+
+    def test_recomplauncher_checks_textures_before_play(self):
+        code, lines = self.run_apprun('--game', str(self.dump), '--extra', recomplauncher=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(lines[:3], ['monado-launcher', 'arg --texture-preflight', f'arg {self.dump.resolve()}'])
+        self.assertEqual(lines[5:9], ['monado', 'arg --game', f'arg {self.dump.resolve()}', 'arg --extra'])
 
     def test_game_runs_in_the_data_folder(self):
         _, lines = self.run_apprun('--game', str(self.dump))
@@ -293,6 +302,16 @@ class ShaderPrecompile(unittest.TestCase):
 
 
 class SourceContracts(unittest.TestCase):
+    def test_ray_tracing_graphics_settings(self):
+        manifest = json.loads((ROOT / 'recomplauncher.json').read_text(encoding='utf-8'))
+        settings = {row['id']: row for row in manifest['settings']}
+        for key, default in [('rt_gi', '0'), ('rt_reflections', '0'), ('rt_half_res', '1')]:
+            row = settings[key]
+            self.assertEqual(row['group'], 'Graphics')
+            self.assertEqual(row['defaults'], {key: default})
+            self.assertEqual({c['label']: c['set'] for c in row['choices']},
+                             {'Off': {key: '0'}, 'On': {key: '1'}})
+
     def test_big_picture_opens_fullscreen(self):
         device = (ROOT / 'runtime/nvn/vulkan/device.c').read_text(encoding='utf-8')
         self.assertIn('getenv("RECOMPLAUNCHER_MODE")', device)

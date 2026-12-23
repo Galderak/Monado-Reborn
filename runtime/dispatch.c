@@ -13,9 +13,11 @@ typedef struct { const uint64_t *addrs; const GuestFn *fns; uint64_t count, lo, 
 static FnTable tables[2];
 
 // HLE stubs live at fake addresses HLE_BASE + 16*i
+// [XCDE] Perf: split hot function pointers from cold debug names (SoA) so rt_dispatch / rt_resolve_fn
+// pack 8 HostFn entries per 64-byte cache line instead of 4.
 #define MAX_HLE 4096
-typedef struct { const char *name; HostFn fn; } HleSlot;
-static HleSlot hle_slots[MAX_HLE];
+static HostFn hle_fns[MAX_HLE];
+static const char *hle_names[MAX_HLE];
 static int hle_count;
 
 // Overrides of recompiled guest functions (by address)
@@ -50,10 +52,10 @@ static void hle_unimplemented(Cpu *c);
 
 uint64_t hle_register(const char *name, HostFn fn) {
     for (int i = 0; i < hle_count; i++)
-        if (!strcmp(hle_slots[i].name, name)) return HLE_BASE + 16ull * i;
+        if (!strcmp(hle_names[i], name)) return HLE_BASE + 16ull * i;
     if (hle_count == MAX_HLE) FATAL("too many HLE stubs\n");
-    hle_slots[hle_count].name = strdup(name);
-    hle_slots[hle_count].fn = fn;
+    hle_names[hle_count] = strdup(name);
+    hle_fns[hle_count] = fn;
     return HLE_BASE + 16ull * hle_count++;
 }
 
@@ -70,11 +72,11 @@ static int unimpl_counts[MAX_HLE];
 static void hle_unimplemented(Cpu *c) {
     int i = (int)((unimpl_pc - HLE_BASE) / 16);
     if (unimpl_counts[i]++ < 3)
-        LOG("[hle] UNIMPLEMENTED %s (x0=%llx x1=%llx lr=%llx) -> returning 0\n", hle_slots[i].name, c->x[0],
+        LOG("[hle] UNIMPLEMENTED %s (x0=%llx x1=%llx lr=%llx) -> returning 0\n", hle_names[i], c->x[0],
             c->x[1], c->x[30]);
-    diag_hle_hit("import", hle_slots[i].name);  // [XCDE] T033: coverage for docs/hle_audit.md
+    diag_hle_hit("import", hle_names[i]);  // [XCDE] T033: coverage for docs/hle_audit.md
     if (diag_strict()) {
-        LOG("STRICT MODE: guest called the unimplemented import %s\n", hle_slots[i].name);
+        LOG("STRICT MODE: guest called the unimplemented import %s\n", hle_names[i]);
         rt_fatal_trace();
     }
     c->x[0] = 0;
@@ -136,13 +138,25 @@ GuestFn dispatch_lookup(uint64_t addr) {
     return NULL;
 }
 
-// Direct-mapped cache in front of the binary search (2K entries = 32 KB/thread, L1D-resident).
-#define DCACHE 2048
+// 2-way set-associative cache in front of the binary search (1024 sets x 2 ways = 32 KB/thread, L1D-resident;
+// both ways share a single 32-byte half-cacheline). 98% of AArch64 guest functions are 16-byte aligned, so shifting
+// by 4 and XOR-folding avoids wasting 75% of slots and eliminates 2-way vtable conflict thrashing.
+#define DCACHE_SETS 1024
+typedef struct { uint64_t addr; GuestFn fn; } DcacheEntry;
 #ifdef __linux__
-static __thread __attribute__((tls_model("initial-exec"))) struct { uint64_t addr; GuestFn fn; } dcache[DCACHE];
+static __thread __attribute__((tls_model("initial-exec"))) DcacheEntry dcache[DCACHE_SETS][2];
 #else
-static __thread struct { uint64_t addr; GuestFn fn; } dcache[DCACHE];
+static __thread DcacheEntry dcache[DCACHE_SETS][2];
 #endif
+static inline unsigned dcache_hash(uint64_t pc) {
+    return (unsigned)((pc >> 4) ^ (pc >> 14)) & (DCACHE_SETS - 1);
+}
+static inline void dcache_insert(uint64_t pc, GuestFn f) {
+    DcacheEntry *set = dcache[dcache_hash(pc)];
+    set[1] = set[0];
+    set[0].addr = pc;
+    set[0].fn = f;
+}
 
 // [XCDE] Perf: keep dispatch_slow out-of-line so rt_dispatch's dcache-hit fast path stays leaf/zero-frame.
 __attribute__((noinline, cold)) static GuestFn dispatch_slow(Cpu *c) {
@@ -151,17 +165,15 @@ __attribute__((noinline, cold)) static GuestFn dispatch_slow(Cpu *c) {
         rt_unwind_point();  // (HLE calls aren't cached below, so every one passes here: a reboot's safe point)
         int i = (int)((pc - HLE_BASE) / 16);
         if (i < hle_count) {
-            if (diag_usage_on()) diag_use("hle", "%s", hle_slots[i].name);  // [XCDE] T034
-            if (hle_slots[i].fn) return hle_slots[i].fn;
+            if (diag_usage_on()) diag_use("hle", "%s", hle_names[i]);  // [XCDE] T034
+            if (hle_fns[i]) return hle_fns[i];
             unimpl_pc = pc;
             return hle_unimplemented;
         }
     }
     for (int i = 0; i < override_count; i++)
         if (overrides[i].addr == pc) {  // [XCDE] cache overridden functions in dcache too
-            unsigned h = (unsigned)(pc >> 2) & (DCACHE - 1);
-            dcache[h].addr = pc;
-            dcache[h].fn = overrides[i].fn;
+            dcache_insert(pc, overrides[i].fn);
             return overrides[i].fn;
         }
     GuestFn f = dispatch_lookup(pc);
@@ -170,21 +182,19 @@ __attribute__((noinline, cold)) static GuestFn dispatch_slow(Cpu *c) {
         const char *s = loader_symbol_at(c->x[30], &off);
         FATAL("no function at %llx (lr=%llx %s+%llx)\n", pc, c->x[30], s ? s : "?", off);
     }
-    unsigned h = (unsigned)(pc >> 2) & (DCACHE - 1);
-    dcache[h].addr = pc;
-    dcache[h].fn = f;
+    dcache_insert(pc, f);
     return f;
 }
 
 // Always tail-calls, so chains of indirect jumps don't grow the host stack.
-// [XCDE] Wave 19: direct HLE fast path before probing the 256 KB dcache (NVN API calls are HLE stubs
+// [XCDE] Wave 19: direct HLE fast path before probing dcache (NVN API calls are HLE stubs
 // and previously missed dcache + called cold dispatch_slow on every single draw/bind call).
 void rt_dispatch(Cpu *c) {
     uint64_t pc = c->pc;
     uint64_t hle_off = pc - HLE_BASE;
     if (hle_off < (uint64_t)hle_count * 16ull) {
         if (__builtin_expect(!g_rt_unwind && !g_dispatch_usage, 1)) {
-            GuestFn f = hle_slots[hle_off >> 4].fn;
+            GuestFn f = hle_fns[hle_off >> 4];
             if (__builtin_expect(f != NULL, 1)) {
                 __attribute__((musttail)) return f(c);
             }
@@ -192,8 +202,10 @@ void rt_dispatch(Cpu *c) {
         GuestFn f = dispatch_slow(c);
         __attribute__((musttail)) return f(c);
     }
-    unsigned h = (unsigned)(pc >> 2) & (DCACHE - 1);
-    GuestFn f = __builtin_expect(dcache[h].addr == pc, 1) ? dcache[h].fn : dispatch_slow(c);
+    DcacheEntry *set = dcache[dcache_hash(pc)];
+    GuestFn f = __builtin_expect(set[0].addr == pc, 1) ? set[0].fn
+              : __builtin_expect(set[1].addr == pc, 1) ? set[1].fn
+              : dispatch_slow(c);
     __attribute__((musttail)) return f(c);
 }
 
@@ -201,14 +213,15 @@ GuestFn rt_resolve_fn(Cpu *c, uint64_t pc) {
     uint64_t hle_off = pc - HLE_BASE;
     if (hle_off < (uint64_t)hle_count * 16ull) {
         if (__builtin_expect(!g_rt_unwind && !g_dispatch_usage, 1)) {
-            GuestFn f = hle_slots[hle_off >> 4].fn;
+            GuestFn f = hle_fns[hle_off >> 4];
             if (__builtin_expect(f != NULL, 1)) return f;
         }
         c->pc = pc;
         return dispatch_slow(c);
     }
-    unsigned h = (unsigned)(pc >> 2) & (DCACHE - 1);
-    if (__builtin_expect(dcache[h].addr == pc, 1)) return dcache[h].fn;
+    DcacheEntry *set = dcache[dcache_hash(pc)];
+    if (__builtin_expect(set[0].addr == pc, 1)) return set[0].fn;
+    if (__builtin_expect(set[1].addr == pc, 1)) return set[1].fn;
     c->pc = pc;
     return dispatch_slow(c);
 }

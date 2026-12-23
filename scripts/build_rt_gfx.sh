@@ -13,7 +13,7 @@ RT="loader dispatch kernel ipc fnprof log platform/windows services/fs services/
     services/hid_set services/kbicons services/misc services/audio services/hwopus hle/heaps hle/pl hle/vi hle/nvn_boot hle/fibers hle/input hle/party hle/dpad_shortcuts
     hle/bindings hle/movie hle/framepace hle/foliage_distance hle/foliage_pool hle/graphics hle/cheats_options hle/cheats_combat hle/cheats_rewards hle/cheats_enemy_health hle/overflow_stash hle/title_exit hle/boot_save hle/system_exit hle/desktop_exit_caption hle/expanded_saves hle/expanded_save_scan hle/quickstep_native hle/quickstep_picker hle/quickstep_save hle/quickstep_slot hle/quickstep_stats hle/quickstep_stats_ui hle/quickstep_ui_memory hle/collision_bvh hle/fixed_vector hle/achievements host/rl_achievements_sdk host/stubs host/settings_ini host/env_file host/gamelib_static host/main_boot diag/diag diag/sampler diag/watchdog
     diag/crashdump"
-NVN="astc cmdbuf formats maxwell/translate objects output_scale smaa_data tegra vulkan/device vulkan/exec vulkan/post vulkan/vkq vulkan/precompile vulkan/precompile_sig vulkan/prompt_swap vulkan/tex_override vulkan/shaders vulkan/textures vulkan/temporal vulkan/fsr4"
+NVN="astc cmdbuf formats maxwell/translate objects output_scale smaa_data tegra vulkan/device vulkan/exec vulkan/post vulkan/vkq vulkan/precompile vulkan/precompile_sig vulkan/prompt_swap vulkan/tex_override vulkan/shaders vulkan/textures vulkan/temporal vulkan/fsr4 vulkan/rt_accel vulkan/rt_scene vulkan/rt_reflect vulkan/rt_ddgi vulkan/rt_gi vulkan/rt_denoise vulkan/rt_composite vulkan/rt_pipeline vulkan/rt_coverage"
 mkdir -p build/rt build/nvn build/inc
 want="$*"
 pick() { [ -z "$want" ] || [[ " $want " == *" $1 "* ]]; }

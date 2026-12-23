@@ -1,6 +1,8 @@
 """T012 (tests first): patch format with expected original bytes (contract: docs/contracts/patch-format.md)."""
 import importlib.util
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -109,6 +111,50 @@ class TestXcdePatchSites(unittest.TestCase):
         for addr, patch in cls.patches:
             words[addr] = patch.expected
         cls.gen = DeclaredGen(words)
+
+    @unittest.skipUnless(shutil.which('clang'), 'requires clang to run lifted instructions')
+    def test_wind_cache_initialization_matches_free_list(self):
+        # Exercise the emitted instructions inside the two native loop shapes.
+        # Neither loop may touch world metadata or run beyond the allocation.
+        def emit(pc):
+            return self.module.PATCHES[pc].apply(self.gen, pc)
+
+        program = f"""
+#include <assert.h>
+#include <stdint.h>
+int main(void) {{
+    struct {{ uint64_t x[32]; }} cpu = {{0}}, *c = &cpu;
+    c->x[22] = 0x7260000000ull;
+    {emit(0x7000044810)}
+    uint64_t end = c->x[22] + c->x[0];
+    uint64_t slots[256];
+    unsigned count = 0;
+    c->x[8] = c->x[22] + 0x1b8;
+    c->x[9] = c->x[22] + 0x111b8;
+    do {{
+        uint64_t pair = c->x[8];
+        assert(count < 256 && pair + 0x440 <= end);
+        assert(pair == c->x[22] + (count < 128 ? 0x1b8 : 0x111f0) + (count % 128) * 0x220);
+        slots[count++] = pair;
+        slots[count++] = pair + 0x220;
+        {emit(0x7000796d04)}
+    }} while (c->x[8] != c->x[9]);
+    assert(count == 256 && c->x[8] == end);
+
+    c->x[26] = c->x[22] + 0x1b8;
+    unsigned linked = 0;
+    do {{
+        assert(linked < count && c->x[26] + c->x[27] == slots[linked]);
+        ++linked;
+        {emit(0x7000796d48)}
+    }} while (c->x[27] != 0x11000);
+    assert(linked == count);
+}}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = os.path.join(tmp, 'wind.exe')
+            subprocess.run(['clang', '-x', 'c', '-', '-o', exe], input=program, text=True, check=True)
+            subprocess.run([exe], check=True, timeout=5)
 
     def test_emitters_accept_their_declared_instruction(self):
         self.assertGreater(len(self.patches), 0)

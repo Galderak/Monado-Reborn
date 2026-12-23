@@ -29,7 +29,6 @@ void quickstep_save_header_copy(Cpu *c);
 // Checked completed native typed copies, preserving raw-file provenance.
 void quickstep_save_cache_copy(Cpu *c); //39A424: destination=x19, source=x20
 void quickstep_save_selected_copy(Cpu *c); //3992B4: destination=x21, source=*[x19]
-void quickstep_save_continue_intent(Cpu *c); // after035 corrected logical selection
 void quickstep_save_new_game(uint64_t playing_data, uint32_t story);
 void quickstep_save_newgame_begin(Cpu *c); // ADCC0 entry: suspend and clear intent
 void quickstep_save_newgame_end(Cpu *c); // AE860: finalized root=x19
@@ -44,7 +43,7 @@ int quickstep_save_prepare(const char *root, const char *path,
 int quickstep_save_stage(const char *root, const QuickstepSaveWrite *plan);
 int quickstep_save_changed(const char *root, const char *path, const char *destination);
 int quickstep_save_flush(const char *root);
-void quickstep_save_committed(const char *root);
+void quickstep_save_clear_pending(const char *root);
 
 // Small bounded codec helpers are public to authored synthetic fixtures only.
 void quickstep_save_hash(const void *data, size_t bytes, uint8_t out[32]);
