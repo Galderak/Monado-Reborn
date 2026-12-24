@@ -2905,6 +2905,16 @@ static VkSampler vrs_point_samp;
 static bool vrs_cs_tried;
 static bool pass_vrs_active;
 
+// A shading-rate attachment belongs to one draw, including when pipeline
+// compilation skips it or feedback replay restarts it.
+static inline void finish_vrs_draw(void) {
+    if (__builtin_expect(pass_vrs_active, 0)) {
+        pass_vrs_active = false;
+        vk_end_pass();
+        st.rt_dirty = true;
+    }
+}
+
 static bool vrs_lowfreq_fs(uint64_t h) {
     // Low-frequency half-res GI light probes (a5a810fd) and temporal GI/reflections (71721e8c):
     // 2x2 hardware pipeline VRS cuts both ~28-29% with zero VRS image, zero compute pass, and zero pass breaks.
@@ -6043,11 +6053,8 @@ static void gpl_prebuild(void *arg) {
     if (pr->fs) gpl_get(gpl_key_fs(&k), gpl_fs, &k);
 }
 static bool prebuild_libs_on(void);
-// [XCDE] T212: pipelines are linked from the shader libraries (built if missing, waited for if being built) rather
-// than loaded whole from the driver cache, and the recorded variants' pipelines aren't built ahead (only their
-// libraries): a program's libraries serve all its pipelines. Measured: an area's first frame waited 0.8 - 1.3 s for
-// ~600 pipelines loaded whole one by one on the render thread (2-5 ms each). With libraries prebuilt (on a discrete
-// GPU) or XCDE_PREWARM_WHOLE=1: whole pipelines first as before.
+// Prebuild shared libraries and link recorded variants when the memory plan allows it.
+// XCDE_PREWARM_WHOLE=1 keeps whole-pipeline prewarming.
 static bool link_first(void) {
     static int on = -1;
     if (on < 0) on = prebuild_libs_on() && !(getenv("XCDE_PREWARM_WHOLE") && atoi(getenv("XCDE_PREWARM_WHOLE")) != 0);
@@ -6366,6 +6373,10 @@ void vk_hitch_counters(uint64_t c[9]) {
     c[8] = hc_upload;
 }
 
+// #509: workers check this at build time so queued work left after a loading
+// timeout immediately returns to the gameplay policy.
+static _Atomic bool load_cached_pipelines;
+
 static void build_pipeline_(void *arg);
 static void build_pipeline(void *arg) { build_pipeline_(arg); atomic_fetch_sub(&((Pipe *)arg)->jobs, 1); }
 static void build_pipeline_(void *arg) {
@@ -6384,19 +6395,14 @@ static void build_pipeline_(void *arg) {
     tl_libs_new = 0;
     // The discard pipeline ends after pre-rasterization and needs no fragment libraries.
     if (!pp->k.raster_discard && g_vk.gpl && (!sync_shaders() || det_gpl)) {
-        // a whole pipeline the disk cache already holds: no compile
-        // [XCDE] T211: link first when the shader libraries are already in memory (~0.3 ms; a whole pipeline from the
-        // driver cache took 2-21 ms on NVIDIA Windows): the optimized one replaces it from the low-priority queue as for any link
-        bool libs_ready = !det_gpl && (link_first() || (gpl_ready(gpl_key_pre(&pp->k)) && (!pp->k.prog->fs || gpl_ready(gpl_key_fs(&pp->k)))));
-        // [XCDE] T240: a prewarmed pipeline (an area's / a scene's recorded variant, built on its loading screen) is
-        // taken whole from the driver's cache when the precompilation put it there (precompile.c builds every recorded
-        // variant's optimized pipeline): the scene starts with its final pipelines instead of fast links that a
-        // low-priority job replaces after their first draw. A miss (not precompiled, another driver) links as before.
-        static int precompiled = -1;
-        if (precompiled < 0) { FILE *pf = fopen("cache/precompile_done.txt", "r"); precompiled = pf != NULL; if (pf) fclose(pf); }
-        if ((pp->how & 0x80) && precompiled && !det_gpl) libs_ready = false;
-        r = det_gpl || libs_ready ? VK_PIPELINE_COMPILE_REQUIRED
-                                  : pipeline_whole(&pp->k, g_vk.pipeline_cache_control ? VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT : 0, &p);
+        // A whole cache hit can still take several ms on NVIDIA. Prefer final
+        // precompiled variants only while the render thread holds a loading frame.
+        bool load_whole = (pp->how & 0x80) && atomic_load(&load_cached_pipelines);
+        bool try_link = det_gpl || (!load_whole &&
+                        (link_first() || (gpl_ready(gpl_key_pre(&pp->k)) &&
+                                          (!pp->k.prog->fs || gpl_ready(gpl_key_fs(&pp->k))))));
+        r = try_link ? VK_PIPELINE_COMPILE_REQUIRED
+                     : pipeline_whole(&pp->k, g_vk.pipeline_cache_control ? VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT : 0, &p);
         if (r == VK_SUCCESS) {
             atomic_fetch_add(&stat_gpl_cached, 1);
             atomic_fetch_add(&hc_cached_ns, SDL_GetTicksNS() - pp->t_b0); atomic_fetch_add(&hc_cached_n, 1);
@@ -7002,6 +7008,16 @@ void vk_prewarm_hold(uint64_t frame_draws) {
     // so menus/map/pause/dialogue frames with <=150 draws never freeze for up to 8 s on background prewarm jobs.
     bool load_hold = frame_draws <= (uint64_t)max_draws && (frame_draws == 0 || burst > 0);
     if (!max_ms || sync_shaders() || (!load_hold && !reg_hold)) return;
+    if (load_hold && g_vk.gpl) {
+        // Only the render thread checks the launcher stamp, once per run.
+        static int precompiled = -1;
+        if (precompiled < 0) {
+            FILE *fp = fopen("cache/precompile_done.txt", "r");
+            precompiled = fp != NULL;
+            if (fp) fclose(fp);
+        }
+        atomic_store(&load_cached_pipelines, precompiled != 0);
+    }
     int lim = !load_hold && reg_ms < max_ms ? reg_ms : max_ms;
     uint64_t t0 = SDL_GetTicksNS(), dl = t0 + (uint64_t)lim * 1000000ull;
     int n0 = -1;
@@ -7011,6 +7027,7 @@ void vk_prewarm_hold(uint64_t frame_draws) {
                    atomic_load(&g_jobs_busy) + atomic_load(&g_xlat_queued);
         if (n0 < 0) n0 = left;
         if (!left || SDL_GetTicksNS() >= dl) {
+            atomic_store(&load_cached_pipelines, false);
             uint64_t ms = (SDL_GetTicksNS() - t0) / 1000000;
             static int nlog;
             if (n0 > 0 && nlog++ < 200)
@@ -13459,7 +13476,8 @@ static void draw(CmdRec *r, bool indexed) {
         thumb = thumbnail_target();
     }
     draw_(r, indexed, thumb != NULL);
-    rn_draw_end();  // [XCDE] T-STG-RENAME (rn_draw_begin runs inside draw_)
+    rn_draw_end();  // [XCDE] T-STG-RENAME (rn_draw_begin runs inside draw_); first: it goes back to the main buffer
+    finish_vrs_draw();
     if (__builtin_expect(thumb != NULL, 0)) writeback_texture(thumb);
     PROF_ADD(prof_draw);
 }
@@ -17631,7 +17649,7 @@ static void draw_(CmdRec *r, bool indexed, bool save_thumbnail) {
         if (pipe_budget) pp_ok = wait_ready_budget(&pp->state, pipe_budget);
         else { pp_ok = wait_ready(&pp->state, pp); pb_used_ns += g_last_wait_ns; }
         if (g_last_wait_ns > build_wait_min()) build_wait_log(NULL, pp, g_last_wait_ns);
-        if ((pp->how & 0x40) && gpl_optimize_on()) { pp->how &= ~0x40; atomic_fetch_add(&pp->jobs, 1); run_job_low(gpl_optimize, pp); }  // [XCDE] T218: a prelinked pipeline's first draw
+        if (pp_ok && (pp->how & 0x40) && gpl_optimize_on()) { pp->how &= ~0x40; atomic_fetch_add(&pp->jobs, 1); run_job_low(gpl_optimize, pp); }  // [XCDE] T218: a prelinked pipeline's first draw
         if (pp_ok && atomic_load(&pp->state) == 1) {
             lp_cache[lp_slot].pr = pr; lp_cache[lp_slot].pp = pp; lp_cache[lp_slot].cls = cls;
             lp_cache[lp_slot].gen = st.pipe_gen; lp_cache[lp_slot].tab_gen = pipe_tab_gen;
@@ -18360,6 +18378,7 @@ fast_draw_vtx:;
         st.rt_dirty = true;
         ss_forget();
         fbb_replay = true;
+        finish_vrs_draw();
         draw_(r, indexed, save_thumbnail);
         fbb_replay = false;
         return;
@@ -18624,11 +18643,7 @@ fast_draw_vtx:;
         if (!use_index) vkCmdDraw(cb, count, inst, first, base_inst);
         else vkCmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
         if (guest_depth) vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pipe);
-        if (__builtin_expect(pass_vrs_active, 0)) {
-            pass_vrs_active = false;
-            vk_end_pass();
-            st.rt_dirty = true;
-        }
+        finish_vrs_draw();
         // An alternate clustered shader must have the complete XCDE G-buffer signature.
         bool rt_known_light = st.program->stages[1].code_hash == CLUSTERED_LIGHT_FS_HASH;
         if (__builtin_expect(rt_known_light && rt_active(), 0)) {

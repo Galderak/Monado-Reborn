@@ -1004,10 +1004,9 @@ static void create_device(void) {
     VK_CHECK(vkCreateCommandPool(g_vk.dev, &pi, NULL, &g_vk.pool));
 
     // pipeline cache: cache/vk_pipelines.bin (written by vk_pipeline_cache_save)
-    // [XCDE] T268: the bound used to be 128 MiB, and the 63 min session of issue #25 serialized 148 MB (141 MiB), so the
-    // cache was never written and every start compiled ~7000 pipelines cold again - which also grows the driver's own
-    // memory (T246), i.e. the "fps drops the longer I play" part of the report. 192 MiB still bounds an untrusted file.
-#define PC_CACHE_MAX (192L * 1024L * 1024L)
+    // #509 serialized 253,050,518 bytes after one area. Allow room for growth
+    // while bounding both the driver snapshot and untrusted input on reload.
+#define PC_CACHE_MAX (320L * 1024L * 1024L)
     size_t sz = 0;
     void *data = NULL;
     FILE *fp = fopen("cache/vk_pipelines.bin", "rb");
@@ -2041,10 +2040,11 @@ void backend_present(NvnTexture *t) {
         }
         if (on && last && dt > 25000000 && dt > 2 * avg && n < 300 && total_frames > 300) {
             n++;
-            LOG("[hitch] frame %llu: %.1f ms | draws waited %.1f ms (%llu) | pipelines cached %llu (%.1f ms) linked %llu (%.1f ms) whole %llu (%.1f ms) | upload %.1f MB\n",
+            LOG("[hitch] frame %llu: %.1f ms | draws waited %.1f ms (%llu) | pipelines cached %llu (%.1f ms) linked %llu (%.1f ms) whole %llu (%.1f ms) | upload %.1f MB | grass requested %gx\n",
                 (unsigned long long)total_frames, (now - last) / 1e6, (c[0] - prev[0]) / 1e6, (unsigned long long)(c[1] - prev[1]),
                 (unsigned long long)(c[3] - prev[3]), (c[2] - prev[2]) / 1e6, (unsigned long long)(c[5] - prev[5]), (c[4] - prev[4]) / 1e6,
-                (unsigned long long)(c[7] - prev[7]), (c[6] - prev[6]) / 1e6, (c[8] - prev[8]) / 1048576.0);
+                (unsigned long long)(c[7] - prev[7]), (c[6] - prev[6]) / 1e6, (c[8] - prev[8]) / 1048576.0,
+                (double)xcde_foliage_requested_scale());
         }
         if (dt && dt < 200000000) avg = avg * 0.95 + dt * 0.05;
         last = now;
@@ -2186,7 +2186,7 @@ void backend_present(NvnTexture *t) {
         static long menu_at = -1;
         if (menu_at < 0) menu_at = getenv("LARECOMP_MENU_AT") ? atol(getenv("LARECOMP_MENU_AT")) : 0;
         if (menu_at && (long)total_frames + 1 == menu_at) { extern void menu_test_open(void); menu_test_open(); }
-        if (b) menu_frame_info(b->width, b->height);  // [XCDE] GitHub #39: the game image size, for the overlay
+        menu_frame_info(b ? b->width : 0, b ? b->height : 0, (uint32_t)lround(vw), (uint32_t)lround(vh));
         menu_fps_tick(SDL_GetTicksNS()); // once per native frame, outside repeat/FG paths
         vkq_drain();  // [XCDE] ImGui records directly into this command buffer
         vk_gp_mark(cb, "post: imgui");
@@ -2277,11 +2277,11 @@ void backend_present(NvnTexture *t) {
         extern void xcde_graphics_ssr_off(bool off);
         extern void xcde_graphics_ao_off(bool off);
         extern void xcde_graphics_shadows_off(bool off);
-        bool rt_gi_on = rt_active() && rt_get_config()->rt_gi;
+        RtFrameEffects effects = rt_finish_frame();
         xcde_graphics_taa_off(g_settings.taa_off || tmp_jitter_active());
-        xcde_graphics_ssr_off(rt_active() && rt_get_config()->rt_reflections);
-        xcde_graphics_ao_off(rt_gi_on);
-        xcde_graphics_shadows_off(rt_gi_on);
+        xcde_graphics_ssr_off(effects.reflections);
+        xcde_graphics_ao_off(effects.gi);
+        xcde_graphics_shadows_off(effects.shadows);
     }
     static long shot_every = -1;
     if (shot_every < 0) { const char *e = getenv("LARECOMP_SCREENSHOT_EVERY"); shot_every = e ? atol(e) : 0; }

@@ -72,6 +72,7 @@ typedef struct {
     uint32_t end_pass_calls;
     uint32_t ext_state_calls;
     uint32_t label_begins, label_ends;
+    bool fail_upload, fail_gi, fail_shadow, fail_reflections, fail_descriptors;
     uint32_t fail_image_countdown;
     uint32_t fail_buffer_countdown;
     VkImageAspectFlags last_view_aspect;
@@ -155,6 +156,16 @@ VkResult vkm_buffer(const VkBufferCreateInfo *bi, const VmaAllocationCreateInfo 
     return VK_SUCCESS;
 }
 
+static uint64_t completed_seq;
+uint64_t vk_pending_seq(void) { return 12; }
+uint64_t vk_completed_seq(void) { return completed_seq; }
+
+static unsigned upload_flushes;
+void rt_flush_upload(VmaAllocation mem, VkDeviceSize bytes) {
+    assert(mem && bytes);
+    ++upload_flushes;
+}
+
 void rt_test_destroy_buffer(VkBuffer buf, VmaAllocation mem) {
     (void)mem;
     if (buf == VK_NULL_HANDLE) return;
@@ -231,6 +242,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkResetDescriptorPool(VkDevice d, VkDescriptorPoo
 }
 VKAPI_ATTR VkResult VKAPI_CALL vkAllocateDescriptorSets(VkDevice d, const VkDescriptorSetAllocateInfo *ai, VkDescriptorSet *out) {
     (void)d;
+    if (g_mock.fail_descriptors) return VK_ERROR_OUT_OF_POOL_MEMORY;
     for (uint32_t i = 0u; i < ai->descriptorSetCount; i++) out[i] = (VkDescriptorSet)(uintptr_t)(g_mock.next_id++);
     return VK_SUCCESS;
 }
@@ -354,7 +366,7 @@ void rt_scene_reset(RtScene *s) { (void)s; }
 void rt_scene_texture_gone(RtScene *s, const TexBackend *b) { (void)s; (void)b; }
 void rt_scene_begin_frame(RtScene *s) { (void)s; }
 int32_t rt_scene_register_instance(RtScene *s, const RtSceneInstanceInput *i) { (void)s; (void)i; return 0; }
-bool rt_scene_upload(RtScene *s, const RtSceneFrameParams *p) { (void)s; (void)p; return true; }
+bool rt_scene_upload(RtScene *s, const RtSceneFrameParams *p) { (void)s; (void)p; return !g_mock.fail_upload; }
 void rt_scene_set_frame_views(RtScene *s, VkImageView d, VkImageView l) { (void)s; (void)d; (void)l; }
 void rt_scene_set_shadow_view(RtScene *s, VkImageView sh) { (void)s; (void)sh; }
 VkImageView rt_scene_shadow_view(const RtScene *s) { (void)s; return VK_NULL_HANDLE; }
@@ -367,7 +379,7 @@ RtReflect *rt_reflect_create(void) { return calloc(1u, sizeof(RtReflect)); }
 void rt_reflect_free(RtReflect *r) { free(r); }
 bool rt_reflect_init(RtReflect *r, const RtDeviceCaps *c, const RtDispatch *d, const RtConfig *cfg) { (void)r; (void)c; (void)d; (void)cfg; return true; }
 bool rt_reflect_resize(RtReflect *r, uint32_t w, uint32_t h, bool hr) { (void)r; (void)w; (void)h; (void)hr; return true; }
-bool rt_reflect_record(RtReflect *r, VkCommandBuffer cb, RtScene *s, VkAccelerationStructureKHR t, const RtReflectViews *v, const RtConfig *cfg) { (void)r; (void)cb; (void)s; (void)t; (void)v; (void)cfg; return true; }
+bool rt_reflect_record(RtReflect *r, VkCommandBuffer cb, RtScene *s, VkAccelerationStructureKHR t, const RtReflectViews *v, const RtConfig *cfg) { (void)r; (void)cb; (void)s; (void)t; (void)v; (void)cfg; return !g_mock.fail_reflections; }
 bool rt_reflect_record_water(RtReflect *r, VkCommandBuffer cb, RtScene *s, VkAccelerationStructureKHR t, const RtReflectViews *v, VkImageView cov, const RtConfig *cfg) { (void)r; (void)cb; (void)s; (void)t; (void)v; (void)cov; (void)cfg; return true; }
 VkImageView rt_reflect_raw_view(const RtReflect *r) { (void)r; return (VkImageView)(uintptr_t)0x9003ull; }
 
@@ -391,8 +403,8 @@ RtGi *rt_gi_create(void) { return calloc(1u, sizeof(RtGi)); }
 void rt_gi_free(RtGi *g) { free(g); }
 bool rt_gi_init(RtGi *g, const RtDeviceCaps *c, const RtDispatch *d, const RtConfig *cfg) { (void)g; (void)c; (void)d; (void)cfg; return true; }
 bool rt_gi_resize(RtGi *g, uint32_t w, uint32_t h, bool hr) { (void)g; (void)w; (void)h; (void)hr; return true; }
-bool rt_gi_record_shadow(RtGi *g, VkCommandBuffer cb, RtScene *s, RtDdgi *dd, VkAccelerationStructureKHR t, const RtGiViews *v, const RtConfig *cfg) { (void)g; (void)cb; (void)s; (void)dd; (void)t; (void)v; (void)cfg; return true; }
-bool rt_gi_record(RtGi *g, VkCommandBuffer cb, RtScene *s, RtDdgi *dd, VkAccelerationStructureKHR t, const RtGiViews *v, const RtConfig *cfg) { (void)g; (void)cb; (void)s; (void)dd; (void)t; (void)v; (void)cfg; return true; }
+bool rt_gi_record_shadow(RtGi *g, VkCommandBuffer cb, RtScene *s, RtDdgi *dd, VkAccelerationStructureKHR t, const RtGiViews *v, const RtConfig *cfg) { (void)g; (void)cb; (void)s; (void)dd; (void)t; (void)v; (void)cfg; return !g_mock.fail_shadow; }
+bool rt_gi_record(RtGi *g, VkCommandBuffer cb, RtScene *s, RtDdgi *dd, VkAccelerationStructureKHR t, const RtGiViews *v, const RtConfig *cfg) { (void)g; (void)cb; (void)s; (void)dd; (void)t; (void)v; (void)cfg; return !g_mock.fail_gi; }
 VkImageView rt_gi_raw_view(const RtGi *g) { (void)g; return (VkImageView)(uintptr_t)0x9004ull; }
 VkImageView rt_gi_shadow_view(const RtGi *g) { (void)g; return (VkImageView)(uintptr_t)0x9005ull; }
 const RtAccelStats *rt_accel_stats(const RtAccel *a) { (void)a; static const RtAccelStats s = {0}; return &s; }
@@ -608,7 +620,9 @@ static void test_lifecycle_oom_and_pipeline(void) {
         .frame_index = 1u,
     };
     VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)0xCAFEu;
+    unsigned before_upload = upload_flushes;
     rt_execute_frame(cb, &gb);
+    assert(upload_flushes >= before_upload + 2); // denoise and composite uniforms
     assert(!g_mock.saw_stencil_aspect); // depth-stencil must be sampled with DEPTH_BIT only
     assert(g_mock.drain_calls >= 1u);
     assert(rt_debug_present_view() != VK_NULL_HANDLE);
@@ -664,7 +678,61 @@ static void test_lifecycle_oom_and_pipeline(void) {
     rt_execute_frame(cb, &gb);
     assert(rt_pipeline_stats()->retained_instances == 0);
 
+    // Keep returning old non-null views even when recording fails.
+    cfg.rt_reflections = true;
+    rt_set_config(&cfg);
+    g_mock.fail_gi = g_mock.fail_reflections = true;
+    unsigned dispatches = g_mock.dispatch_calls;
+    rt_execute_frame(cb, &gb);
+    assert(g_mock.dispatch_calls == dispatches);
+    RtFrameEffects fx = rt_finish_frame();
+    assert(!fx.gi && !fx.reflections && !fx.shadows);
+
+    g_mock.fail_reflections = false;
+    cfg.debug_view = DEBUG_RT_GI_DENOISED;
+    rt_set_config(&cfg);
+    rt_execute_frame(cb, &gb);
+    assert(!rt_debug_present_view());
+    fx = rt_finish_frame();
+    assert(!fx.gi && fx.reflections && !fx.shadows);
+
+    cfg.debug_view = DEBUG_RT_OFF;
+    rt_set_config(&cfg);
+    g_mock.fail_gi = false;
+    g_mock.fail_shadow = g_mock.fail_reflections = true;
+    rt_execute_frame(cb, &gb);
+    fx = rt_finish_frame();
+    assert(fx.gi && !fx.reflections && !fx.shadows);
+
+    g_mock.fail_upload = true;
+    dispatches = g_mock.dispatch_calls;
+    rt_execute_frame(cb, &gb);
+    assert(g_mock.dispatch_calls == dispatches);
+    g_mock.fail_upload = g_mock.fail_shadow = g_mock.fail_reflections = false;
+    g_mock.fail_descriptors = true;
+    rt_execute_frame(cb, &gb);
+    fx = rt_finish_frame();
+    assert(!fx.gi && !fx.reflections && !fx.shadows);
+    g_mock.fail_descriptors = false;
+    rt_execute_frame(cb, &gb);
+    fx = rt_finish_frame();
+    assert(fx.gi && fx.reflections && fx.shadows);
+    fx = rt_finish_frame();
+    assert(!fx.gi && !fx.reflections && !fx.shadows);
+
+    // Failing a live resize must not tear down outstanding pipelines or buffers.
+    g_mock.fail_image_countdown = 2;
+    cfg.half_res = !cfg.half_res;
+    rt_set_config(&cfg);
+    assert(!rt_active() && rt_pipeline_stats()->disabled_oom);
+    completed_seq = 11;
     rt_reset();
+    rt_finish_frame();
+    assert(g_mock.live_buffers > 0);
+    completed_seq = 12;
+    rt_finish_frame();
+    assert_no_leaks();
+    assert(!rt_active() && rt_pipeline_stats()->disabled_oom);
     rt_shutdown();
     assert_no_leaks();
     unsetenv("XCDE_RT_TIMING");

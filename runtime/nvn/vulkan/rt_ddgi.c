@@ -62,6 +62,7 @@ extern void rt_test_destroy_buffer(VkBuffer buf, VmaAllocation mem);
 #define RT_DESTROY_BUFFER(buf, mem) vmaDestroyBuffer(g_vk.vma, (buf), (mem))
 #define RT_CLEAR_COLOR_IMAGE(cb, img, l, c, n, r) vkCmdClearColorImage((cb), (img), (l), (c), (n), (r))
 #endif
+#include "rt_upload.h"
 
 struct RtDdgi {
     bool initialized;
@@ -302,6 +303,7 @@ static bool rt_ddgi_ensure_gpu(RtDdgi *d) {
         }
         d->ubo_mapped[i] = ubo_info.pMappedData;
         memcpy(d->ubo_mapped[i], &d->ubo, sizeof(d->ubo));
+        rt_flush_upload(d->ubo_mem[i], sizeof(d->ubo));
     }
 
     VkBufferCreateInfo ray_bi = {
@@ -571,7 +573,10 @@ static void rt_ddgi_sync_ubo_cpu(RtDdgi *d, uint32_t frame_index, bool enabled) 
     d->ubo.params[2] = 0.2f;
     d->ubo.params[3] = d->desc.debug_probe_radius;
     uint32_t ring = d->ring_idx % RT_FRAMES_IN_FLIGHT;
-    if (d->ubo_mapped[ring]) memcpy(d->ubo_mapped[ring], &d->ubo, sizeof(d->ubo));
+    if (d->ubo_mapped[ring]) {
+        memcpy(d->ubo_mapped[ring], &d->ubo, sizeof(d->ubo));
+        rt_flush_upload(d->ubo_mem[ring], sizeof(d->ubo));
+    }
 }
 
 bool rt_ddgi_ensure_ready(RtDdgi *d, VkCommandBuffer cb) {

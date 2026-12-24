@@ -7,6 +7,17 @@ DEVICE = (ROOT / "runtime/nvn/vulkan/device.c").read_text(encoding="utf-8")
 
 
 class VulkanSourceContracts(unittest.TestCase):
+    def test_vrs_cleanup_survives_skipped_draw_and_feedback_replay(self):
+        src = (ROOT / "runtime/nvn/vulkan/exec.c").read_text(encoding="utf-8")
+        wrapper = src.split("static void draw(CmdRec *r, bool indexed) {", 1)[1].split("\n}", 1)[0]
+        # Runs after every draw_, skipped or not; T-STG-RENAME first goes back to the main command buffer.
+        self.assertRegex(wrapper, r"draw_\(r, indexed, thumb != NULL\);\n    rn_draw_end\(\);[^\n]*\n    finish_vrs_draw\(\);")
+        self.assertIn("finish_vrs_draw();\n        draw_(r, indexed, save_thumbnail);", src)
+        cleanup = src.split("static inline void finish_vrs_draw(void) {", 1)[1].split("\n}", 1)[0]
+        self.assertIn("pass_vrs_active = false;", cleanup)
+        self.assertIn("vk_end_pass();", cleanup)
+        self.assertIn("st.rt_dirty = true;", cleanup)
+
     def test_object_motion_vectors_queue_push_descriptors(self):
         # A direct driver call can race the vk-record thread or overtake a previous draw.
         replay = (ROOT / "runtime/nvn/vulkan/obj_mv.inc").read_text(encoding="utf-8")
@@ -130,9 +141,25 @@ class VulkanSourceContracts(unittest.TestCase):
         self.assertIn("vkGetPhysicalDeviceSurfaceSupportKHR", probe)
         self.assertIn("LARECOMP_GPU", DEVICE)
 
+    def test_precompiled_variants_prefer_whole_only_during_loading_hold(self):
+        src = (ROOT / "runtime/nvn/vulkan/exec.c").read_text(encoding="utf-8")
+        build = src.split("static void build_pipeline_(void *arg) {", 1)[1].split("\n}", 1)[0]
+        self.assertNotIn("precompile_done.txt", build)
+        hold = src.split("void vk_prewarm_hold(uint64_t frame_draws) {", 1)[1].split("\n}", 1)[0]
+        self.assertIn("if (load_hold && g_vk.gpl)", hold)
+        self.assertIn('fopen("cache/precompile_done.txt", "r")', hold)
+        self.assertLess(hold.index("atomic_store(&load_cached_pipelines, precompiled != 0)"),
+                        hold.index("prewarm_drain();"))
+        self.assertIn("if (!left || SDL_GetTicksNS() >= dl) {\n            atomic_store(&load_cached_pipelines, false);", hold)
+        self.assertIn("bool load_whole = (pp->how & 0x80) && atomic_load(&load_cached_pipelines)", build)
+        self.assertIn("bool try_link = det_gpl || (!load_whole &&", build)
+        self.assertIn("link_first() ||", build)
+        self.assertIn("r = try_link ? VK_PIPELINE_COMPILE_REQUIRED", build)
+        self.assertIn("if (pp_ok && (pp->how & 0x40) && gpl_optimize_on())", src)
+
     def test_pipeline_cache_input_is_bounded_and_allocation_checked(self):
         self.assertIn("end <= PC_CACHE_MAX", DEVICE)
-        self.assertIn("#define PC_CACHE_MAX (192L * 1024L * 1024L)", DEVICE)
+        self.assertIn("#define PC_CACHE_MAX (320L * 1024L * 1024L)", DEVICE)
         self.assertIn("if (!data || fread(data, 1, sz, fp) != sz)", DEVICE)
         self.assertIn("pipeline cache ignored: invalid size", DEVICE)
 

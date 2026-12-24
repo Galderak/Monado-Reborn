@@ -156,6 +156,12 @@ VkResult vkm_buffer(const VkBufferCreateInfo *bi, const VmaAllocationCreateInfo 
     return VK_SUCCESS;
 }
 
+static unsigned upload_flushes;
+void rt_flush_upload(VmaAllocation mem, VkDeviceSize bytes) {
+    assert(mem && bytes);
+    ++upload_flushes;
+}
+
 void rt_test_destroy_buffer(VkBuffer buf, VmaAllocation mem) {
     (void)mem;
     if (buf == VK_NULL_HANDLE) return;
@@ -818,6 +824,7 @@ int main(void) {
     test_layout_and_alignment();
     test_config_env();
     test_accel_cache_compaction_refit_and_tlas();
+    assert(upload_flushes > 0);
     test_diag_shader_compilation();
     puts("test_rt_accel: all Phase 1 unit and shader tests passed (SPV 1.5 & 1.6)");
     return 0;

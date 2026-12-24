@@ -80,6 +80,7 @@ static VkImageView RT_VOLUME_VIEW(TexBackend *b) {
 }
 #define RT_TEX_TRANSITION(cb, b, l) vk_tex_transition((cb), (b), (l))
 #endif
+#include "rt_upload.h"
 
 enum { RT_SCENE_SET0_RING = 16u };
 
@@ -190,6 +191,10 @@ static bool rt_scene_buf_alloc_mapped(RtSceneBuf *out, VkDeviceSize size, VkBuff
     }
     out->size = size;
     out->mapped = info.pMappedData;
+    if (!out->mapped) {
+        rt_scene_buf_destroy(out, true);
+        return false;
+    }
     if ((usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) && dispatch && dispatch->get_buf_address) {
         VkBufferDeviceAddressInfo bdai = {
             .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
@@ -478,7 +483,8 @@ static bool rt_scene_ensure_fallback_set2(RtScene *s) {
                                    &s->dispatch, "rt_scene_fallback_ddgi")) {
         return false;
     }
-    if (s->fallback_ddgi_ubo.mapped) memset(s->fallback_ddgi_ubo.mapped, 0, 128u);
+    memset(s->fallback_ddgi_ubo.mapped, 0, 128u);
+    rt_flush_upload(s->fallback_ddgi_ubo.mem, 128u);
     VkImageView dummy2d = vk_dummy_view(TEXTYPE_2D);
     VkDescriptorBufferInfo ubo_bi = { s->fallback_ddgi_ubo.buf, 0u, 128u };
     VkDescriptorImageInfo img_ii = { s->linear_sampler, dummy2d, VK_IMAGE_LAYOUT_GENERAL };
@@ -1023,12 +1029,14 @@ bool rt_scene_upload(RtScene *s, const RtSceneFrameParams *params) {
     uint32_t ring = s->frame_ring % RT_FRAMES_IN_FLIGHT;
     if (s->ubo_buf[ring].mapped) {
         memcpy(s->ubo_buf[ring].mapped, u, sizeof(*u));
+        rt_flush_upload(s->ubo_buf[ring].mem, sizeof(*u));
         s->stats.ubo_uploads++;
     }
     if (s->meta_buf[ring].mapped && s->meta_count > 0u) {
         size_t bytes = (size_t)s->meta_count * sizeof(RtInstanceMeta);
         if (s->has_depth_masks) rt_scene_resolve_depth_masks(s);
         memcpy(s->meta_buf[ring].mapped, s->metas, bytes);
+        rt_flush_upload(s->meta_buf[ring].mem, bytes);
         s->stats.meta_uploads++;
     }
     s->ubo_valid = true;

@@ -134,6 +134,12 @@ VkResult vkm_buffer(const VkBufferCreateInfo *bi, const VmaAllocationCreateInfo 
     return VK_SUCCESS;
 }
 
+static unsigned upload_flushes;
+void rt_flush_upload(VmaAllocation mem, VkDeviceSize bytes) {
+    assert(mem && bytes);
+    ++upload_flushes;
+}
+
 void rt_test_destroy_buffer(VkBuffer buf, VmaAllocation mem) {
     (void)mem;
     if (buf == VK_NULL_HANDLE) return;
@@ -408,7 +414,9 @@ static void test_bindless_and_scene_upload(void) {
     fp.has_lit = true;
     fp.frame_index = 7u;
     fp.debug_view = DEBUG_RT_REFLECTIONS_RAW;
+    unsigned before_upload = upload_flushes;
     assert(rt_scene_upload(s, &fp));
+    assert(upload_flushes == before_upload + 2); // scene uniform and instance metadata
 
     const RtSceneUBO *u = rt_scene_ubo(s);
     assert(u != NULL);

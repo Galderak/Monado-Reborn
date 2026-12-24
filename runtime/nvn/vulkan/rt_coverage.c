@@ -85,7 +85,8 @@ const char *rt_coverage_present(uint64_t frame, bool active, bool gi, bool refle
 #ifndef RT_STANDALONE_TEST
 #include "vk.h"
 
-// One coherent counter page. Never block rendering for a diagnostic sample.
+// Prefer coherent memory. The allocator can relax that requirement on retry.
+// Skip a diagnostic sample if the host cannot synchronize the counter page.
 // A compute -> host barrier precedes the event; reuse only after observing it.
 static struct {
     VkBuffer buf;
@@ -129,6 +130,7 @@ uint64_t rt_sample_begin(uint64_t frame) {
     if (!sample.addr) return 0;
     if (sample.pending) {
         if (vkGetEventStatus(g_vk.dev, sample.done) != VK_EVENT_SET) return 0;
+        if (vmaInvalidateAllocation(g_vk.vma, sample.mem, 0, sizeof(rt_cov.counters)) != VK_SUCCESS) return 0;
         rt_cov.sampled = sample.pending;
         memcpy(rt_cov.counters, sample.mapped, sizeof(rt_cov.counters));
         if (vkResetEvent(g_vk.dev, sample.done) != VK_SUCCESS) return 0;
@@ -136,6 +138,7 @@ uint64_t rt_sample_begin(uint64_t frame) {
     }
     if (frame % 30) return 0;
     memset(sample.mapped, 0, sizeof(rt_cov.counters));
+    if (vmaFlushAllocation(g_vk.vma, sample.mem, 0, sizeof(rt_cov.counters)) != VK_SUCCESS) return 0;
     sample.pending = frame;
     return sample.addr;
 }
