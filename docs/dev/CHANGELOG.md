@@ -936,3 +936,22 @@ Lessons (also in `handoff-hud-menu-edges` notes and recomp-knowledge §11.2):
 - Open: the build before this merge crashed once in `nvnCommandBufferBindVertexBuffer` (bad command buffer pointer read
   from the game's object) in 10 runs; not seen in 17 runs of the merge. That code is the same in both, so it can still
   happen. Cause not found.
+
+## 2026-12-24 — custom: merge of upstream v21.1.0-pre1 (ee4e4cd, PRs #512, #513, #514)
+
+- `main` is at the tag, not at upstream's tip (b217d56): the tip only deletes `RELEASE_NOTES_v21.0.0.md`, which this file
+  links to, so upstream's own docs check fails there.
+- One conflict, in `exec.c` `draw()`: `rn_draw_end` (T-STG-RENAME) and upstream's `finish_vrs_draw` are both kept,
+  `rn_draw_end` first, because it goes back to the main command buffer. Upstream's source test expects that order now.
+- New game id `bfda470a36d72193` (upstream's retrained PGO profile): needs a new `lasgame.dll` and a new precompile.
+- Tested on Windows, RTX 4090, 1920x1200, on copies of the saves, against the build before (id `807a501409b29d8c`): field
+  HUD, Area Map scroll, battle start and HUD, quest route look the same; slots 0, 2, 3 and 4 load.
+- Speed, slot 3 (Viliera Hill), fullscreen, DLSS, uncapped, HDR on, ray tracing off, three interleaved runs each:
+  - Camera spin, 1200 frames: before 124.6 / 126.1 / 123.1 fps, merge 127.4 / 127.6 / 126.6 fps (+2%).
+  - Standing, first 600 frames: before 116.0 / 115.0 / 115.9 fps, merge 116.4 fps, and 112.4 / 113.3 fps in two runs
+    whose load screen ran about 1,090 frames instead of about 410. Such runs were as low on 2026-12-22 in the older
+    builds (110.8 / 111.5 / 111.1 fps), so this is not counted as a slowdown.
+- Not checked: ray tracing on, variable rate shading on, ultrawide, cutscenes, running through Gaur Plain, Linux.
+- Open: with ray tracing on, a build of 2026-12-22 lost the GPU device after the main menu opened. The suspected cause (the
+  known-light path does not check that the depth image has the lighting target's size) is still in this version. It was
+  read from the code, not reproduced.
