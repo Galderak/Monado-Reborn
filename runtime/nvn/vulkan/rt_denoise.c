@@ -62,6 +62,7 @@ extern void rt_test_destroy_buffer(VkBuffer buf, VmaAllocation mem);
 #define RT_DEFER_IMAGE(img, mem) vk_defer_image((img), (mem))
 #define RT_DEFER_VIEW(v) vk_defer_view((v))
 #endif
+#include "rt_upload.h"
 
 typedef struct {
     VkImage img;
@@ -725,6 +726,7 @@ bool rt_denoise_record(RtDenoise *dn, VkCommandBuffer cb, const RtDenoiseInput *
     dn->ring_idx = (dn->ring_idx + 1u) % RT_FRAMES_IN_FLIGHT;
     uint32_t ring = dn->ring_idx;
     memcpy(dn->ubo_mapped[ring], &ubo, sizeof(ubo));
+    rt_flush_upload(dn->ubo_mem[ring], sizeof(ubo));
 
     vkResetDescriptorPool(g_vk.dev, dn->desc_pools[ring], 0u);
 

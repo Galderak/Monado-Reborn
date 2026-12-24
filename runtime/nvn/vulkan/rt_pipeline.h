@@ -50,6 +50,9 @@ void rt_shutdown(void);
 void rt_reset(void);
 void rt_on_resize(uint32_t width, uint32_t height);
 
+// Consume once per present. Only suppress native effects replaced by a completed composite.
+typedef struct { bool gi, reflections, shadows; } RtFrameEffects;
+RtFrameEffects rt_finish_frame(void);
 bool rt_active(void);
 bool rt_capturing_scene(void);
 

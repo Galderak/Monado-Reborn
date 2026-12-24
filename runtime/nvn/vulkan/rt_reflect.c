@@ -12,6 +12,7 @@ typedef enum VmaMemoryUsage {
     VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE = 1,
     VMA_MEMORY_USAGE_AUTO_PREFER_HOST = 2,
 } VmaMemoryUsage;
+enum { VMA_ALLOCATION_CREATE_MAPPED_BIT = 0x4, VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT = 0x400 };
 typedef struct VmaAllocationCreateInfo {
     uint32_t flags;
     VmaMemoryUsage usage;
@@ -60,6 +61,7 @@ extern void rt_test_destroy_buffer(VkBuffer buf, VmaAllocation mem);
 #define RT_DEFER_IMAGE(img, mem) vk_defer_image((img), (mem))
 #define RT_DEFER_VIEW(v) vk_defer_view((v))
 #endif
+#include "rt_upload.h"
 
 // Shared with RT_GLSL_SURFACE_HISTORY. Each slot contains a VP matrix and RGBA32UI samples.
 enum { HISTORY_SLOTS = 12, HISTORY_INTERVAL = 15, HISTORY_BYTES = HISTORY_SLOTS * (64 + 384 * 216 * 16) };
@@ -202,13 +204,18 @@ static bool rt_reflect_ensure_fb_set2(RtReflect *r, RtScene *scene) {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = 128u, .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
     };
-    VmaAllocationCreateInfo ai = { .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST };
+    VmaAllocationCreateInfo ai = {
+        .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+        .flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
+    };
     VmaAllocationInfo info = { 0 };
     if (vkm_buffer(&bi, &ai, VKM_OPTIONAL, "rt_reflect_fb_ddgi", &r->fb_ddgi_ubo, &r->fb_ddgi_mem, &info) != VK_SUCCESS ||
         r->fb_ddgi_ubo == VK_NULL_HANDLE) {
         return false;
     }
-    if (info.pMappedData) memset(info.pMappedData, 0, 128u);
+    if (!info.pMappedData) return false;
+    memset(info.pMappedData, 0, 128u);
+    rt_flush_upload(r->fb_ddgi_mem, 128u);
     VkImageView dummy2d = vk_dummy_view(TEXTYPE_2D);
     VkDescriptorBufferInfo ubo_bi = { r->fb_ddgi_ubo, 0u, 128u };
     VkDescriptorImageInfo img_ii = { rt_scene_linear_sampler(scene), dummy2d, VK_IMAGE_LAYOUT_GENERAL };

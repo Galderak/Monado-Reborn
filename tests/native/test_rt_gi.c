@@ -129,6 +129,12 @@ VkResult vkm_buffer(const VkBufferCreateInfo *bi, const VmaAllocationCreateInfo 
     return VK_SUCCESS;
 }
 
+static unsigned upload_flushes;
+void rt_flush_upload(VmaAllocation mem, VkDeviceSize bytes) {
+    assert(mem && bytes);
+    ++upload_flushes;
+}
+
 void rt_test_destroy_buffer(VkBuffer buf, VmaAllocation mem) {
     (void)mem;
     if (buf == VK_NULL_HANDLE) return;
@@ -701,6 +707,7 @@ int main(void) {
     test_layouts_and_octahedral();
     test_toroidal_scroll_and_chebyshev();
     test_ddgi_and_gi_gpu_lifecycle();
+    assert(upload_flushes > 0);
     test_shader_compilation();
     printf("ALL PHASE 3 RT GI TESTS PASSED\n");
     return 0;
