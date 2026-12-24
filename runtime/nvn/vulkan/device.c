@@ -2143,7 +2143,7 @@ void backend_present(NvnTexture *t) {
         static long menu_at = -1;
         if (menu_at < 0) menu_at = getenv("LARECOMP_MENU_AT") ? atol(getenv("LARECOMP_MENU_AT")) : 0;
         if (menu_at && (long)total_frames + 1 == menu_at) { extern void menu_test_open(void); menu_test_open(); }
-        if (b) menu_frame_info(b->width, b->height);  // [XCDE] GitHub #39: the game image size, for the overlay
+        menu_frame_info(b ? b->width : 0, b ? b->height : 0, (uint32_t)lround(vw), (uint32_t)lround(vh));
         menu_fps_tick(SDL_GetTicksNS()); // once per native frame, outside repeat/FG paths
         vkq_drain();  // [XCDE] ImGui records directly into this command buffer
         vk_gp_mark(cb, "post: imgui");
