@@ -21,7 +21,7 @@ screen and the opening in-engine cutscene, 72,000 frames; mean CPU time per fram
 | -O2 | 2.78 ms | 3.03 ms | 5.33 ms | 3.82 ms |
 | -O2 + profile | 2.63 ms | 2.87 ms | 4.96 ms | 3.59 ms |
 
-That first profile came from the scripted route alone. The published one adds about 15 minutes of real play on
+That first profile came from the scripted route alone. The November profile added about 15 minutes of real play on
 several saves (fields, towns, battles, menus, loading), which took the game functions with counts from 9,678 to 12,673.
 With it, loading a save into the field (deterministic mode, mean CPU time per frame, 2 runs each):
 
@@ -33,6 +33,22 @@ With it, loading a save into the field (deterministic mode, mean CPU time per fr
 The field (-15%) was part of the training too, so this is still a best case: TotK Recomp's gain halved on scenes
 outside its training. A scripted battle from a save next to an enemy would measure that; it is not done yet.
 Code that never ran in the training counts as cold (optimised for size), so retrain with wide coverage, not one scene.
+
+## December 24 mixed RT profile
+
+The December 24 profile uses three paired replays with ray tracing on and off (camera rotation, battle inputs
+and walking), plus a separate run with the detailed overlay visible. The battle inputs reached an NPC, so they
+do not establish combat coverage. The camera and walking runs presented every frame. All three RT-on runs
+recorded TLAS builds, shadow, GI, DDGI and reflection work. The corresponding RT-off runs recorded none of
+those five functions. These counts guide CPU compilation, including Vulkan command recording.
+
+The fresh runs exercised 13,575 lifted game functions. To preserve wider gameplay coverage, the merge also
+kept 2,877 game functions from the December 18 profile (`244be40`). The supplement contains only `f_70*`
+functions covered by that profile and untouched by the new runs, with matching LLVM function hashes and
+counter counts. No earlier runtime counts were imported. To reproduce that step, compare the two profiles
+with `llvm-profdata show --covered --all-functions`, extract those matching records from the previous
+LLVM text profile with its `:ir` header and merge them with the fresh indexed profile before publishing.
+The standard merge command below uses only the supplied raw files.
 
 To train with your own data folder (settings, saves, the launcher's environment): `scripts/pgo_train.sh`.
 

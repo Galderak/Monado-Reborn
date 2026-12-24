@@ -6,10 +6,20 @@
     "runtime/simd.h": "a1a78c5324e1c74fac9abfea0165ed54f81f84d24731e37dceeda281d96db5dc",
     "runtime/simd_fp.h": "3ee24ca43bb6f5a38ed2d276858af19fad108289d6d3fe09c5aa06ecdf4e1a62"
   },
-  "created": "2026-12-18T03:13:18",
+  "created": "2026-12-24T11:36:43",
   "profraw": [
-    "default_10767551737704378307_0.profraw"
+    "overlay.profraw",
+    "present-bfsgame00a-spin-0.profraw",
+    "present-bfsgame00a-spin-1.profraw",
+    "present-bfsgame04-walk-1.profraw",
+    "train-bfsgame01-battle-0.profraw",
+    "train-bfsgame01-battle-1.profraw",
+    "train-bfsgame04-walk-0.profraw"
   ],
-  "bytes": 12261160,
-  "text_bytes": 7978692
+  "bytes": 12314832,
+  "supplement": {
+    "source": "244be40",
+    "uncovered_matching_lifted_functions": 2877
+  },
+  "text_bytes": 7986337
 }
