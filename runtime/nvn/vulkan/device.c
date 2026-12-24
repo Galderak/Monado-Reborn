@@ -1003,10 +1003,9 @@ static void create_device(void) {
     VK_CHECK(vkCreateCommandPool(g_vk.dev, &pi, NULL, &g_vk.pool));
 
     // pipeline cache: cache/vk_pipelines.bin (written by vk_pipeline_cache_save)
-    // [XCDE] T268: the bound used to be 128 MiB, and the 63 min session of issue #25 serialized 148 MB (141 MiB), so the
-    // cache was never written and every start compiled ~7000 pipelines cold again - which also grows the driver's own
-    // memory (T246), i.e. the "fps drops the longer I play" part of the report. 192 MiB still bounds an untrusted file.
-#define PC_CACHE_MAX (192L * 1024L * 1024L)
+    // #509 serialized 253,050,518 bytes after one area. Allow room for growth
+    // while bounding both the driver snapshot and untrusted input on reload.
+#define PC_CACHE_MAX (320L * 1024L * 1024L)
     size_t sz = 0;
     void *data = NULL;
     FILE *fp = fopen("cache/vk_pipelines.bin", "rb");
@@ -2014,10 +2013,11 @@ void backend_present(NvnTexture *t) {
         }
         if (on && last && dt > 25000000 && dt > 2 * avg && n < 300 && total_frames > 300) {
             n++;
-            LOG("[hitch] frame %llu: %.1f ms | draws waited %.1f ms (%llu) | pipelines cached %llu (%.1f ms) linked %llu (%.1f ms) whole %llu (%.1f ms) | upload %.1f MB\n",
+            LOG("[hitch] frame %llu: %.1f ms | draws waited %.1f ms (%llu) | pipelines cached %llu (%.1f ms) linked %llu (%.1f ms) whole %llu (%.1f ms) | upload %.1f MB | grass requested %gx\n",
                 (unsigned long long)total_frames, (now - last) / 1e6, (c[0] - prev[0]) / 1e6, (unsigned long long)(c[1] - prev[1]),
                 (unsigned long long)(c[3] - prev[3]), (c[2] - prev[2]) / 1e6, (unsigned long long)(c[5] - prev[5]), (c[4] - prev[4]) / 1e6,
-                (unsigned long long)(c[7] - prev[7]), (c[6] - prev[6]) / 1e6, (c[8] - prev[8]) / 1048576.0);
+                (unsigned long long)(c[7] - prev[7]), (c[6] - prev[6]) / 1e6, (c[8] - prev[8]) / 1048576.0,
+                (double)xcde_foliage_requested_scale());
         }
         if (dt && dt < 200000000) avg = avg * 0.95 + dt * 0.05;
         last = now;

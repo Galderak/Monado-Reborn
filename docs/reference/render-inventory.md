@@ -227,6 +227,10 @@ enabled as well. See the [capture index](render-captures.tsv) for the pass and d
 
 The native 56-byte packer at `0x7000660194` walks 16-cell blocks and advances at `0x7000660a7c`. Block reuse preserves the native instance order and writes only the 52 output bytes defined by the guest. The reuse key checks cell metadata and live placement bytes, transform inputs, destination counters, and guest register state. Moved-view reuse requires the complete block to stay between the native squared distance limits. A worker captures up to 256 fresh blocks per presented frame. Existing cells use the native or per-cell fallback when a block cannot be reused.
 
+When camera motion prevents block reuse, the per-cell packer can spend much of its time waiting on scattered cache records. At the `0x70006601d0` hook, X8 points to the cell table, X9 holds the current index, and the first stack word holds the cell count. The x86-64 path prefetches the cell and cache tags three positions ahead and the matching record one position ahead, staying within that table. The current cell still goes through all source, distance, and register checks before replay.
+
+For Gaur Plain timing checks (#509), use deterministic replay to compare identical movement inputs and verify screenshots. Repeat with `XCDE_DETERMINISTIC` unset to measure normal scheduling. Deterministic mode serializes guest threads and changes shader scheduling. A 65 ms movement spike in that mode did not recur at the same frame on subsequent runs. In normal mode, verify the loaded location and adjust menu input timing before measuring. Frame-indexed movement can cover different ground at different frame rates. Exclude loading and screenshot frames from movement statistics.
+
 For grass submission in the Vulkan executor, the compatible draw scanner groups existing contiguous instance ranges for the grass depth, grass color, and shrub billboard programs listed above. Program, static vertex bindings, index data, and draw state constrain the grouping.
 
 ### Japanese gameplay subtitle cards

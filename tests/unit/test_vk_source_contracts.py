@@ -140,9 +140,25 @@ class VulkanSourceContracts(unittest.TestCase):
         self.assertIn("vkGetPhysicalDeviceSurfaceSupportKHR", probe)
         self.assertIn("LARECOMP_GPU", DEVICE)
 
+    def test_precompiled_variants_prefer_whole_only_during_loading_hold(self):
+        src = (ROOT / "runtime/nvn/vulkan/exec.c").read_text(encoding="utf-8")
+        build = src.split("static void build_pipeline_(void *arg) {", 1)[1].split("\n}", 1)[0]
+        self.assertNotIn("precompile_done.txt", build)
+        hold = src.split("void vk_prewarm_hold(uint64_t frame_draws) {", 1)[1].split("\n}", 1)[0]
+        self.assertIn("if (load_hold && g_vk.gpl)", hold)
+        self.assertIn('fopen("cache/precompile_done.txt", "r")', hold)
+        self.assertLess(hold.index("atomic_store(&load_cached_pipelines, precompiled != 0)"),
+                        hold.index("prewarm_drain();"))
+        self.assertIn("if (!left || SDL_GetTicksNS() >= dl) {\n            atomic_store(&load_cached_pipelines, false);", hold)
+        self.assertIn("bool load_whole = (pp->how & 0x80) && atomic_load(&load_cached_pipelines)", build)
+        self.assertIn("bool try_link = det_gpl || (!load_whole &&", build)
+        self.assertIn("link_first() ||", build)
+        self.assertIn("r = try_link ? VK_PIPELINE_COMPILE_REQUIRED", build)
+        self.assertIn("if (pp_ok && (pp->how & 0x40) && gpl_optimize_on())", src)
+
     def test_pipeline_cache_input_is_bounded_and_allocation_checked(self):
         self.assertIn("end <= PC_CACHE_MAX", DEVICE)
-        self.assertIn("#define PC_CACHE_MAX (192L * 1024L * 1024L)", DEVICE)
+        self.assertIn("#define PC_CACHE_MAX (320L * 1024L * 1024L)", DEVICE)
         self.assertIn("if (!data || fread(data, 1, sz, fp) != sz)", DEVICE)
         self.assertIn("pipeline cache ignored: invalid size", DEVICE)
 

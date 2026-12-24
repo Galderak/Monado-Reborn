@@ -1116,7 +1116,7 @@ int vk_precompile_main(const char *root) {
     ui_window_init();  // (the game's own Vulkan device - same driver caches - in a hidden window)
     if (!use_libs) g_vk.gpl = false;
     // [XCDE] Issue #261: when GPL is active, keep a fresh empty VkPipelineCache during the GPL shader-library
-    // passes (build + seed) and save it to cache/vk_pipelines.bin (capped <= 192 MiB) BEFORE the whole-pipeline pass
+    // passes (build + seed) and save it to cache/vk_pipelines.bin (subject to PC_CACHE_MAX) BEFORE the whole-pipeline pass
     // starts. That protects precompiled GPL shader libraries from NVIDIA's global driver cache eviction without
     // bloating cache/vk_pipelines.bin with thousands of whole pipelines (~700 MB previously).
     vkDestroyPipelineCache(g_vk.dev, g_vk.pcache, NULL);
