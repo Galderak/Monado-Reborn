@@ -351,10 +351,10 @@ static bool block_can_admit(VerifyBlockHistory *history) {
     return history->admissions < BLOCK_CAPTURES_PER_FRAME;
 }
 
+// Callers restore MXCSR before returning to guest code, including on a replay miss.
 static bool foliage_view_inside(const float minimum[3], const float maximum[3],
                                 const float camera[3], const float limits[2]) {
 #pragma clang fp contract(off)
-    unsigned mxcsr = _mm_getcsr();
     float nearest[3], furthest[3];
     for (unsigned j = 0; j < 3; ++j) {
         float a = minimum[j] - camera[j];
@@ -366,9 +366,7 @@ static bool foliage_view_inside(const float minimum[3], const float maximum[3],
     }
     float low = (nearest[0] * nearest[0] + nearest[2] * nearest[2]) + nearest[1] * nearest[1];
     float high = (furthest[0] * furthest[0] + furthest[2] * furthest[2]) + furthest[1] * furthest[1];
-    bool inside = limits[0] < low && high < limits[1];
-    _mm_setcsr(mxcsr);
-    return inside;
+    return limits[0] < low && high < limits[1];
 }
 
 static bool block_view_inside(const VerifyBlock *bounds, const VerifyBlock *view) {
@@ -1247,8 +1245,40 @@ static unsigned bulk_live_key(const Cpu *cpu, uint64_t table, unsigned count, ui
     return BULK_LIVE_WORDS + 2 * count;
 }
 
+static unsigned bulk_set_base(const BulkCache *cache, uint64_t cell) {
+    return (cell_output_slot(cell) & (cache->slots / BULK_WAYS - 1)) * BULK_WAYS;
+}
+
+// The guest cell loop at 0x70006601ac keeps its table in X8, index in
+// X9 and count at SP. Overlap the two dependent cache lookups with the
+// current cell. Hints never select an entry or bypass replay validation.
+static inline void bulk_prefetch_ahead(const BulkCache *cache, const Cpu *cpu) {
+    uint64_t index = cpu->x[9], count = LD64(cpu->sp);
+    if (index >= count || count - index <= 1) return;
+    uint64_t table = cpu->x[8] + index * 8;
+    if (count - index > 3) {
+        uint64_t cell = LD64(table + 3 * 8);
+        __builtin_prefetch(cache->tags + bulk_set_base(cache, cell));
+        __builtin_prefetch((const void *)(uintptr_t)cell);
+    }
+    uint64_t cell = LD64(table + 8);
+    unsigned base = bulk_set_base(cache, cell);
+    for (unsigned i = base; i < base + BULK_WAYS; ++i) {
+        if (cache->tags[i] != cell) continue;
+        const BulkCell *entry = cache->entries + i;
+        __builtin_prefetch(entry);
+        __builtin_prefetch(entry->key + 8);
+        __builtin_prefetch(&entry->count);
+        __builtin_prefetch(&entry->exit);
+        __builtin_prefetch(&entry->exit.vectors[4]);
+        __builtin_prefetch(&entry->exit.vectors[8]);
+        __builtin_prefetch(&entry->exit.stack[0]);
+        break;
+    }
+}
+
 static unsigned bulk_slot(const BulkCache *cache, uint64_t cell) {
-    unsigned base = (cell_output_slot(cell) & (cache->slots / BULK_WAYS - 1)) * BULK_WAYS;
+    unsigned base = bulk_set_base(cache, cell);
     for (unsigned i = base; i < base + BULK_WAYS; ++i)
         if (cache->tags[i] == cell) return i;
     unsigned oldest = base;
@@ -1280,6 +1310,9 @@ static bool bulk_view_inside(const BulkCell *entry, const Cpu *cpu) {
 // alone cannot tell whether the register was written. Only reuse that
 // state when the current input would make either interpretation exact.
 static bool bulk_exit_inputs_match(const BulkCell *entry, const Cpu *cpu) {
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
     for (unsigned i = 0; i < sizeof cell_exit_vectors / sizeof cell_exit_vectors[0]; ++i) {
         unsigned reg = cell_exit_vectors[i];
         if (!(entry->written & (1u << reg)) && entry->exit.vectors[i] != cpu->v[reg])
@@ -1323,14 +1356,17 @@ static bool bulk_apply(Cpu *cpu, const BulkCell *entry, const BulkCache *cache) 
         ST16(counts + 2 * i, draw[i]);
     }
 
-    for (unsigned i = 0; i < sizeof cell_exit_vectors / sizeof cell_exit_vectors[0]; ++i) {
-        unsigned reg = cell_exit_vectors[i];
-        if (entry->written & (1u << reg)) cpu->v[reg] = entry->exit.vectors[i];
-    }
+    // bulk_exit_inputs_match proved that unwritten registers already equal
+    // their cached values. Reuse the capture map without a second mask walk.
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+    for (unsigned i = 0; i < sizeof cell_exit_vectors / sizeof cell_exit_vectors[0]; ++i)
+        cpu->v[cell_exit_vectors[i]] = entry->exit.vectors[i];
     for (unsigned i = 0; i < sizeof cell_exit_stack / sizeof cell_exit_stack[0]; ++i)
         ST64(sp + cell_exit_stack[i], entry->exit.stack[i]);
-    if (entry->written & (1u << 24)) cpu->x[0] = entry->exit.x0;
-    if (entry->written & (1u << 25)) cpu->x[21] = entry->exit.x21;
+    cpu->x[0] = entry->exit.x0;
+    cpu->x[21] = entry->exit.x21;
     cpu->fpsr = entry->exit.fpsr;
     _mm_setcsr(entry->exit.host_fp);
     return true;
@@ -1364,6 +1400,7 @@ bool xcde_foliage_cell_bulk(Cpu *cpu) {
         ++cache->height;
         return false;
     }
+    bulk_prefetch_ahead(cache, cpu);
     unsigned slot = bulk_slot(cache, cell);
     BulkCell *entry = &cache->entries[slot];
     uint64_t key[BULK_KEY_WORDS];
@@ -1393,8 +1430,15 @@ bool xcde_foliage_cell_bulk(Cpu *cpu) {
         entry->key[0] == key[0] && entry->key[1] == key[1] &&
         !memcmp(entry->key + 4, key + 4, (words - 4) * sizeof *key) &&
         !memcmp(source_cache + 32ull * (entry->first & (cache->rows - 1)), source, n * 32ull) &&
-        (!changed_view || (bulk_moving_enabled() && bulk_view_inside(entry, cpu))) &&
         bulk_exit_inputs_match(entry, cpu);
+    // A successful replay installs the cached FP state. Only restore the
+    // incoming flags separately if we will run the guest cell loop.
+    unsigned saved_mxcsr = 0;
+    bool check_view = hit && changed_view;
+    if (check_view) {
+        saved_mxcsr = _mm_getcsr();
+        hit = bulk_moving_enabled() && bulk_view_inside(entry, cpu);
+    }
     if (!hit && mode == 2 && entry->address == cell && entry->count == n) {
         if (cache->next - entry->first > cache->rows) ++cache->expired;
         else if (memcmp(entry->key, key, words * sizeof *key)) {
@@ -1411,6 +1455,7 @@ bool xcde_foliage_cell_bulk(Cpu *cpu) {
         return true;
     }
 
+    if (check_view) _mm_setcsr(saved_mxcsr);
     ++cache->misses;
     for (unsigned i = 0; i < n; ++i)
         if (LD32(cell + 0x58 + i * 32ull + 0x1c) != 0x3f800000u) return false;
