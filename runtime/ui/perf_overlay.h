@@ -53,6 +53,7 @@ static float perf_hist[PERF_HIST];
 static uint32_t perf_hist_head, perf_hist_n;
 static uint64_t perf_last_tick_ns, perf_ticks;
 static int perf_game_w, perf_game_h;
+static uint32_t perf_viewport_w, perf_viewport_h;
 
 static bool perf_skip_next;
 static void perf_frame_tick(uint64_t now) {
@@ -397,10 +398,10 @@ static int perf_target_fps(void) {
     if (t <= 0) { float hz = vk_display_hz_cached(); t = hz > 0 ? (int)lroundf(hz) : 0; }
     return t;
 }
-static unsigned perf_fps_rgb(double fps, int target) {
-    if (target <= 0 || fps <= 0) return PERF_TEAL;
-    double r = fps / target;
-    return r >= 0.95 ? PERF_GOOD : r >= 0.75 ? PERF_WARN : PERF_BAD;
+// Use the displayed whole FPS so a steady 29.97 reads as orange 30.
+static unsigned perf_fps_rgb(double fps) {
+    double shown = nearbyint(fps);
+    return shown >= 55 ? PERF_GOOD : shown >= 30 ? 0xF5A65B : 0xEE7878;
 }
 static unsigned perf_load_rgb(float frac) { return frac < 0.80f ? PERF_TEAL : frac < 0.95f ? PERF_WARN : PERF_BAD; }
 
@@ -522,7 +523,7 @@ static void perf_place(float s, uint32_t win_w, uint32_t win_h) {
                             ImVec2(right ? 1.0f : 0.0f, bottom ? 1.0f : 0.0f));
 }
 
-static void perf_draw_simple(float s, float k, int target, uint32_t win_w, uint32_t win_h) {
+static void perf_draw_simple(float s, float k, uint32_t win_w, uint32_t win_h) {
     perf_place(s, win_w, win_h);
     ImGui::SetNextWindowBgAlpha(0.78f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12 * s, 6 * s));
@@ -532,7 +533,7 @@ static void perf_draw_simple(float s, float k, int target, uint32_t win_w, uint3
                  ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav);
     ImGui::SetWindowFontScale(k);
     if (fps_meter.fps > 0) {
-        ImGui::TextColored(monado_rgb(perf_fps_rgb(fps_meter.fps, target)), "%.0f", fps_meter.fps);
+        ImGui::TextColored(monado_rgb(perf_fps_rgb(fps_meter.fps)), "%.0f", fps_meter.fps);
         ImGui::SameLine(0, 4 * s); ImGui::TextDisabled("FPS");
         ImGui::SameLine(0, 10 * s); ImGui::Text("%.1f", fps_meter.ms);
         ImGui::SameLine(0, 4 * s); ImGui::TextDisabled("ms");
@@ -567,7 +568,7 @@ static void perf_draw_detailed(float s, float k, int target, uint32_t win_w, uin
         ImVec2 wp = ImGui::GetWindowPos();
         dl->AddRectFilled(ImVec2(wp.x, top.y + 2 * s), ImVec2(wp.x + 3 * s, top.y + em * 2.0f), perf_col(0xBA213B), 2 * s);
         if (perf_font_big) ImGui::PushFont(perf_font_big);
-        if (fps_meter.fps > 0) ImGui::TextColored(monado_rgb(perf_fps_rgb(fps_meter.fps, target)), "%.0f", fps_meter.fps);
+        if (fps_meter.fps > 0) ImGui::TextColored(monado_rgb(perf_fps_rgb(fps_meter.fps)), "%.0f", fps_meter.fps);
         else ImGui::TextDisabled("--");
         if (perf_font_big) ImGui::PopFont();
         ImVec2 big = ImGui::GetItemRectSize();
@@ -591,9 +592,9 @@ static void perf_draw_detailed(float s, float k, int target, uint32_t win_w, uin
         ImGui::SetCursorScreenPos(ImVec2(top.x, top.y + big.y + 4 * s));
     }
     if (perf_view.have) {
-        snprintf(a, sizeof a, "%.0f", perf_view.low1); perf_chip(xcde_ui_text(g_settings.ui_lang, "1% low"), a, perf_fps_rgb(perf_view.low1, target), s);
+        snprintf(a, sizeof a, "%.0f", perf_view.low1); perf_chip(xcde_ui_text(g_settings.ui_lang, "1% low"), a, perf_fps_rgb(perf_view.low1), s);
         ImGui::SameLine(0, 5 * s);
-        snprintf(a, sizeof a, "%.0f", perf_view.low01); perf_chip(xcde_ui_text(g_settings.ui_lang, "0.1% low"), a, perf_fps_rgb(perf_view.low01, target), s);
+        snprintf(a, sizeof a, "%.0f", perf_view.low01); perf_chip(xcde_ui_text(g_settings.ui_lang, "0.1% low"), a, perf_fps_rgb(perf_view.low01), s);
         ImGui::SameLine(0, 5 * s);
         snprintf(a, sizeof a, "%.1f ms", perf_view.max_ms);
         perf_chip(xcde_ui_text(g_settings.ui_lang, "max"), a, target > 0 && perf_view.max_ms > 2000.0 / target ? PERF_BAD : 0xE8EEF2, s);
@@ -664,6 +665,11 @@ static void perf_draw_detailed(float s, float k, int target, uint32_t win_w, uin
     // which showed a 4K window as "1280x720" and the native 4K scene as "300%"
     snprintf(a, sizeof a, "%ux%u", px_w, px_h);
     perf_row(xcde_ui_text(g_settings.ui_lang, "Window"), a, "", -1, PERF_TEAL, s);
+    // The final presentation rectangle excludes any letterbox or pillarbox bars.
+    if (perf_viewport_w && perf_viewport_h && (perf_viewport_w != px_w || perf_viewport_h != px_h)) {
+        snprintf(a, sizeof a, "%ux%u", perf_viewport_w, perf_viewport_h);
+        perf_row(xcde_ui_text(g_settings.ui_lang, "Viewport"), a, "", -1, PERF_TEAL, s);
+    }
     if (perf_game_w > 0) {
         snprintf(a, sizeof a, "%dx%d", perf_game_w, perf_game_h);
         perf_row(xcde_ui_text(g_settings.ui_lang, "Game image"), a, "", -1, PERF_TEAL, s);
@@ -681,7 +687,8 @@ static void perf_draw_detailed(float s, float k, int target, uint32_t win_w, uin
             pct = ow ? 100.0 * rw / ow : 0;
         } else {
             rw = (uint32_t)std::max(0, perf_game_w); rh = (uint32_t)std::max(0, perf_game_h);
-            pct = px_w && px_h ? 100.0 * std::max((double)rw / px_w, (double)rh / px_h) : 0;
+            pct = perf_viewport_w && perf_viewport_h
+                ? 100.0 * std::max((double)rw / perf_viewport_w, (double)rh / perf_viewport_h) : 0;
             ups = pct > 100.5 ? "Lanczos-2"
                 : pct >= 99.5 ? xcde_ui_text(g_settings.ui_lang, "Native")
                 : g_settings.upscaler == UPSCALE_FSR1 ? "AMD FSR 1.0" : xcde_ui_text(g_settings.ui_lang, "Bilinear");
@@ -729,8 +736,7 @@ static void perf_overlay_draw(bool shown, float s, uint32_t win_w, uint32_t win_
     perf_sys_wanted.store(detailed);
     if (!shown) return;
     perf_update_view(SDL_GetTicksNS(), detailed);
-    int target = perf_target_fps();
     float k = perf_overlay_scale_percent(g_settings.fps_overlay_scale) / 100.0f;  // GitHub #147
-    if (detailed) perf_draw_detailed(s * k, k, target, win_w, win_h, px_w, px_h);
-    else perf_draw_simple(s * k, k, target, win_w, win_h);
+    if (detailed) perf_draw_detailed(s * k, k, perf_target_fps(), win_w, win_h, px_w, px_h);
+    else perf_draw_simple(s * k, k, win_w, win_h);
 }

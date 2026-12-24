@@ -110,7 +110,12 @@ extern "C" void menu_fps_tick(uint64_t now_ns) {
     xcde_fps_tick(&fps_meter, now_ns);
     perf_frame_tick(now_ns);
 }
-extern "C" void menu_frame_info(uint32_t w, uint32_t h) { perf_game_w = (int)w; perf_game_h = (int)h; }
+extern "C" void menu_frame_info(uint32_t w, uint32_t h, uint32_t viewport_w, uint32_t viewport_h) {
+    perf_game_w = (int)w;
+    perf_game_h = (int)h;
+    perf_viewport_w = viewport_w;
+    perf_viewport_h = viewport_h;
+}
 static std::mutex q_lock;
 struct QueuedEvent { SDL_Event e; SDL_Keymod mods; char text[64]; };
 static QueuedEvent q[256];
