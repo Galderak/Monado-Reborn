@@ -63,6 +63,7 @@ extern void rt_test_destroy_buffer(VkBuffer buf, VmaAllocation mem);
 #define RT_DEFER_VIEW(v) vk_defer_view((v))
 #define RT_BLIT_IMAGE(cb, si, sl, di, dl, n, r, f) vkCmdBlitImage((cb), (si), (sl), (di), (dl), (n), (r), (f))
 #endif
+#include "rt_upload.h"
 
 typedef struct {
     VkImage img;
@@ -521,6 +522,7 @@ static uint32_t cmp_prepare_ubo(RtComposite *c, const RtCompositeInput *in, cons
     ubo.params[2] = 4.50f * (cfg ? cfg->gi_intensity : 1.0f); // shadowed additive emissive lights + surface bounce GI (soft-compressed)
     ubo.params[3] = cfg ? cfg->reflection_intensity : 1.0f;
     memcpy(c->ubo_mapped[ring], &ubo, sizeof(ubo));
+    rt_flush_upload(c->ubo_mem[ring], sizeof(ubo));
     return flags;
 }
 

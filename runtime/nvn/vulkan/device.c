@@ -2234,11 +2234,11 @@ void backend_present(NvnTexture *t) {
         extern void xcde_graphics_ssr_off(bool off);
         extern void xcde_graphics_ao_off(bool off);
         extern void xcde_graphics_shadows_off(bool off);
-        bool rt_gi_on = rt_active() && rt_get_config()->rt_gi;
+        RtFrameEffects effects = rt_finish_frame();
         xcde_graphics_taa_off(g_settings.taa_off || tmp_jitter_active());
-        xcde_graphics_ssr_off(rt_active() && rt_get_config()->rt_reflections);
-        xcde_graphics_ao_off(rt_gi_on);
-        xcde_graphics_shadows_off(rt_gi_on);
+        xcde_graphics_ssr_off(effects.reflections);
+        xcde_graphics_ao_off(effects.gi);
+        xcde_graphics_shadows_off(effects.shadows);
     }
     static long shot_every = -1;
     if (shot_every < 0) { const char *e = getenv("LARECOMP_SCREENSHOT_EVERY"); shot_every = e ? atol(e) : 0; }

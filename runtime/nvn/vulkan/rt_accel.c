@@ -79,6 +79,7 @@ extern void rt_test_destroy_buffer(VkBuffer buf, VmaAllocation mem);
 #define RT_DESTROY_BUFFER(buf, mem) vmaDestroyBuffer(g_vk.vma, (buf), (mem))
 #define RT_DEFER_BUFFER(buf, mem) vk_defer_buffer((buf), (mem))
 #endif
+#include "rt_upload.h"
 
 // ma1601 alone can submit more than 2,290 distinct meshes in one frame.
 static const uint32_t RT_DEFAULT_MAX_BLAS = 3072u;
@@ -1319,6 +1320,7 @@ bool rt_accel_build_tlas(RtAccel *a, VkCommandBuffer cb) {
         }
     }
 
+    rt_flush_upload(ib->mem, sizeof(*a->packed) * (active_inst + (a->water_valid ? water_inst : 0u)));
     RT_GP_MARK(cb, "rt: tlas build (%u inst)", active_inst);
     vkq_drain();
     rt_cmd_label_begin(&a->dispatch, cb, "RT: AS Build/Update", lbl_color);

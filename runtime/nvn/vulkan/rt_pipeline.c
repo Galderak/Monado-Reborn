@@ -50,6 +50,8 @@ typedef struct {
 } RtTestVkG;
 
 extern RtTestVkG g_vk;
+extern uint64_t vk_pending_seq(void);
+extern uint64_t vk_completed_seq(void);
 extern void vkq_drain(void);
 extern void vk_end_pass(void);
 extern void vk_external_state_changed(void);
@@ -73,6 +75,8 @@ extern VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat f
 typedef struct {
     bool initialized;
     bool disabled_oom;
+    uint64_t retire_seq;
+    RtFrameEffects effects;
     bool timing_enabled;
     RtDeviceCaps caps;
     RtDispatch dispatch;
@@ -226,7 +230,10 @@ static void rt_ts_readback(uint32_t slot_idx) {
 static void rt_disable_on_oom(const char *reason) {
     (void)reason;
     RT_LOG("[rt] disabling RT subsystem after allocation failure: %s\n", reason ? reason : "oom");
-    rt_shutdown();
+    // A live resize can fail while commands referencing the previous frame
+    // are still recording. Retire the entire subsystem after that submission.
+    if (g_rt.initialized) g_rt.retire_seq = vk_pending_seq();
+    else rt_shutdown();
     g_rt.disabled_oom = true;
     g_rt.stats.disabled_oom = true;
 }
@@ -340,8 +347,23 @@ void rt_shutdown(void) {
     memset(&g_rt, 0, sizeof(g_rt));
 }
 
+RtFrameEffects rt_finish_frame(void) {
+    RtFrameEffects effects = g_rt.effects;
+    g_rt.effects = (RtFrameEffects){0};
+    if (g_rt.retire_seq && vk_completed_seq() >= g_rt.retire_seq) {
+        rt_shutdown();
+        g_rt.disabled_oom = g_rt.stats.disabled_oom = true;
+    }
+    if (!rt_active()) return (RtFrameEffects){0};
+    effects.gi &= g_rt.cfg.rt_gi;
+    effects.shadows &= effects.gi;
+    effects.reflections &= g_rt.cfg.rt_reflections;
+    return effects;
+}
+
 void rt_reset(void) {
-    if (!g_rt.initialized) return;
+    g_rt.effects = (RtFrameEffects){0};
+    if (!g_rt.initialized || g_rt.disabled_oom) return;
     free(g_rt.history);
     g_rt.history = NULL;
     g_rt.has_capture_frame = false;
@@ -560,6 +582,7 @@ void rt_capture_draw(const RtDrawCapture *draw) {
 
 void rt_execute_frame(VkCommandBuffer cb, const RtGbufferInput *gb) {
     g_rt.debug_view_ready = false;
+    g_rt.effects = (RtFrameEffects){0};
     if (!rt_active() || cb == VK_NULL_HANDLE || !gb || !gb->depth || !gb->normal || !gb->material_etc) {
         return;
     }
@@ -728,12 +751,13 @@ void rt_execute_frame(VkCommandBuffer cb, const RtGbufferInput *gb) {
     VkImageView dbg_v = rt_composite_ensure_debug_target(g_rt.composite, fw, fh);
 
     // Ensure DDGI Set 2 atlases are created & transitioned out of UNDEFINED even when rt_ddgi == false.
-    rt_ddgi_ensure_ready(g_rt.ddgi, cb);
-    RtDdgiBindings ddgi_b = rt_ddgi_bindings(g_rt.ddgi);
+    bool ready = uploaded && has_tlas && tlas && depth_v && norm_v && etc_v &&
+                 rt_ddgi_ensure_ready(g_rt.ddgi, cb);
+    RtDdgiBindings ddgi_b = ready ? rt_ddgi_bindings(g_rt.ddgi) : (RtDdgiBindings){0};
 
     // Phase 1 / Phase 2 direct debug modes
     RtDebugView dv = g_rt.cfg.debug_view;
-    if (has_tlas && (dv == DEBUG_RT_HIT_NORMALS || dv == DEBUG_RT_RAY_DISTANCE) && dbg_v != VK_NULL_HANDLE) {
+    if (ready && (dv == DEBUG_RT_HIT_NORMALS || dv == DEBUG_RT_RAY_DISTANCE) && dbg_v != VK_NULL_HANDLE) {
         rt_composite_prepare_debug(g_rt.composite, cb);
         RtDiagParams dp = {
             .depth_view = depth_v,
@@ -754,7 +778,7 @@ void rt_execute_frame(VkCommandBuffer cb, const RtGbufferInput *gb) {
         memcpy(dp.view_3x4, gb->camera.view, sizeof(dp.view_3x4));
         g_rt.debug_view_ready = rt_accel_record_diag(g_rt.accel, cb, &dp);
         if (g_rt.debug_view_ready) rt_composite_finish_debug(g_rt.composite, cb);
-    } else if (has_tlas && dv == DEBUG_RT_RAW_HIT_RADIANCE && dbg_v != VK_NULL_HANDLE) {
+    } else if (ready && dv == DEBUG_RT_RAW_HIT_RADIANCE && dbg_v != VK_NULL_HANDLE) {
         rt_composite_prepare_debug(g_rt.composite, cb);
         RtScenePassViews pv = {
             .depth_view = depth_v,
@@ -770,9 +794,9 @@ void rt_execute_frame(VkCommandBuffer cb, const RtGbufferInput *gb) {
         if (g_rt.debug_view_ready) rt_composite_finish_debug(g_rt.composite, cb);
     }
 
-    bool do_gi = has_tlas && rt_wants_gi();
-    bool do_refl = has_tlas && rt_wants_reflections();
-    bool do_ddgi = has_tlas && ((g_rt.cfg.rt_ddgi && (do_gi || do_refl)) || dv == DEBUG_DDGI_PROBES);
+    bool do_gi = ready && rt_wants_gi();
+    bool do_refl = ready && rt_wants_reflections();
+    bool do_ddgi = ready && ((g_rt.cfg.rt_ddgi && (do_gi || do_refl)) || dv == DEBUG_DDGI_PROBES);
 
     // 1.5 Dedicated Full-Res Hardware RT Directional Shadows (replaces XCDE's raster shadow maps).
     // Runs first so DDGI, reflections, water, GI bounces, and composite all see real RT shadows.
@@ -790,7 +814,8 @@ void rt_execute_frame(VkCommandBuffer cb, const RtGbufferInput *gb) {
         has_rt_shadows = rt_gi_record_shadow(g_rt.gi, cb, g_rt.scene, g_rt.ddgi, tlas, &sv, &g_rt.cfg);
         if (has_rt_shadows) {
             VkImageView rt_sv = rt_gi_shadow_view(g_rt.gi);
-            if (rt_sv != VK_NULL_HANDLE) {
+            has_rt_shadows = rt_sv != VK_NULL_HANDLE;
+            if (has_rt_shadows) {
                 shadow_v = rt_sv;
                 rt_scene_set_shadow_view(g_rt.scene, shadow_v);
             }
@@ -802,11 +827,12 @@ void rt_execute_frame(VkCommandBuffer cb, const RtGbufferInput *gb) {
     if (do_ddgi) {
         rt_cov.ddgi = rt_ddgi_update(g_rt.ddgi, cb, g_rt.scene, tlas, VK_NULL_HANDLE,
                        cam_pos, (uint32_t)gb->frame_index, &g_rt.cfg);
+        if (!rt_cov.ddgi) do_gi = do_refl = false;
         ddgi_b = rt_ddgi_bindings(g_rt.ddgi);
     }
     rt_ts_write(cb, RT_TS_DDGI_END);
 
-    if (dv == DEBUG_DDGI_PROBES && dbg_v != VK_NULL_HANDLE) {
+    if (do_ddgi && rt_cov.ddgi && dv == DEBUG_DDGI_PROBES && dbg_v != VK_NULL_HANDLE) {
         rt_composite_prepare_debug(g_rt.composite, cb);
         g_rt.debug_view_ready = rt_ddgi_record_debug(g_rt.ddgi, cb, g_rt.scene,
                                                      depth_v, light_v ? light_v : norm_v,
@@ -827,7 +853,7 @@ void rt_execute_frame(VkCommandBuffer cb, const RtGbufferInput *gb) {
             .ddgi_dsl = ddgi_b.layout,
             .ddgi_set = ddgi_b.set,
         };
-        rt_cov.reflections = rt_reflect_record(g_rt.reflect, cb, g_rt.scene, tlas, &rv, &g_rt.cfg);
+        do_refl = rt_reflect_record(g_rt.reflect, cb, g_rt.scene, tlas, &rv, &g_rt.cfg);
     }
     rt_ts_write(cb, RT_TS_REFL_END);
 
@@ -843,9 +869,17 @@ void rt_execute_frame(VkCommandBuffer cb, const RtGbufferInput *gb) {
             .env_cube_view = VK_NULL_HANDLE,
             .lit_view = light_v,
         };
-        rt_cov.gi = rt_gi_record(g_rt.gi, cb, g_rt.scene, g_rt.ddgi, tlas, &gv, &g_rt.cfg);
+        do_gi = rt_gi_record(g_rt.gi, cb, g_rt.scene, g_rt.ddgi, tlas, &gv, &g_rt.cfg);
     }
     rt_ts_write(cb, RT_TS_GI_END);
+
+    rt_cov.gi = do_gi;
+    rt_cov.reflections = do_refl;
+
+    // A failed pass can still own a view from an earlier frame.
+    if ((!do_gi && (dv == DEBUG_RT_GI_RAW || dv == DEBUG_RT_GI_DENOISED)) ||
+        (!do_refl && (dv == DEBUG_RT_REFLECTIONS_RAW || dv == DEBUG_RT_REFLECTIONS_DENOISED)))
+        dv = DEBUG_RT_OFF;
 
     // 5. SVGF Denoiser
     rt_ts_write(cb, RT_TS_DENOISE_BEGIN);
@@ -857,8 +891,8 @@ void rt_execute_frame(VkCommandBuffer cb, const RtGbufferInput *gb) {
             .normal_view = norm_v,
             .material_etc_view = etc_v,
             .velocity_view = vel_v,
-            .raw_gi_view = rt_gi_raw_view(g_rt.gi),
-            .raw_refl_view = rt_reflect_raw_view(g_rt.reflect),
+            .raw_gi_view = do_gi ? rt_gi_raw_view(g_rt.gi) : VK_NULL_HANDLE,
+            .raw_refl_view = do_refl ? rt_reflect_raw_view(g_rt.reflect) : VK_NULL_HANDLE,
             .do_gi = do_gi,
             .do_refl = do_refl,
             .depth_minus_one = gb->depth_minus_one,
@@ -872,19 +906,18 @@ void rt_execute_frame(VkCommandBuffer cb, const RtGbufferInput *gb) {
     rt_ts_write(cb, RT_TS_DENOISE_END);
 
     // 6. Bilateral Upsample + 7. PBR Composite
-    if (did_denoise || dv == DEBUG_RT_GI_RAW || dv == DEBUG_RT_REFLECTIONS_RAW ||
-        dv == DEBUG_RT_GI_DENOISED || dv == DEBUG_RT_REFLECTIONS_DENOISED || dv == DEBUG_MOTION_VECTORS) {
+    if (did_denoise || dv == DEBUG_RT_GI_RAW || dv == DEBUG_RT_REFLECTIONS_RAW) {
         RtCompositeInput ci = {
             .depth_view = depth_v,
             .normal_view = norm_v,
             .albedo_view = alb_v,
             .material_etc_view = etc_v,
             .lighting_view = light_v,
-            .raw_gi_view = rt_gi_raw_view(g_rt.gi),
-            .raw_refl_view = rt_reflect_raw_view(g_rt.reflect),
-            .den_gi_view = rt_denoise_gi_view(g_rt.denoise),
-            .den_refl_view = rt_denoise_refl_view(g_rt.denoise),
-            .mv_view = rt_denoise_mv_full_view(g_rt.denoise),
+            .raw_gi_view = do_gi ? rt_gi_raw_view(g_rt.gi) : VK_NULL_HANDLE,
+            .raw_refl_view = do_refl ? rt_reflect_raw_view(g_rt.reflect) : VK_NULL_HANDLE,
+            .den_gi_view = do_gi && did_denoise ? rt_denoise_gi_view(g_rt.denoise) : VK_NULL_HANDLE,
+            .den_refl_view = do_refl && did_denoise ? rt_denoise_refl_view(g_rt.denoise) : VK_NULL_HANDLE,
+            .mv_view = did_denoise ? rt_denoise_mv_full_view(g_rt.denoise) : VK_NULL_HANDLE,
             .reset_history = !did_denoise || !gb->camera.ok || rt_denoise_stats(g_rt.denoise)->reset_this_frame,
             .lighting_image = gb->lighting ? gb->lighting->image : VK_NULL_HANDLE,
             .do_gi = do_gi && did_denoise && g_rt.cfg.rt_gi,
@@ -897,7 +930,7 @@ void rt_execute_frame(VkCommandBuffer cb, const RtGbufferInput *gb) {
         memcpy(ci.inv_view_proj, inv_vp_cm, sizeof(ci.inv_view_proj));
         memcpy(ci.view, view_cm, sizeof(ci.view));
         ci.shadow_view = shadow_v;
-        ci.rt_shadows = has_rt_shadows;
+        ci.rt_shadows = ci.do_gi && has_rt_shadows;
         ci.albedo_linear = gb->albedo && rt_sample_is_linear(gb->albedo->format);
         memcpy(ci.sun_dir, gb->sun_dir, sizeof(ci.sun_dir));
         memcpy(ci.sun_color, gb->sun_color, sizeof(ci.sun_color));
@@ -931,8 +964,11 @@ void rt_execute_frame(VkCommandBuffer cb, const RtGbufferInput *gb) {
                                     rt_composite_comp_out_view(g_rt.composite), &g_rt.cfg);
             rt_composite_blit_to_lighting(g_rt.composite, cb, ci.lighting_image);
         }
+        if (ok && light_v && ci.lighting_image) g_rt.effects = (RtFrameEffects){
+            .gi = ci.do_gi, .reflections = ci.do_refl, .shadows = ci.rt_shadows,
+        };
         rt_cov.upsample = up_ok;
-        rt_cov.composite = ok && (ci.do_gi || ci.do_refl);
+        rt_cov.composite = g_rt.effects.gi || g_rt.effects.reflections;
         rt_ts_write(cb, RT_TS_COMPOSITE_END);
         if (ok && (dv == DEBUG_RT_GI_RAW || dv == DEBUG_RT_REFLECTIONS_RAW ||
                    dv == DEBUG_RT_GI_DENOISED || dv == DEBUG_RT_REFLECTIONS_DENOISED ||

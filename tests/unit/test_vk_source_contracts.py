@@ -7,6 +7,16 @@ DEVICE = (ROOT / "runtime/nvn/vulkan/device.c").read_text(encoding="utf-8")
 
 
 class VulkanSourceContracts(unittest.TestCase):
+    def test_vrs_cleanup_survives_skipped_draw_and_feedback_replay(self):
+        src = (ROOT / "runtime/nvn/vulkan/exec.c").read_text(encoding="utf-8")
+        wrapper = src.split("static void draw(CmdRec *r, bool indexed) {", 1)[1].split("\n}", 1)[0]
+        self.assertIn("draw_(r, indexed, thumb != NULL);\n    finish_vrs_draw();", wrapper)
+        self.assertIn("finish_vrs_draw();\n        draw_(r, indexed, save_thumbnail);", src)
+        cleanup = src.split("static inline void finish_vrs_draw(void) {", 1)[1].split("\n}", 1)[0]
+        self.assertIn("pass_vrs_active = false;", cleanup)
+        self.assertIn("vk_end_pass();", cleanup)
+        self.assertIn("st.rt_dirty = true;", cleanup)
+
     def test_object_motion_vectors_queue_push_descriptors(self):
         # A direct driver call can race the vk-record thread or overtake a previous draw.
         replay = (ROOT / "runtime/nvn/vulkan/obj_mv.inc").read_text(encoding="utf-8")

@@ -2891,6 +2891,16 @@ static VkSampler vrs_point_samp;
 static bool vrs_cs_tried;
 static bool pass_vrs_active;
 
+// A shading-rate attachment belongs to one draw, including when pipeline
+// compilation skips it or feedback replay restarts it.
+static inline void finish_vrs_draw(void) {
+    if (__builtin_expect(pass_vrs_active, 0)) {
+        pass_vrs_active = false;
+        vk_end_pass();
+        st.rt_dirty = true;
+    }
+}
+
 static bool vrs_lowfreq_fs(uint64_t h) {
     // Low-frequency half-res GI light probes (a5a810fd) and temporal GI/reflections (71721e8c):
     // 2x2 hardware pipeline VRS cuts both ~28-29% with zero VRS image, zero compute pass, and zero pass breaks.
@@ -12858,6 +12868,7 @@ static void draw(CmdRec *r, bool indexed) {
         thumb = thumbnail_target();
     }
     draw_(r, indexed, thumb != NULL);
+    finish_vrs_draw();
     if (__builtin_expect(thumb != NULL, 0)) writeback_texture(thumb);
     PROF_ADD(prof_draw);
 }
@@ -17404,6 +17415,7 @@ fast_draw_vtx:;
         st.rt_dirty = true;
         ss_forget();
         fbb_replay = true;
+        finish_vrs_draw();
         draw_(r, indexed, save_thumbnail);
         fbb_replay = false;
         return;
@@ -17667,11 +17679,7 @@ fast_draw_vtx:;
         if (!use_index) vkCmdDraw(cb, count, inst, first, base_inst);
         else vkCmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
         if (guest_depth) vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pipe);
-        if (__builtin_expect(pass_vrs_active, 0)) {
-            pass_vrs_active = false;
-            vk_end_pass();
-            st.rt_dirty = true;
-        }
+        finish_vrs_draw();
         // An alternate clustered shader must have the complete XCDE G-buffer signature.
         bool rt_known_light = st.program->stages[1].code_hash == CLUSTERED_LIGHT_FS_HASH;
         if (__builtin_expect(rt_known_light && rt_active(), 0)) {
