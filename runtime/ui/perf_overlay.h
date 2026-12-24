@@ -53,6 +53,9 @@ static float perf_hist[PERF_HIST];
 static uint32_t perf_hist_head, perf_hist_n;
 static uint64_t perf_last_tick_ns, perf_ticks;
 static int perf_game_w, perf_game_h;
+// SDL window coordinates may differ from framebuffer pixels on high-DPI displays.
+struct PerfWindowSize { int w, h; };
+static std::atomic<PerfWindowSize> perf_window_size{{0, 0}};
 static uint32_t perf_viewport_w, perf_viewport_h;
 
 static bool perf_skip_next;
@@ -661,10 +664,15 @@ static void perf_draw_detailed(float s, float k, int target, uint32_t win_w, uin
 
     // ---- the render path
     perf_section(xcde_ui_text(g_settings.ui_lang, "RENDER"));
-    // [XCDE] the real window size: win_w / win_h is the 1280x720 logical canvas the overlay lays out on (menu_vk.cpp),
-    // which showed a 4K window as "1280x720" and the native 4K scene as "300%"
-    snprintf(a, sizeof a, "%ux%u", px_w, px_h);
+    const auto window = perf_window_size.load(std::memory_order_relaxed);
+    const bool scaled = window.w > 0 && window.h > 0 && ((uint32_t)window.w != px_w || (uint32_t)window.h != px_h);
+    if (scaled) snprintf(a, sizeof a, "%dx%d", window.w, window.h);
+    else snprintf(a, sizeof a, "%ux%u", px_w, px_h);
     perf_row(xcde_ui_text(g_settings.ui_lang, "Window"), a, "", -1, PERF_TEAL, s);
+    if (scaled) {
+        snprintf(a, sizeof a, "%ux%u", px_w, px_h);
+        perf_row(xcde_ui_text(g_settings.ui_lang, "Output pixels"), a, "", -1, PERF_TEAL, s);
+    }
     // The final presentation rectangle excludes any letterbox or pillarbox bars.
     if (perf_viewport_w && perf_viewport_h && (perf_viewport_w != px_w || perf_viewport_h != px_h)) {
         snprintf(a, sizeof a, "%ux%u", perf_viewport_w, perf_viewport_h);

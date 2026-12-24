@@ -312,6 +312,10 @@ extern "C" void menu_apply_window_requests(void *sdl_window) {
             SDL_SetWindowSize(win, g_window_w, g_window_h);
         }
     }
+    // Read SDL on the event thread and publish the pair together for the render thread.
+    PerfWindowSize size{};
+    if (SDL_GetWindowSize(win, &size.w, &size.h))
+        perf_window_size.store(size, std::memory_order_relaxed);
     bool need_text = open_ && want_text_input;
     if (need_text != text_input_on) {
         if (need_text) SDL_StartTextInput(win);
